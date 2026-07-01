@@ -182,6 +182,51 @@ const routes: RouteRecordRaw[] = [
     redirect: '/home'
   },
   {
+    path: '/console',
+    name: 'Console',
+    component: () => import('@/views/console/ConsoleRedirectView.vue'),
+    meta: {
+      requiresAuth: true,
+      title: 'Console'
+    }
+  },
+  {
+    path: '/console/home',
+    name: 'ConsoleHome',
+    component: () => import('@/views/console/CCodeHomeView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: 'ccodezh'
+    }
+  },
+  {
+    path: '/console/login',
+    name: 'ConsoleLogin',
+    component: () => import('@/views/console/CCodeLoginView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: '登录'
+    }
+  },
+  {
+    path: '/console/docs',
+    name: 'ConsoleDocs',
+    component: () => import('@/views/console/CCodeDocsView.vue'),
+    meta: {
+      requiresAuth: false,
+      title: '使用教程'
+    }
+  },
+  {
+    path: '/console/usage',
+    name: 'ConsoleUsage',
+    component: () => import('@/views/console/CCodeUsageView.vue'),
+    meta: {
+      requiresAuth: true,
+      title: '使用统计'
+    }
+  },
+  {
     path: '/dashboard',
     name: 'Dashboard',
     component: () => import('@/views/user/DashboardView.vue'),
@@ -768,6 +813,10 @@ router.beforeEach(async (to, _from, next) => {
   // If route doesn't require auth, allow access
   if (!requiresAuth) {
     // If already authenticated and trying to access login/register, redirect to appropriate dashboard
+    if (authStore.isAuthenticated && to.path === '/console/login') {
+      next('/console/usage')
+      return
+    }
     if (authStore.isAuthenticated && (to.path === '/login' || to.path === '/register')) {
       // In backend mode, non-admin users should NOT be redirected away from login
       // (they are blocked from all protected routes, so redirecting would cause a loop)
@@ -794,6 +843,13 @@ router.beforeEach(async (to, _from, next) => {
   // Route requires authentication
   if (!authStore.isAuthenticated) {
     // Not authenticated, redirect to login
+    if (to.path.startsWith('/console')) {
+      next({
+        path: '/console/login',
+        query: { redirect: to.fullPath }
+      })
+      return
+    }
     next({
       path: '/login',
       query: { redirect: to.fullPath } // Save intended destination
