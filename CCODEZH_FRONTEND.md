@@ -8,8 +8,24 @@
 
 - `/`：用户端首页。后台配置了 `home_content` 时优先使用后台内容；未配置时使用 `https://ccodezh.com/` 首页。
 - `/login`、`/register`：继续使用本地 Sub2API 认证流程。
-- `/dashboard`、`/keys`、`/usage` 等：继续使用本地 Sub2API 用户控制台和 API。
+- `/dashboard`：采用 ccodezh 控制台的信息架构，余额、用量、模型统计和公告均读取本地 Sub2API API，不提供伪造回退数据。
+- `/keys`、`/usage` 等：使用统一的 ccodezh 左侧控制台导航，业务页面和 API 继续由本地 Sub2API 提供。
 - `/admin/*`：继续使用原生 Sub2API 管理后台。
+
+## 控制台路由映射
+
+| ccodezh 导航 | 本地路由或地址 |
+| --- | --- |
+| 仪表盘 | `/dashboard` |
+| API 密钥 | `/keys` |
+| 使用统计 | `/usage` |
+| 开票管理 / 立即充值 | `/purchase` |
+| 充值记录 | `/orders` |
+| 消费明细 | `/usage` |
+| 系统公告 | `/dashboard#announcements` |
+| 模型列表 | `/models` |
+| 配置文档 | `https://docs.codexzh.com/claude-code/config` |
+| 服务状态 | `https://status.codexzh.com` |
 
 ## 本地运行
 
