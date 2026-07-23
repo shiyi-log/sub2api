@@ -13,7 +13,7 @@
             v-else
             class="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#d87757] to-[#c55d3d] text-sm font-bold text-white shadow-lg shadow-orange-950/20"
           >
-            CZ
+            CC
           </span>
           <span class="text-lg font-bold text-slate-900">{{ siteName }}</span>
         </router-link>
@@ -346,7 +346,10 @@ const authActionDisabled = computed(
   () => isLoading.value || !publicSettingsLoaded.value || agreementGateActive.value
 )
 
-const siteName = computed(() => appStore.siteName || appStore.cachedPublicSettings?.site_name || 'Sub2API')
+const siteName = computed(() => {
+  const configuredName = appStore.siteName || appStore.cachedPublicSettings?.site_name || ''
+  return !configuredName || configuredName === 'Sub2API' ? 'ccodezh Relay' : configuredName
+})
 const siteLogo = computed(() => sanitizeUrl(appStore.siteLogo || appStore.cachedPublicSettings?.site_logo || '', { allowRelative: true, allowDataUrl: true }))
 const defaultDashboardPath = computed(() => authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
 
