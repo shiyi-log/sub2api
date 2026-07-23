@@ -2,7 +2,7 @@
   <div v-if="shouldRenderCustomHome" class="min-h-screen">
     <iframe
       v-if="isHomeContentUrl"
-      :src="homeContent.trim()"
+      :src="resolvedHomeContent"
       class="h-screen w-full border-0"
       allowfullscreen
     ></iframe>
@@ -1042,11 +1042,12 @@ const siteSubtitle = computed(() => {
   return subtitle
 })
 const homeContent = computed(() => appStore.cachedPublicSettings?.home_content || '')
+const resolvedHomeContent = computed(() => homeContent.value.trim() || 'https://ccodezh.com/')
 const isHomeContentUrl = computed(() => {
-  const content = homeContent.value.trim()
+  const content = resolvedHomeContent.value
   return content.startsWith('http://') || content.startsWith('https://')
 })
-const shouldRenderCustomHome = computed(() => pageKind.value === 'home' && Boolean(homeContent.value.trim()))
+const shouldRenderCustomHome = computed(() => pageKind.value === 'home' && Boolean(resolvedHomeContent.value))
 
 const isAuthenticated = computed(() => authStore.isAuthenticated)
 const dashboardPath = computed(() => authStore.isAdmin ? '/admin/dashboard' : '/dashboard')
