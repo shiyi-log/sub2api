@@ -3,6 +3,8 @@ import { Download, Plus, RotateCw } from '@vben-core/icons';
 import { computed, onMounted, reactive, shallowRef, watch } from 'vue';
 import { api, segment } from '../api';
 import Feedback from '../components/Feedback.vue';
+import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import StatusTag from '../components/StatusTag.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
@@ -412,14 +414,11 @@ onMounted(() => { void perform(loadLists); });
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>API Key</h1><p>创建和更新中转密钥，查看目录和模型调用结果。</p></div>
-      <div class="toolbar">
-        <button class="button" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</button>
-        <button class="button primary" type="button" :disabled="busy || accounts.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</button>
-      </div>
-    </header>
+  <AdminPage title="API Key" description="创建和更新中转密钥，查看目录和模型调用结果。">
+    <template #actions>
+      <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</VbenButton>
+      <VbenButton class="gap-1.5" type="button" :disabled="busy || accounts.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
+    </template>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
 
     <div class="filter-card toolbar">
@@ -432,13 +431,13 @@ onMounted(() => { void perform(loadLists); });
         </select>
       </label>
       <label class="key-filter">
-        <span>搜索</span><input v-model.trim="nameFilter" type="search" placeholder="密钥名称、地址或远端 ID" />
+        <span>搜索</span><Input v-model.trim="nameFilter" type="search" placeholder="密钥名称、地址或远端 ID" />
       </label>
-      <button class="button" type="button" :disabled="busy || !accountMap.has(accountFilter)" @click="syncAccount"><RotateCw :size="15" /> 同步选中账号</button>
-      <button class="button" type="button" :disabled="busy" @click="perform(loadLists)"><RotateCw :size="15" /> 刷新</button>
+      <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy || !accountMap.has(accountFilter)" @click="syncAccount"><RotateCw :size="15" /> 同步选中账号</VbenButton>
+      <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="perform(loadLists)"><RotateCw :size="15" /> 刷新</VbenButton>
     </div>
 
-    <article v-if="pending.length" class="table-card">
+    <Card v-if="pending.length" class="table-card">
       <div class="section-heading"><h2>待核对的创建操作</h2></div>
       <div class="table-scroll">
         <table class="data-table">
@@ -447,14 +446,14 @@ onMounted(() => { void perform(loadLists); });
             <tr v-for="op in pending" :key="op.id">
               <td>{{ op.name }}</td><td>{{ accountMap.get(op.account_id)?.name ?? op.account_id }}</td>
               <td class="mono">{{ op.remote_name || '—' }}</td><td class="nonwrap">{{ localTime(op.updated_at) }}</td>
-              <td><button class="button small" type="button" :disabled="busy || !op.remote_name" @click="reconcile(op)">核对远端</button></td>
+              <td><VbenButton variant="outline" size="sm" type="button" :disabled="busy || !op.remote_name" @click="reconcile(op)">核对远端</VbenButton></td>
             </tr>
           </tbody>
         </table>
       </div>
-    </article>
+    </Card>
 
-    <article class="table-card">
+    <Card class="table-card">
       <div class="section-heading"><h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2></div>
       <p v-if="filteredKeys.length === 0" class="empty">
         {{ busy ? '正在载入…' : accounts.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '先绑定一个站点账号，或导入现有的 CC Switch 供应商。' }}
@@ -479,23 +478,23 @@ onMounted(() => { void perform(loadLists); });
               <td class="compact">
                 <StatusTag :value="row.directory_status" />
                 <span v-if="row.checked_at" class="subtext">{{ localTime(row.checked_at) }}</span>
-                <button v-if="row.models?.length" class="button small key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.models.length }} 个模型</button>
+                <VbenButton v-if="row.models?.length" variant="outline" size="sm" class="key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.models.length }} 个模型</VbenButton>
               </td>
               <td class="compact"><StatusTag :value="row.probe_status" /><span v-if="row.probed_model" class="subtext mono">{{ row.probed_model }}</span><span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span></td>
               <td class="action-cell">
                 <div class="button-group key-row-actions">
-                  <button type="button" class="button small" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</button>
-                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</button>
-                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('probe', row)">验证调用</button>
-                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</button>
-                  <button v-if="!row.account_id" type="button" class="button small danger" :disabled="busy" @click="openRemove(row)">移除</button>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</VbenButton>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</VbenButton>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('probe', row)">验证调用</VbenButton>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</VbenButton>
+                  <VbenButton v-if="!row.account_id" type="button" variant="destructive" size="sm" :disabled="busy" @click="openRemove(row)">移除</VbenButton>
                 </div>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
-    </article>
+    </Card>
 
     <PanelDialog v-if="dialog" :title="dialogTitle" :busy="busy" @close="closeDialog">
       <Feedback :error="error" />
@@ -506,12 +505,12 @@ onMounted(() => { void perform(loadLists); });
           </select>
           <span v-if="activeSite" class="hint">{{ siteKinds[activeSite.kind] }}</span>
         </label>
-        <label>密钥名称<input v-model.trim="keyDraft.name" required maxlength="120" /></label>
+        <label>密钥名称<Input v-model.trim="keyDraft.name" required maxlength="120" /></label>
         <template v-if="keyDraft.accountId">
           <label>分组<select v-model="keyDraft.group"><option value="" :disabled="!canClearGroup">站点默认</option><option v-for="group in selectGroups" :key="group.id" :value="group.id">{{ group.name }}</option></select>
             <span v-if="!groups.length" class="hint">可在站点与账号页面同步可用分组。</span>
           </label>
-          <label>有效期<input v-model="keyDraft.expiry" type="datetime-local" /><span class="hint">按本地时间填写，留空时不设到期时间。</span></label>
+          <label>有效期<Input v-model="keyDraft.expiry" type="datetime-local" /><span class="hint">按本地时间填写，留空时不设到期时间。</span></label>
           <label>额度
             <select v-model="keyDraft.limit">
               <option v-if="dialog === 'edit'" value="unchanged">保留当前额度</option>
@@ -525,7 +524,7 @@ onMounted(() => { void perform(loadLists); });
           </label>
           <label v-if="dialog === 'edit'" class="checkrow"><input v-model="keyDraft.enabled" type="checkbox" /> 启用</label>
         </template>
-        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ dialog === 'create' ? '创建密钥' : '保存更改' }}</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ dialog === 'create' ? '创建密钥' : '保存更改' }}</VbenButton></div>
       </form>
 
       <form v-else-if="dialog === 'check' || dialog === 'probe'" class="form-stack" @submit.prevent="runConnection">
@@ -533,14 +532,14 @@ onMounted(() => { void perform(loadLists); });
         <p v-else class="hint">检查远端密钥状态并读取模型列表。</p>
         <label>调用协议<select v-model="connection.protocol"><option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
         <label v-if="dialog === 'probe'">模型 ID
-          <input v-model.trim="connection.model" list="probe-model-choices" required maxlength="256" />
+          <Input v-model.trim="connection.model" list="probe-model-choices" required maxlength="256" />
           <datalist id="probe-model-choices"><option v-for="model in modelChoices" :key="model" :value="model" /></datalist>
         </label>
-        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</VbenButton></div>
       </form>
 
       <form v-else-if="dialog === 'import'" class="form-stack" @submit.prevent="importProvider">
-        <label>供应商链接<input v-model.trim="ccImport.link" type="password" autocomplete="off" spellcheck="false" placeholder="ccswitch://v1/import?…" maxlength="65536" required /></label>
+        <label>供应商链接<Input v-model.trim="ccImport.link" type="password" autocomplete="off" spellcheck="false" placeholder="ccswitch://v1/import?…" maxlength="65536" required /></label>
         <label>关联站点<select v-model="ccImport.site_id"><option value="">不关联站点</option><option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
         <dl v-if="ccPreview" class="provider-summary">
           <dt>供应商</dt><dd>{{ ccPreview.name }}</dd>
@@ -549,7 +548,7 @@ onMounted(() => { void perform(loadLists); });
           <dt>模型</dt><dd class="mono">{{ ccPreview.model || '—' }}</dd>
           <dt>密钥</dt><dd class="mono">{{ ccPreview.key_hint }}</dd>
         </dl>
-        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ ccPreview ? '登记密钥' : '预览供应商' }}</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ ccPreview ? '登记密钥' : '预览供应商' }}</VbenButton></div>
       </form>
 
       <form v-else-if="dialog === 'export'" class="form-stack" @submit.prevent="prepareDesktopLink">
@@ -557,22 +556,22 @@ onMounted(() => { void perform(loadLists); });
           <select v-model="connection.app" @change="selectExportApp"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="gemini">Gemini</option></select>
         </label>
         <label>调用协议<select v-model="connection.protocol"><option v-for="item in exportProtocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
-        <label>模型 ID<input v-model.trim="connection.model" list="export-model-choices" maxlength="256" />
+        <label>模型 ID<Input v-model.trim="connection.model" list="export-model-choices" maxlength="256" />
           <datalist id="export-model-choices"><option v-for="model in modelChoices" :key="model" :value="model" /></datalist>
         </label>
         <label v-if="connection.app === 'codex'" class="checkrow"><input v-model="connection.websocket" type="checkbox" /> 支持 WebSocket</label>
         <p class="hint">在安装了 CC Switch 的设备上打开链接，并在客户端确认导入。</p>
         <div class="form-actions">
-          <button v-if="desktopURL" class="button primary" type="button" :disabled="busy" @click="launchCCSwitch">打开 CC Switch</button>
-          <button v-else class="button primary" type="submit" :disabled="busy">生成导入链接</button>
+          <VbenButton v-if="desktopURL" type="button" :disabled="busy" @click="launchCCSwitch">打开 CC Switch</VbenButton>
+          <VbenButton v-else type="submit" :disabled="busy">生成导入链接</VbenButton>
         </div>
       </form>
 
       <form v-else-if="dialog === 'remove' && editingKey" class="form-stack" @submit.prevent="removeImported">
         <p>确定移除管理台中的「{{ editingKey.name }}」？</p>
         <div class="form-actions">
-          <button class="button" type="button" :disabled="busy" @click="closeDialog">取消</button>
-          <button class="button danger" type="submit" :disabled="busy">移除密钥</button>
+          <VbenButton variant="outline" type="button" :disabled="busy" @click="closeDialog">取消</VbenButton>
+          <VbenButton variant="destructive" type="submit" :disabled="busy">移除密钥</VbenButton>
         </div>
       </form>
 
@@ -583,7 +582,7 @@ onMounted(() => { void perform(loadLists); });
         </div>
       </div>
     </PanelDialog>
-  </section>
+  </AdminPage>
 </template>
 
 <style scoped>
@@ -593,7 +592,7 @@ onMounted(() => { void perform(loadLists); });
 .key-model-directory { margin-top: 10px; max-height: 52vh; overflow-y: auto; }
 .key-row-actions { max-width: 190px; min-width: 145px; }
 .provider-summary { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
-.provider-summary dt { color: var(--muted); }
+.provider-summary dt { color: var(--ink-muted); }
 .provider-summary dd { margin: 0; overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {

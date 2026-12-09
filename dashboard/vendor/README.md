@@ -1,6 +1,12 @@
-The layout and its source dependencies come from Vue Vben Admin v5.7.0
-(commit 63a38dce49ba109f61607994e21ba921d8e970e9). They are included with
-their MIT license because Vben's v5 workspace components are built from
-source. The manager uses `VbenAdminLayout` and its sidebar, header and
-content slots. Upstream application examples and mock implementations are
-outside this dashboard.
+The layout, Page, menu, modal and UI primitives come from Vue Vben Admin
+v5.7.0 (commit 63a38dce49ba109f61607994e21ba921d8e970e9) and retain the
+upstream MIT license. The dashboard builds the required source packages
+in its pnpm workspace.
+
+- `layout-ui/src/page` mirrors the Page component from upstream
+  `packages/effects/common-ui`.
+- `menu-ui` and `popup-ui` contain the sidebar and modal source used by
+  the manager. The manager adds accessible labels and keyboard handling
+  to the components it uses.
+- Resource views, forms, session handling and API calls live under
+  `dashboard/src`.

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, shallowRef } from 'vue';
 import { RotateCw } from '@vben-core/icons';
+import { Badge, Button, Card, Input, Switch, Textarea } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
+import AdminSelect from '../components/AdminSelect.vue';
 import { api, segment } from '../api';
 import type { Account, Site } from '../domain';
 import { localTime, siteKinds, tokens } from '../domain';
@@ -28,6 +31,14 @@ const catalog = computed(() => accounts.value.find(({ id }) => id === accountId.
 const adminSites = computed(() => sites.value.filter((site) => site.has_admin && site.kind !== 'gateway'));
 const adminSite = computed(() => adminSites.value.find(({ id }) => id === adminSiteId.value));
 const siteNames = computed(() => new Map(sites.value.map((site) => [site.id, site.name])));
+const accountOptions = computed(() => accounts.value.map((account) => ({
+  value: account.id,
+  label: `${siteNames.value.get(account.site_id) || '未命名站点'} / ${account.name}`,
+})));
+const adminSiteOptions = computed(() => adminSites.value.map((site) => ({
+  value: site.id,
+  label: `${site.name} / ${siteKinds[site.kind]}`,
+})));
 const groups = shallowRef<AdminGroup[]>([]);
 const channels = shallowRef<AdminChannel[]>([]);
 const ratios = shallowRef<AdminRatio[]>([]);
@@ -152,24 +163,17 @@ onMounted(() => {
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>分组与模型</h1><p>同步用户可用目录，管理已授权站点的模型准入、渠道和全站倍率。</p></div>
-    </header>
+  <AdminPage title="分组与模型" description="同步用户可用目录，管理已授权站点的模型准入、渠道和全站倍率。">
 
     <Feedback :error="error" :notice="notice" />
-    <div class="table-card">
+    <Card class="table-card">
       <header class="section-heading">
         <h2>用户可用目录</h2>
         <div class="toolbar">
           <label for="catalog-account">外站账号</label>
-          <select id="catalog-account" v-model="accountId" :disabled="busy || !accounts.length">
-            <option v-if="!accounts.length" value="">暂无账号</option>
-            <option v-for="account in accounts" :key="account.id" :value="account.id">
-              {{ siteNames.get(account.site_id) || '未命名站点' }} / {{ account.name }}
-            </option>
-          </select>
-          <button type="button" class="button" :disabled="busy || !accountId" @click="syncAccount"><RotateCw :size="15" /> 同步目录</button>
+          <AdminSelect id="catalog-account" v-model="accountId" :options="accountOptions"
+            placeholder="暂无账号" :disabled="busy || !accounts.length" />
+          <Button type="button" variant="outline" class="gap-1.5" :disabled="busy || !accountId" @click="syncAccount"><RotateCw :size="15" /> 同步目录</Button>
         </div>
       </header>
       <p v-if="catalog" class="catalog-state">
@@ -188,25 +192,23 @@ onMounted(() => {
               <td><StatusTag :value="group.model_status" /></td>
               <td class="wide-cell"><details v-if="group.models?.length">
                 <summary>{{ group.models.length }} 个模型</summary>
-                <div class="group-tags model-tags"><span v-for="model in group.models" :key="model" class="tag">{{ model }}</span></div>
+                <div class="group-tags model-tags"><Badge v-for="model in group.models" :key="model" variant="secondary" class="whitespace-normal break-all">{{ model }}</Badge></div>
               </details><span v-else>—</span></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else class="empty">{{ busy ? '正在读取目录…' : accountId ? '暂无分组，请同步该账号的目录。' : '在站点与账号中添加账号后同步模型。' }}</p>
-    </div>
+    </Card>
 
-    <div class="table-card">
+    <Card class="table-card">
       <header class="section-heading">
         <h2>站点管理配置</h2>
         <div class="toolbar">
           <label for="group-admin-site">站点</label>
-          <select id="group-admin-site" v-model="adminSiteId" :disabled="adminBusy || ratioBusy || !adminSites.length" @change="refreshAdmin">
-            <option v-if="!adminSites.length" value="">暂无已授权站点</option>
-            <option v-for="site in adminSites" :key="site.id" :value="site.id">{{ site.name }} / {{ siteKinds[site.kind] }}</option>
-          </select>
-          <button type="button" class="button" :disabled="adminBusy || ratioBusy || !adminSiteId" @click="refreshAdmin"><RotateCw :size="15" /> 读取远端配置</button>
+          <AdminSelect id="group-admin-site" v-model="adminSiteId" :options="adminSiteOptions"
+            placeholder="暂无已授权站点" :disabled="adminBusy || ratioBusy || !adminSites.length" @change="refreshAdmin" />
+          <Button type="button" variant="outline" class="gap-1.5" :disabled="adminBusy || ratioBusy || !adminSiteId" @click="refreshAdmin"><RotateCw :size="15" /> 读取远端配置</Button>
         </div>
       </header>
       <div v-if="adminError || adminNotice" class="inner-feedback"><Feedback :error="adminError" :notice="adminNotice" /></div>
@@ -219,7 +221,7 @@ onMounted(() => {
               <td>{{ group.platform ?? '—' }}</td>
               <td><StatusTag :value="group.status" /></td>
               <td>{{ group.model_allowlist?.enabled ? `已启用 · ${group.model_allowlist.models?.length ?? 0} 个模型` : '未启用' }}</td>
-              <td><button type="button" class="button small" @click="beginGroup(group)">编辑白名单</button></td>
+              <td><Button type="button" variant="outline" size="sm" class="gap-1.5" @click="beginGroup(group)">编辑白名单</Button></td>
             </tr>
           </tbody>
         </table>
@@ -231,57 +233,59 @@ onMounted(() => {
             <tr v-for="channel in channels" :key="channel.id">
               <td><strong>{{ channel.name }}</strong><span class="subtext mono">{{ channel.id }}</span></td>
               <td><StatusTag :value="channel.status" /></td>
-              <td class="wide-cell"><div class="group-tags"><span v-for="group in channel.groups" :key="group" class="tag">{{ group }}</span></div></td>
+              <td class="wide-cell"><div class="group-tags"><Badge v-for="group in channel.groups" :key="group" variant="secondary" class="whitespace-normal break-all">{{ group }}</Badge></div></td>
               <td>{{ channel.models?.length ?? 0 }} 个模型</td>
-              <td><button type="button" class="button small" @click="beginChannel(channel)">编辑渠道</button></td>
+              <td><Button type="button" variant="outline" size="sm" class="gap-1.5" @click="beginChannel(channel)">编辑渠道</Button></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else-if="!adminError" class="empty">{{ adminBusy ? '正在读取远端…' : adminSite ? '该站点暂无可管理的分组或渠道。' : '为站点配置管理员凭证后，可在此读取和更新远端配置。' }}</p>
-    </div>
+    </Card>
 
-    <div v-if="adminSite?.kind === 'newapi'" class="table-card">
+    <Card v-if="adminSite?.kind === 'newapi'" class="table-card">
       <header class="section-heading"><h2>New API 全站分组倍率</h2></header>
       <div v-if="ratioError" class="inner-feedback"><Feedback :error="ratioError" /></div>
       <div v-if="ratios.length" class="table-scroll">
         <table class="data-table">
           <thead><tr><th scope="col">分组</th><th scope="col">倍率</th><th scope="col">操作</th></tr></thead>
           <tbody><tr v-for="row in ratios" :key="row.id">
-            <td>{{ row.name }}</td><td>{{ row.ratio }}</td><td><button type="button" class="button small" @click="beginRatio(row)">编辑倍率</button></td>
+            <td>{{ row.name }}</td><td>{{ row.ratio }}</td><td><Button type="button" variant="outline" size="sm" class="gap-1.5" @click="beginRatio(row)">编辑倍率</Button></td>
           </tr></tbody>
         </table>
       </div>
       <p v-else-if="!ratioError" class="empty">{{ ratioBusy ? '正在读取倍率…' : '该站点暂无可编辑的倍率。' }}</p>
-    </div>
+    </Card>
 
     <PanelDialog v-if="editor.kind" :title="editor.title" :wide="!!preview" :busy="editBusy" @close="resetEditor">
       <Feedback :error="editError" />
       <form v-if="!preview" class="form-stack" @submit.prevent="previewEdit">
         <template v-if="editor.kind === 'group_ratio'">
           <p class="hint">此倍率会影响该分组在整个站点的计费。</p>
-          <label>分组倍率<input v-model="editor.ratio" inputmode="decimal" required /></label>
+          <label>分组倍率<Input v-model="editor.ratio" inputmode="decimal" required /></label>
         </template>
         <template v-else>
-          <label v-if="editor.kind === 'group_allowlist'" class="checkrow"><input v-model="editor.enabled" type="checkbox" /> 启用模型白名单</label>
-          <label>模型 ID（每行一个）<textarea v-model="editor.models" rows="7" :required="editor.kind === 'channel_models' || editor.enabled" /></label>
-          <label v-if="editor.kind === 'channel_models'">渠道分组（每行一个）<textarea v-model="editor.groups" rows="4" required /></label>
+          <label v-if="editor.kind === 'group_allowlist'" class="checkrow">
+            <Switch v-model="editor.enabled" /> 启用模型白名单
+          </label>
+          <label>模型 ID（每行一个）<Textarea v-model="editor.models" rows="7" :required="editor.kind === 'channel_models' || editor.enabled" /></label>
+          <label v-if="editor.kind === 'channel_models'">渠道分组（每行一个）<Textarea v-model="editor.groups" rows="4" required /></label>
         </template>
-        <div class="form-actions"><button type="button" class="button" :disabled="editBusy" @click="resetEditor">取消</button><button type="submit" class="button primary" :disabled="editBusy">预览修改</button></div>
+        <div class="form-actions"><Button type="button" variant="outline" class="gap-1.5" :disabled="editBusy" @click="resetEditor">取消</Button><Button type="submit" variant="default" class="gap-1.5" :disabled="editBusy">预览修改</Button></div>
       </form>
       <template v-else>
         <PreviewDiff :preview="preview" />
         <div class="form-actions">
-          <button type="button" class="button" :disabled="editBusy" @click="preview = undefined; editError = ''">返回修改</button>
-          <button type="button" class="button primary" :disabled="editBusy" @click="applyEdit">应用修改</button>
+          <Button type="button" variant="outline" class="gap-1.5" :disabled="editBusy" @click="preview = undefined; editError = ''">返回修改</Button>
+          <Button type="button" variant="default" class="gap-1.5" :disabled="editBusy" @click="applyEdit">应用修改</Button>
         </div>
       </template>
     </PanelDialog>
-  </section>
+  </AdminPage>
 </template>
 
 <style scoped>
-.catalog-state { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--line); padding: 8px 16px; color: var(--muted); font-size: 12px; }
+.catalog-state { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--line); padding: 8px 16px; color: var(--ink-muted); font-size: 12px; }
 .inner-feedback { padding-inline: 14px; }
 .model-tags { margin-top: 6px; }
 </style>

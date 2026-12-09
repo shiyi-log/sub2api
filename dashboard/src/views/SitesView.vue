@@ -5,6 +5,8 @@ import { api, segment } from '../api';
 import { type Site, type SiteKind, type Account, localTime, siteKinds } from '../domain';
 import { useWork } from '../workflow';
 import Feedback from '../components/Feedback.vue';
+import { Card, Input, Switch, VbenButton } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import StatusTag from '../components/StatusTag.vue';
 
@@ -174,16 +176,13 @@ onMounted(() => void run(load));
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>站点与账号</h1><p>登记外部中转，绑定操作账号和自有实例。</p></div>
-      <div class="toolbar">
-        <button type="button" class="button" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</button>
-        <button type="button" class="button primary" @click="open('site')"><Plus :size="17" /> 添加站点</button>
-      </div>
-    </header>
+  <AdminPage title="站点与账号" description="登记外部中转，绑定操作账号和自有实例。">
+    <template #actions>
+      <VbenButton class="gap-1.5" type="button" variant="outline" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</VbenButton>
+      <VbenButton class="gap-1.5" type="button" @click="open('site')"><Plus :size="17" /> 添加站点</VbenButton>
+    </template>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
-    <section class="table-card">
+    <Card class="table-card">
       <div class="section-heading"><h2>站点 <span class="tag">{{ sites.length }}</span></h2></div>
       <div v-if="sites.length" class="table-scroll">
         <table class="data-table"><thead><tr><th scope="col">站点</th><th scope="col">平台</th><th scope="col">自动巡检</th><th scope="col">管理员凭证</th><th scope="col">操作</th></tr></thead>
@@ -194,19 +193,19 @@ onMounted(() => void run(load));
               <td><StatusTag :value="site.poll" /></td>
               <td><StatusTag :value="site.has_admin ? 'connected' : 'unknown'" /></td>
               <td><div class="button-group">
-                <button v-if="site.kind !== 'gateway'" type="button" class="button small" @click="open('account', site)">绑定账号</button>
-                <button v-if="site.kind !== 'gateway'" type="button" class="button small" @click="open('admin', site)"><ServerCog :size="13" /> 管理凭证</button>
-                <button type="button" class="button small" @click="open('site', site)">编辑</button>
-                <button type="button" class="button small danger" @click="open('remove-site', site)">移除</button>
+                <VbenButton v-if="site.kind !== 'gateway'" type="button" variant="outline" size="sm" @click="open('account', site)">绑定账号</VbenButton>
+                <VbenButton class="gap-1.5" v-if="site.kind !== 'gateway'" type="button" variant="outline" size="sm" @click="open('admin', site)"><ServerCog :size="13" /> 管理凭证</VbenButton>
+                <VbenButton type="button" variant="outline" size="sm" @click="open('site', site)">编辑</VbenButton>
+                <VbenButton type="button" variant="destructive" size="sm" @click="open('remove-site', site)">移除</VbenButton>
               </div></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else class="empty">{{ busy ? '正在读取站点…' : '尚未登记站点。添加一套 Sub2API 或 New API 以开始管理。' }}</p>
-    </section>
+    </Card>
 
-    <section class="table-card">
+    <Card class="table-card">
       <div class="section-heading">
         <h2>用户账号 <span class="tag">{{ filteredAccounts.length }}</span></h2>
         <label class="field">站点
@@ -223,31 +222,31 @@ onMounted(() => void run(load));
               <td class="compact"><StatusTag :value="account.check_status" /><span class="subtext">{{ localTime(account.checked_at) }}</span><span v-if="account.check_error" class="subtext">{{ account.check_error }}</span></td>
               <td><StatusTag :value="account.keys_status" /></td><td><StatusTag :value="account.price_status" /></td>
               <td><div class="button-group">
-                <button type="button" class="button small" :disabled="busy" @click="sync(account)">立即检查</button>
-                <button type="button" class="button small" @click="openAccount('account', account)">编辑</button>
-                <button type="button" class="button small" @click="openAccount('profile', account)">详情</button>
-                <button type="button" class="button small danger" @click="openAccount('remove-account', account)">移除</button>
+                <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="sync(account)">立即检查</VbenButton>
+                <VbenButton type="button" variant="outline" size="sm" @click="openAccount('account', account)">编辑</VbenButton>
+                <VbenButton type="button" variant="outline" size="sm" @click="openAccount('profile', account)">详情</VbenButton>
+                <VbenButton type="button" variant="destructive" size="sm" @click="openAccount('remove-account', account)">移除</VbenButton>
               </div></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else class="empty">{{ busy ? '正在读取账号…' : '当前没有用户账号。可在站点行内绑定账号。' }}</p>
-    </section>
+    </Card>
 
     <PanelDialog v-if="dialog === 'site'" :title="selectedSite ? '编辑站点' : '添加站点'" :busy="busy" @close="close">
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="saveSite">
         <div class="form-grid">
-          <label>站点名称<input v-model.trim="form.name" required maxlength="120" /></label>
+          <label>站点名称<Input v-model.trim="form.name" required maxlength="120" /></label>
           <label>平台<select v-model="form.kind" :disabled="Boolean(selectedSite)"><option v-for="(name, value) in siteKinds" :key="value" :value="value">{{ name }}</option></select></label>
-          <label class="full-width">面板地址<input v-model.trim="form.base_url" :disabled="Boolean(selectedSite)" type="url" placeholder="https://relay.example" required /></label>
-          <label class="full-width">模型调用地址<input v-model.trim="form.gateway_url" :disabled="Boolean(selectedSite)" type="url" placeholder="留空时沿用面板地址" /></label>
-          <label v-if="form.kind === 'sub2api'" class="checkrow"><input v-model="form.owned" type="checkbox" /> 自有 Sub2API 实例</label>
-          <label v-if="form.kind === 'newapi'" class="checkrow"><input v-model="form.legacy" :disabled="Boolean(selectedSite)" type="checkbox" /> 使用旧版 New API 授权</label>
-          <label class="checkrow"><input v-model="form.poll" type="checkbox" /> 启用定期巡检</label>
+          <label class="full-width">面板地址<Input v-model.trim="form.base_url" :disabled="Boolean(selectedSite)" type="url" placeholder="https://relay.example" required /></label>
+          <label class="full-width">模型调用地址<Input v-model.trim="form.gateway_url" :disabled="Boolean(selectedSite)" type="url" placeholder="留空时沿用面板地址" /></label>
+          <label v-if="form.kind === 'sub2api'" class="checkrow"><Switch v-model="form.owned" aria-label="自有 Sub2API 实例" /> 自有 Sub2API 实例</label>
+          <label v-if="form.kind === 'newapi'" class="checkrow"><Switch v-model="form.legacy" aria-label="使用旧版 New API 授权" :disabled="Boolean(selectedSite)" /> 使用旧版 New API 授权</label>
+          <label class="checkrow"><Switch v-model="form.poll" aria-label="启用定期巡检" /> 启用定期巡检</label>
         </div>
-        <div class="form-actions"><button type="submit" class="button primary" :disabled="busy">保存站点</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">保存站点</VbenButton></div>
       </form>
     </PanelDialog>
 
@@ -255,27 +254,27 @@ onMounted(() => void run(load));
       <p class="hint">{{ selectedSite?.name }}</p>
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="saveAccount">
-        <label>显示名称<input v-model.trim="form.name" maxlength="120" required /></label>
+        <label>显示名称<Input v-model.trim="form.name" maxlength="120" required /></label>
         <template v-if="hasSub2API">
-          <label>登录邮箱<input v-model.trim="form.email" type="email" autocomplete="off" :required="!selectedAccount || !!form.password" /></label>
-          <label>外站密码<input v-model="form.password" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '填写密码以重新授权' : ''" /></label>
-          <label v-if="!selectedAccount || form.password">Turnstile 验证令牌（选填）<input v-model.trim="form.turnstile_token" type="password" autocomplete="off" /></label>
+          <label>登录邮箱<Input v-model.trim="form.email" type="email" autocomplete="off" :required="!selectedAccount || !!form.password" /></label>
+          <label>外站密码<Input v-model="form.password" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '填写密码以重新授权' : ''" /></label>
+          <label v-if="!selectedAccount || form.password">Turnstile 验证令牌（选填）<Input v-model.trim="form.turnstile_token" type="password" autocomplete="off" /></label>
         </template>
         <template v-if="!hasSub2API">
           <label>{{ selectedSite?.legacy ? '系统访问令牌' : '个人访问令牌' }}
-            <input v-model.trim="form.token" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '留空以保留现有令牌' : ''" />
+            <Input v-model.trim="form.token" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '留空以保留现有令牌' : ''" />
           </label>
-          <label v-if="selectedSite?.legacy">用户 ID<input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" :required="!selectedAccount" /></label>
+          <label v-if="selectedSite?.legacy">用户 ID<Input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" :required="!selectedAccount" /></label>
         </template>
-        <div class="form-actions"><button type="submit" class="button primary" :disabled="busy">{{ selectedAccount ? '保存账号' : '验证并绑定' }}</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ selectedAccount ? '保存账号' : '验证并绑定' }}</VbenButton></div>
       </form>
     </PanelDialog>
 
     <PanelDialog v-if="dialog === 'totp'" title="外站双重验证" :busy="busy" @close="close">
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="confirmTOTP">
-        <label>6 位验证码<input v-model.trim="form.totp_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required /></label>
-        <div class="form-actions"><button type="submit" class="button primary" :disabled="busy">验证并绑定</button></div>
+        <label>6 位验证码<Input v-model.trim="form.totp_code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required /></label>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">验证并绑定</VbenButton></div>
       </form>
     </PanelDialog>
 
@@ -283,11 +282,11 @@ onMounted(() => void run(load));
       <p class="hint">{{ selectedSite?.name }}<template v-if="selectedSite?.kind === 'newapi'">。全站分组倍率需要 Root 权限。</template></p>
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="saveAdmin">
-        <label>{{ hasSub2API ? '受限管理员 API Key' : '有管理权限的访问令牌' }}<input v-model.trim="form.token" type="password" autocomplete="new-password" required /></label>
-        <label v-if="selectedSite?.legacy">用户 ID<input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" required /></label>
+        <label>{{ hasSub2API ? '受限管理员 API Key' : '有管理权限的访问令牌' }}<Input v-model.trim="form.token" type="password" autocomplete="new-password" required /></label>
+        <label v-if="selectedSite?.legacy">用户 ID<Input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" required /></label>
         <div class="form-actions">
-          <button v-if="selectedSite?.has_admin" type="button" class="button danger" @click="open('remove-admin', selectedSite)">移除凭证</button>
-          <button type="submit" class="button primary" :disabled="busy">保存管理凭证</button>
+          <VbenButton v-if="selectedSite?.has_admin" type="button" variant="destructive" @click="open('remove-admin', selectedSite)">移除凭证</VbenButton>
+          <VbenButton type="submit" :disabled="busy">保存管理凭证</VbenButton>
         </div>
       </form>
     </PanelDialog>
@@ -295,7 +294,7 @@ onMounted(() => void run(load));
     <PanelDialog v-if="dialog?.startsWith('remove-')" title="确认移除" :busy="busy" @close="close">
       <p>{{ selectedAccount?.name || selectedSite?.name }}将从管理台移除{{ dialog === 'remove-admin' ? '管理员凭证' : '记录' }}。</p>
       <Feedback :error="error" />
-      <div class="form-actions"><button type="button" class="button" @click="close">取消</button><button type="button" class="button danger" :disabled="busy" @click="remove">移除</button></div>
+      <div class="form-actions"><VbenButton type="button" variant="outline" @click="close">取消</VbenButton><VbenButton type="button" variant="destructive" :disabled="busy" @click="remove">移除</VbenButton></div>
     </PanelDialog>
 
     <PanelDialog v-if="dialog === 'profile'" :title="selectedAccount?.name || '账号详情'" @close="close">
@@ -306,5 +305,5 @@ onMounted(() => void run(load));
         <div><dt class="hint">授权状态</dt><dd><StatusTag :value="selectedAccount?.check_status" /></dd></div>
       </dl>
     </PanelDialog>
-  </section>
+  </AdminPage>
 </template>

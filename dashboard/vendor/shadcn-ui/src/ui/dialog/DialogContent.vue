@@ -115,6 +115,7 @@ defineExpose({
 
       <DialogClose
         v-if="showClose"
+        aria-label="关闭"
         :disabled="closeDisabled"
         :class="
           cn(

@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, shallowRef } from 'vue';
 import { Plus, RotateCw } from '@vben-core/icons';
+import { Badge, Button, Card, Checkbox, Input, Switch } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
+import AdminSelect from '../components/AdminSelect.vue';
 import { api, segment } from '../api';
 import type { Site } from '../domain';
 import { protocolForPlatform, protocols } from '../domain';
@@ -56,6 +59,7 @@ const groups = shallowRef<TargetGroup[]>([]);
 const siteId = shallowRef('');
 const selectedSite = computed(() => sites.value.find((site) => site.id === siteId.value));
 const ownedSites = computed(() => sites.value.filter((site) => site.owned && site.kind === 'sub2api'));
+const siteOptions = computed(() => ownedSites.value.map(({ id, name }) => ({ value: id, label: name })));
 const siteNames = computed(() => new Map(sites.value.map((site) => [site.id, site.name])));
 const keyNames = computed(() => new Map(keys.value.map((key) => [key.id, key.name])));
 const groupNames = computed(() => new Map(groups.value.map((group) => [group.id, group.name])));
@@ -87,6 +91,23 @@ const eligibleAccounts = computed(() => upstreams.value.filter(
 const eligibleGroups = computed(() => groups.value.filter(
   (group) => group.platform === targetPlatform.value || group.platform === 'composite',
 ));
+const keyOptions = computed(() => availableKeys.value.map((key) => ({
+  value: key.id,
+  label: [siteNames.value.get(key.site_id ?? '') || '外站', key.name, key.key_hint].filter(Boolean).join(' / '),
+})));
+const createAccount = 'new-upstream-account';
+const targetAccountChoice = computed({
+  get: () => draft.accountId || createAccount,
+  set: (value: string) => { draft.accountId = value === createAccount ? '' : value; },
+});
+const targetAccountOptions = computed(() => [
+  { value: createAccount, label: '新建上游账户' },
+  ...eligibleAccounts.value.map(({ id, name }) => ({ value: id, label: name })),
+]);
+const protocolChoice = computed({
+  get: () => draft.protocol,
+  set: (value: string) => { draft.protocol = protocolValue(value); },
+});
 const { busy, error, notice, run } = useWork();
 const { busy: remoteBusy, error: remoteError, notice: remoteNotice, run: runRemote } = useWork();
 const { busy: groupBusy, error: groupError, run: runGroups } = useWork();
@@ -135,6 +156,14 @@ function platformOf(protocol: Protocol): string {
 function filterGroups(): void {
   const valid = new Set(eligibleGroups.value.map((group) => group.id));
   draft.groupIds = draft.groupIds.filter((id) => valid.has(id));
+}
+
+function changeGroup(groupId: string, checked: boolean | 'indeterminate'): void {
+  if (checked === true && !draft.groupIds.includes(groupId)) {
+    draft.groupIds = [...draft.groupIds, groupId];
+  } else if (checked === false) {
+    draft.groupIds = draft.groupIds.filter((id) => id !== groupId);
+  }
 }
 
 function selectProtocol(): void {
@@ -234,7 +263,7 @@ function previewEdit(): Promise<void> {
     preview.value = await api<Preview>('/bindings/preview', 'POST', {
       site_id: siteId.value, key_id: draft.keyId, group_ids: draft.groupIds, protocol: draft.protocol,
       binding_id: draft.bindingId || undefined, account_id: draft.accountId || undefined,
-      name: draft.name || undefined, priority, load_factor,
+      name: draft.name.trim() || undefined, priority, load_factor,
     });
   });
 }
@@ -294,31 +323,27 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>自有站与上游</h1><p>绑定外站调用 Key，管理目标 Sub2API 实例的原生调度配置。</p></div>
-    </header>
+  <AdminPage title="自有站与上游" description="绑定外站调用 Key，管理目标 Sub2API 实例的原生调度配置。">
 
     <Feedback :error="error" :notice="notice" />
-    <div class="filter-card">
+    <Card class="filter-card">
       <div class="form-pair">
-        <label class="field">目标 Sub2API
-          <select v-model="siteId" :disabled="busy || remoteBusy || groupBusy || !ownedSites.length" @change="refreshRemote">
-            <option v-if="!ownedSites.length" value="">暂无自有站</option>
-            <option v-for="site in ownedSites" :key="site.id" :value="site.id">{{ site.name }}</option>
-          </select>
-        </label>
-        <button type="button" class="button" :disabled="busy || remoteBusy || groupBusy || !selectedSite?.has_admin" @click="refreshRemote"><RotateCw :size="15" /> 刷新远端</button>
+        <div class="field">
+          <label for="upstream-site">目标 Sub2API</label>
+          <AdminSelect id="upstream-site" v-model="siteId" :options="siteOptions" placeholder="暂无自有站"
+            :disabled="busy || remoteBusy || groupBusy || !ownedSites.length" @change="refreshRemote" />
+        </div>
+        <Button type="button" variant="outline" class="gap-1.5" :disabled="busy || remoteBusy || groupBusy || !selectedSite?.has_admin" @click="refreshRemote"><RotateCw :size="15" /> 刷新远端</Button>
       </div>
       <p v-if="selectedSite && !selectedSite.has_admin" class="hint">请在站点与账号中绑定该站点的管理员凭证。</p>
       <p v-else-if="!selectedSite && !busy" class="hint">在站点与账号中将 Sub2API 标记为自有站。</p>
       <Feedback :error="groupError" />
-    </div>
+    </Card>
 
-    <div class="table-card">
+    <Card class="table-card">
       <header class="section-heading">
         <h2>上游绑定</h2>
-        <button type="button" class="button primary" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length || remoteBusy || groupBusy" @click="openBinding()"><Plus :size="16" /> 绑定外站 Key</button>
+        <Button type="button" variant="default" class="gap-1.5" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length || remoteBusy || groupBusy" @click="openBinding()"><Plus :size="16" /> 绑定外站 Key</Button>
       </header>
       <div v-if="siteBindings.length" class="table-scroll">
         <table class="data-table">
@@ -326,14 +351,14 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
           <tbody><tr v-for="binding in siteBindings" :key="binding.id">
             <td class="compact"><strong>{{ binding.name || binding.account_id }}</strong><span class="subtext mono">{{ binding.account_id }}</span></td>
             <td>{{ keyNames.get(binding.key_id) || '已登记 Key' }}</td>
-            <td><div class="group-tags"><span v-for="group in binding.group_ids" :key="group" class="tag">{{ groupNames.get(group) ?? group }}</span></div></td>
+            <td><div class="group-tags"><Badge v-for="group in binding.group_ids" :key="group" variant="secondary" class="whitespace-normal break-all">{{ groupNames.get(group) ?? group }}</Badge></div></td>
             <td class="compact">{{ protocols.find(({ value }) => value === binding.protocol)?.label ?? binding.protocol }}</td>
             <td><StatusTag :value="binding.status === 'bound' || !binding.status ? '已绑定' : binding.status" /></td>
             <td>
-              <button v-if="binding.status === 'pending' && binding.operation_id && !binding.account_id" type="button" class="button small" :disabled="busy" @click="reconcileBinding(binding)">核对创建结果</button>
+              <Button v-if="binding.status === 'pending' && binding.operation_id && !binding.account_id" type="button" variant="outline" size="sm" class="gap-1.5" :disabled="busy" @click="reconcileBinding(binding)">核对创建结果</Button>
               <div v-else-if="binding.status === 'bound' || !binding.status" class="button-group">
-                <button type="button" class="button small" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length" @click="openBinding(binding)">更换 Key</button>
-                <button type="button" class="button small" @click="beginDisconnect(binding)">移除关联</button>
+                <Button type="button" variant="outline" size="sm" class="gap-1.5" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length" @click="openBinding(binding)">更换 Key</Button>
+                <Button type="button" variant="outline" size="sm" class="gap-1.5" @click="beginDisconnect(binding)">移除关联</Button>
               </div>
               <span v-else class="hint">请核对远端账户</span>
             </td>
@@ -341,9 +366,9 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
         </table>
       </div>
       <p v-else class="empty">{{ selectedSite?.has_admin && !availableKeys.length ? '在 API Key 页面登记或创建可用的外站 Key。' : '暂无绑定。' }}</p>
-    </div>
+    </Card>
 
-    <div class="table-card">
+    <Card class="table-card">
       <header class="section-heading"><h2>原生调度</h2></header>
       <p class="empty scheduler-note">优先级数字越小越优先。负载因子留空时不修改，填 0 可清除并沿用并发数。负载因子不代表流量百分比。</p>
       <div v-if="remoteError || remoteNotice" class="inner-feedback"><Feedback :error="remoteError" :notice="remoteNotice" /></div>
@@ -355,56 +380,56 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
             <td>{{ account.platform ?? '—' }}</td>
             <td><StatusTag :value="account.status" /></td><td><StatusTag :value="account.schedulable" /></td>
             <td>{{ account.priority ?? '—' }}</td><td>{{ account.load_factor_available === false ? '不可读取' : account.load_factor || '沿用并发数' }}</td>
-            <td><button type="button" class="button small" :disabled="remoteBusy" @click="openScheduler(account)">编辑调度</button></td>
+            <td><Button type="button" variant="outline" size="sm" class="gap-1.5" :disabled="remoteBusy" @click="openScheduler(account)">编辑调度</Button></td>
           </tr></tbody>
         </table>
       </div>
       <p v-else-if="!remoteError" class="empty">{{ remoteBusy ? '正在读取远端账户…' : '暂无可读取的原生账户。' }}</p>
-    </div>
+    </Card>
 
     <PanelDialog v-if="editor" :title="editor === 'scheduler' ? '编辑调度 · ' + draft.name : draft.bindingId ? '更换外站 Key' : '绑定外站 Key'" :wide="!!preview" :busy="editBusy" @close="resetEditor">
       <Feedback :error="editError" />
       <form v-if="!preview" class="form-stack" @submit.prevent="previewEdit">
         <template v-if="editor === 'binding'">
-          <label>外站 Key
-            <select v-model="draft.keyId" aria-label="外站 Key" required @change="selectSource">
-              <option value="" disabled>选择外站 Key</option>
-              <option v-for="key in availableKeys" :key="key.id" :value="key.id">
-                {{ siteNames.get(key.site_id ?? '') || '外站' }} / {{ key.name }} {{ key.key_hint || '' }}
-              </option>
-            </select>
-          </label>
-          <label>调用协议<select v-model="draft.protocol" aria-label="调用协议" required @change="selectProtocol"><option v-for="protocol in protocols" :key="protocol.value" :value="protocol.value">{{ protocol.label }}</option></select></label>
-          <label v-if="!draft.bindingId">目标原生账户
-            <select v-model="draft.accountId" aria-label="目标原生账户" @change="selectTargetAccount">
-              <option value="">新建上游账户</option>
-              <option v-for="account in eligibleAccounts" :key="account.id" :value="account.id">{{ account.name }}</option>
-            </select>
-          </label>
-          <label>目标分组（可多选）
-            <select v-model="draft.groupIds" aria-label="目标分组" multiple required>
-              <option v-for="group in eligibleGroups" :key="group.id" :value="group.id">{{ group.name }}{{ group.platform ? ' / ' + group.platform : '' }}</option>
-            </select>
-          </label>
+          <div class="field">
+            <label for="binding-source">外站 Key</label>
+            <AdminSelect id="binding-source" v-model="draft.keyId" :options="keyOptions"
+              placeholder="选择外站 Key" @change="selectSource" />
+          </div>
+          <div class="field">
+            <label for="binding-protocol">调用协议</label>
+            <AdminSelect id="binding-protocol" v-model="protocolChoice" :options="protocols" @change="selectProtocol" />
+          </div>
+          <div v-if="!draft.bindingId" class="field">
+            <label for="binding-account">目标原生账户</label>
+            <AdminSelect id="binding-account" v-model="targetAccountChoice" :options="targetAccountOptions" @change="selectTargetAccount" />
+          </div>
+          <fieldset v-if="eligibleGroups.length" class="target-groups">
+            <legend>目标分组（可多选）</legend>
+            <label v-for="group in eligibleGroups" :key="group.id" class="checkrow">
+              <Checkbox :model-value="draft.groupIds.includes(group.id)" @update:model-value="changeGroup(group.id, $event)" />
+              {{ group.name }}<span v-if="group.platform" class="text-muted-foreground">{{ group.platform }}</span>
+            </label>
+          </fieldset>
           <p v-if="!eligibleGroups.length" class="hint">当前协议没有匹配的目标分组。</p>
-          <label v-if="!draft.bindingId && !draft.accountId">新建账户名称（选填）<input v-model.trim="draft.name" maxlength="80" /></label>
+          <label v-if="!draft.bindingId && !draft.accountId">新建账户名称（选填）<Input v-model="draft.name" maxlength="80" /></label>
         </template>
         <div class="form-grid">
-          <label>优先级<input v-model.trim="draft.priority" inputmode="numeric" placeholder="沿用远端默认值" /></label>
-          <label v-if="draft.hasLoadFactor">负载因子<input v-model.trim="draft.loadFactor" inputmode="numeric" placeholder="0 可清除" /></label>
+          <label>优先级<Input v-model="draft.priority" inputmode="numeric" placeholder="沿用远端默认值" /></label>
+          <label v-if="draft.hasLoadFactor">负载因子<Input v-model="draft.loadFactor" inputmode="numeric" placeholder="0 可清除" /></label>
         </div>
-        <label v-if="editor === 'scheduler'" class="checkrow"><input v-model="draft.schedulable" type="checkbox" /> 可调度</label>
+        <label v-if="editor === 'scheduler'" class="checkrow"><Switch v-model="draft.schedulable" /> 可调度</label>
         <p v-if="editor === 'scheduler' && !draft.hasLoadFactor" class="hint">该版本或凭证无法读取负载因子。升级目标站后可修改。</p>
         <div class="form-actions">
-          <button type="button" class="button" :disabled="editBusy" @click="resetEditor">取消</button>
-          <button type="submit" class="button primary" :disabled="editBusy">预览修改</button>
+          <Button type="button" variant="outline" class="gap-1.5" :disabled="editBusy" @click="resetEditor">取消</Button>
+          <Button type="submit" variant="default" class="gap-1.5" :disabled="editBusy">预览修改</Button>
         </div>
       </form>
       <template v-else>
         <PreviewDiff :preview="preview" />
         <div class="form-actions">
-          <button type="button" class="button" :disabled="editBusy" @click="preview = undefined; editError = ''">返回修改</button>
-          <button type="button" class="button primary" :disabled="editBusy" @click="applyEdit">应用修改</button>
+          <Button type="button" variant="outline" class="gap-1.5" :disabled="editBusy" @click="preview = undefined; editError = ''">返回修改</Button>
+          <Button type="button" variant="default" class="gap-1.5" :disabled="editBusy" @click="applyEdit">应用修改</Button>
         </div>
       </template>
     </PanelDialog>
@@ -412,14 +437,16 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
       <Feedback :error="editError" />
       <p class="hint">移除 {{ disconnect.name || disconnect.account_id }} 在本站的关联，远端账户与调用 Key 会继续生效。</p>
       <div class="form-actions">
-        <button type="button" class="button" :disabled="editBusy" @click="disconnect = undefined">取消</button>
-        <button type="button" class="button danger" :disabled="editBusy" @click="disconnectBinding">移除关联</button>
+        <Button type="button" variant="outline" class="gap-1.5" :disabled="editBusy" @click="disconnect = undefined">取消</Button>
+        <Button type="button" variant="destructive" class="gap-1.5" :disabled="editBusy" @click="disconnectBinding">移除关联</Button>
       </div>
     </PanelDialog>
-  </section>
+  </AdminPage>
 </template>
 
 <style scoped>
 .inner-feedback { padding-inline: 14px; }
 .scheduler-note { border-bottom: 1px solid var(--line); padding-block: 10px; }
+.target-groups { display: grid; max-height: 125px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px 8px; }
+.target-groups legend { font-size: 13px; font-weight: 650; padding-inline: 4px; }
 </style>
