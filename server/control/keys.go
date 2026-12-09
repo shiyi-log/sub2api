@@ -82,6 +82,7 @@ func (in gatewayKeyMutation) keyInput() remote.KeyInput {
 
 func (s *Server) registerKeys(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/keys", s.listGatewayKeys)
+	mux.HandleFunc("GET /api/v1/external-sites/keys", externalSite.handler(s.listGatewayKeys))
 	mux.HandleFunc("GET /api/v1/accounts/{account_id}/keys", s.listAccountKeys)
 	mux.HandleFunc("POST /api/v1/accounts/{account_id}/keys", s.createGatewayKey)
 	mux.HandleFunc("PUT /api/v1/keys/{key_id}", s.updateGatewayKey)
@@ -92,6 +93,8 @@ func (s *Server) registerKeys(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/ccswitch", s.publishGatewayKey)
 	mux.HandleFunc("POST /api/v1/cc-switch/preview", s.previewCCProvider)
 	mux.HandleFunc("POST /api/v1/cc-switch/import", s.importCCProvider)
+	mux.HandleFunc("POST /api/v1/external-sites/cc-switch/preview", externalSite.handler(s.previewCCProvider))
+	mux.HandleFunc("POST /api/v1/external-sites/cc-switch/import", externalSite.handler(s.importCCProvider))
 	mux.HandleFunc("GET /api/v1/key-operations", s.listKeyOperations)
 	mux.HandleFunc("POST /api/v1/key-operations/{id}/reconcile", s.reconcileKeyOperation)
 }
@@ -167,10 +170,38 @@ func (s *Server) keysFor(ctx context.Context, accountID string) ([]GatewayKey, e
 }
 
 func (s *Server) listGatewayKeys(w http.ResponseWriter, r *http.Request) {
-	keys, err := s.keysFor(r.Context(), r.URL.Query().Get("account_id"))
+	ctx := r.Context()
+	keys, err := s.keysFor(ctx, r.URL.Query().Get("account_id"))
 	if err != nil {
 		problem(w, err)
 		return
+	}
+	if requestSiteRole(ctx) == externalSite {
+		sites, err := s.sites(ctx)
+		if err != nil {
+			problem(w, err)
+			return
+		}
+		sources := newExternalSources(sites)
+		accounts, err := s.store.List(ctx, "account", "")
+		if err != nil {
+			problem(w, err)
+			return
+		}
+		accountSites := make(map[string]string, len(accounts))
+		for _, account := range accounts {
+			accountSites[account.ID] = account.Scope
+		}
+		rows := make([]GatewayKey, 0, len(keys))
+		for _, key := range keys {
+			if key.AccountID != "" && accountSites[key.AccountID] != key.SiteID {
+				continue
+			}
+			if sources.check(key, false) == nil {
+				rows = append(rows, key)
+			}
+		}
+		keys = rows
 	}
 	reply(w, http.StatusOK, keys)
 }
@@ -728,6 +759,10 @@ func (s *Server) detachGatewayKey(w http.ResponseWriter, r *http.Request) {
 // loadGatewayKey is restricted to handlers performing an explicit gateway
 // operation. It never returns the full key in JSON.
 func (s *Server) loadGatewayKey(ctx context.Context, id string) (GatewayKey, string, error) {
+	return s.resolveGatewayKey(ctx, id, nil)
+}
+
+func (s *Server) resolveGatewayKey(ctx context.Context, id string, authorize func(GatewayKey) error) (GatewayKey, string, error) {
 	row, err := s.store.Get(ctx, gatewayKeyKind, id)
 	if err != nil {
 		return GatewayKey{}, "", err
@@ -735,6 +770,20 @@ func (s *Server) loadGatewayKey(ctx context.Context, id string) (GatewayKey, str
 	key, err := keyRecord(row)
 	if err != nil {
 		return GatewayKey{}, "", err
+	}
+	if authorize != nil {
+		if key.AccountID != "" {
+			account, err := s.store.Get(ctx, "account", key.AccountID)
+			if err != nil {
+				return key, "", err
+			}
+			if key.SiteID != account.Scope {
+				return key, "", ErrNotFound
+			}
+		}
+		if err := authorize(key); err != nil {
+			return key, "", err
+		}
 	}
 	if key.AccountID != "" {
 		account, client, auth, err := s.loadAccount(ctx, key.AccountID)
@@ -745,7 +794,13 @@ func (s *Server) loadGatewayKey(ctx context.Context, id string) (GatewayKey, str
 		if err != nil {
 			return key, "", err
 		}
+		key.SiteID = account.SiteID
 		key.Endpoint = gatewayEndpoint(site, account, key.GroupID)
+		if authorize != nil {
+			if err := authorize(key); err != nil {
+				return key, "", err
+			}
+		}
 		secret, err := client.RevealKey(ctx, auth, key.RemoteID)
 		if err != nil {
 			return key, "", err

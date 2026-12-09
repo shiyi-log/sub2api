@@ -130,18 +130,10 @@ func reachesOrigin(graph map[string][]string, source, target string) bool {
 	return false
 }
 
-func (s *Server) checkBindingCycle(ctx context.Context, target Site, next bindingDTO, existing []bindingDTO) error {
+func checkBindingCycle(sites []Site, target Site, next bindingDTO, existing []bindingDTO) error {
 	graph := make(map[string][]string)
-	siteRows, err := s.store.List(ctx, "site", "")
-	if err != nil {
-		return err
-	}
-	origins := make(map[string][]string, len(siteRows))
-	for _, row := range siteRows {
-		site, err := siteDTO(row)
-		if err != nil {
-			return err
-		}
+	origins := make(map[string][]string, len(sites))
+	for _, site := range sites {
 		for _, candidate := range []string{site.BaseURL, site.GatewayURL} {
 			host := siteOrigin(candidate)
 			if host != "" && !slices.Contains(origins[site.ID], host) {
@@ -195,13 +187,37 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if platform == "" {
 		return stage, invalidAdminInput()
 	}
-	source, key, err := s.loadGatewayKey(ctx, input.KeyID)
+	var prior bindingDTO
+	if input.BindingID != "" {
+		row, err := s.store.Get(ctx, bindingKind, input.BindingID)
+		if err != nil {
+			return stage, err
+		}
+		prior, err = decodeBinding(row)
+		if err != nil {
+			return stage, err
+		}
+		if prior.SiteID != site.ID || (input.AccountID != "" && input.AccountID != prior.AccountID) ||
+			prior.AccountID == "" || prior.Status != "bound" {
+			return stage, issue(409, "invalid_binding", "该绑定的目标或状态不匹配")
+		}
+		stage.current = row
+	}
+	sites, err := s.sites(ctx)
 	if err != nil {
 		return stage, err
 	}
-	if source.SiteID == site.ID || (source.Protocol != "" && source.Protocol != input.Protocol &&
-		platformForBinding(source.Protocol) != platform) {
-		return stage, issue(400, "incompatible_source", "调用 Key 与所选站点或协议不兼容")
+	sources := newExternalSources(sites)
+	keepExisting := prior.ID != "" && prior.KeyID == input.KeyID
+	source, key, err := s.resolveGatewayKey(ctx, input.KeyID, func(key GatewayKey) error {
+		if key.SiteID == site.ID || (key.Protocol != "" && key.Protocol != input.Protocol &&
+			platformForBinding(key.Protocol) != platform) {
+			return issue(400, "incompatible_source", "调用 Key 与所选站点或协议不兼容")
+		}
+		return sources.check(key, keepExisting)
+	})
+	if err != nil {
+		return stage, err
 	}
 	endpoint, err := nativeBindingURL(source.Endpoint, input.Protocol)
 	if err != nil {
@@ -248,21 +264,8 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	next := bindingDTO{SiteID: site.ID, KeyID: input.KeyID, GroupIDs: groupIDs, Protocol: input.Protocol,
 		Name: name, SourceSiteID: source.SiteID, SourceAccountID: source.AccountID, SourceURL: endpoint,
 		AccountID: input.AccountID, Status: "bound"}
-	if input.BindingID != "" {
-		row, err := s.store.Get(ctx, bindingKind, input.BindingID)
-		if err != nil {
-			return stage, err
-		}
-		prior, err := decodeBinding(row)
-		if err != nil {
-			return stage, err
-		}
-		if prior.SiteID != site.ID || (input.AccountID != "" && input.AccountID != prior.AccountID) ||
-			prior.AccountID == "" || prior.Status != "bound" {
-			return stage, issue(409, "invalid_binding", "该绑定的目标或状态不匹配")
-		}
-		next.ID, next.AccountID = row.ID, prior.AccountID
-		stage.current = row
+	if prior.ID != "" {
+		next.ID, next.AccountID = prior.ID, prior.AccountID
 		if input.Name == "" {
 			next.Name = prior.Name
 		}
@@ -286,7 +289,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 		}
 		bindings = append(bindings, old)
 	}
-	if err := s.checkBindingCycle(ctx, site, next, bindings); err != nil {
+	if err := checkBindingCycle(sites, site, next, bindings); err != nil {
 		return stage, err
 	}
 	var beforeManaged any
@@ -332,6 +335,10 @@ func (s *Server) bindingPreview(w http.ResponseWriter, r *http.Request) {
 	site, client, err := s.loadSite(ctx, input.SiteID)
 	if err != nil {
 		problem(w, err)
+		return
+	}
+	if site.Kind != remote.KindSub2API || !site.Owned {
+		problem(w, invalidAdminTarget())
 		return
 	}
 	auth, err := s.adminAuth(ctx, site.ID)

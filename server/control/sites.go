@@ -23,6 +23,41 @@ type Site struct {
 	HasAdmin   bool   `json:"has_admin"`
 }
 
+type siteRole uint8
+
+const (
+	anySite siteRole = iota
+	externalSite
+	ownedSite
+)
+
+type siteRoleKey struct{}
+
+func requestSiteRole(ctx context.Context) siteRole {
+	role, _ := ctx.Value(siteRoleKey{}).(siteRole)
+	return role
+}
+
+func (role siteRole) matches(site Site) bool {
+	return role == anySite || site.Owned == (role == ownedSite)
+}
+
+func (role siteRole) apply(site *Site) {
+	if role == anySite {
+		return
+	}
+	site.Owned = role == ownedSite
+	if site.Owned && site.Kind == "" {
+		site.Kind = remote.KindSub2API
+	}
+}
+
+func (role siteRole) handler(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		next(w, r.WithContext(context.WithValue(r.Context(), siteRoleKey{}, role)))
+	}
+}
+
 func siteDTO(r Record) (Site, error) {
 	var v Site
 	if err := json.Unmarshal(r.Data, &v); err != nil {
@@ -44,16 +79,33 @@ func (s *Server) makeClient(v Site) (*remote.Client, error) {
 }
 
 func (s *Server) loadSite(ctx context.Context, id string) (Site, *remote.Client, error) {
-	rec, err := s.store.Get(ctx, "site", id)
-	if err != nil {
-		return Site{}, nil, err
-	}
-	v, err := siteDTO(rec)
+	return s.loadSiteForRole(ctx, id, anySite)
+}
+
+func (s *Server) loadSiteForRole(ctx context.Context, id string, role siteRole) (Site, *remote.Client, error) {
+	_, v, err := s.siteRecord(ctx, id, role)
 	if err != nil {
 		return Site{}, nil, err
 	}
 	client, err := s.makeClient(v)
 	return v, client, err
+}
+
+func (s *Server) siteRecord(ctx context.Context, id string, role siteRole) (Record, Site, error) {
+	rec, err := s.store.Get(ctx, "site", id)
+	if err != nil {
+		return Record{}, Site{}, err
+	}
+	v, err := siteDTO(rec)
+	if err == nil && !role.matches(v) {
+		err = ErrNotFound
+	}
+	return rec, v, err
+}
+
+func (s *Server) requestSite(r *http.Request) (Site, *remote.Client, error) {
+	ctx := r.Context()
+	return s.loadSiteForRole(ctx, r.PathValue("site"), requestSiteRole(ctx))
 }
 
 func (s *Server) adminAuth(ctx context.Context, id string) (remote.Auth, error) {
@@ -80,28 +132,55 @@ func (s *Server) registerSites(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/sites/{site}", s.deleteSite)
 	mux.HandleFunc("PUT /api/v1/sites/{site}/admin-credential", s.setAdminCredential)
 	mux.HandleFunc("DELETE /api/v1/sites/{site}/admin-credential", s.clearAdminCredential)
+	s.registerSiteRole(mux, "/api/v1/external-sites", externalSite)
+	s.registerSiteRole(mux, "/api/v1/owned-sites", ownedSite)
 }
 
-func (s *Server) listSites(w http.ResponseWriter, r *http.Request) {
-	recs, err := s.store.List(r.Context(), "site", "")
+func (s *Server) registerSiteRole(mux *http.ServeMux, path string, role siteRole) {
+	mux.HandleFunc("GET "+path, role.handler(s.listSites))
+	mux.HandleFunc("POST "+path, role.handler(s.createSite))
+	mux.HandleFunc("GET "+path+"/{site}", role.handler(s.getSite))
+	mux.HandleFunc("PUT "+path+"/{site}", role.handler(s.updateSite))
+	mux.HandleFunc("DELETE "+path+"/{site}", role.handler(s.deleteSite))
+	mux.HandleFunc("PUT "+path+"/{site}/admin-credential", role.handler(s.setAdminCredential))
+	mux.HandleFunc("DELETE "+path+"/{site}/admin-credential", role.handler(s.clearAdminCredential))
+}
+
+func (s *Server) sites(ctx context.Context) ([]Site, error) {
+	recs, err := s.store.List(ctx, "site", "")
 	if err != nil {
-		problem(w, err)
-		return
+		return nil, err
 	}
 	out := make([]Site, 0, len(recs))
 	for _, rec := range recs {
 		v, err := siteDTO(rec)
 		if err != nil {
-			problem(w, err)
-			return
+			return nil, err
 		}
 		out = append(out, v)
 	}
-	reply(w, 200, out)
+	return out, nil
+}
+
+func (s *Server) listSites(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sites, err := s.sites(ctx)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	role := requestSiteRole(ctx)
+	result := make([]Site, 0, len(sites))
+	for _, site := range sites {
+		if role.matches(site) {
+			result = append(result, site)
+		}
+	}
+	reply(w, 200, result)
 }
 
 func (s *Server) getSite(w http.ResponseWriter, r *http.Request) {
-	v, _, err := s.loadSite(r.Context(), r.PathValue("site"))
+	v, _, err := s.requestSite(r)
 	if err != nil {
 		problem(w, err)
 		return
@@ -127,6 +206,8 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
+	ctx := r.Context()
+	requestSiteRole(ctx).apply(&input)
 	if err := validateSite(&input); err != nil {
 		problem(w, err)
 		return
@@ -142,56 +223,59 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 	}
 	input.ID = ""
 	input.HasAdmin = false
-	rec, err := s.store.Insert(r.Context(), Record{Kind: "site", Key: input.Kind + ":" + input.BaseURL, Data: jsonData(input)})
+	err = s.store.WithLock(ctx, "remote-bindings", func() error {
+		rec, err := s.store.Insert(ctx, Record{Kind: "site", Key: input.Kind + ":" + input.BaseURL, Data: jsonData(input)})
+		input.ID = rec.ID
+		return err
+	})
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	input.ID = rec.ID
-	s.audit(r.Context(), "site.create", input.ID, input.ID, "ok")
+	s.audit(ctx, "site.create", input.ID, input.ID, "ok")
 	reply(w, 201, input)
 }
 
 func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	rec, err := s.store.Get(ctx, "site", r.PathValue("site"))
+	ctx, id := r.Context(), r.PathValue("site")
+	role := requestSiteRole(ctx)
+	var input Site
+	if err := decode(r, &input); err != nil {
+		problem(w, err)
+		return
+	}
+	role.apply(&input)
+	if err := validateSite(&input); err != nil {
+		problem(w, err)
+		return
+	}
+	client, err := s.makeClient(input)
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	v, err := siteDTO(rec)
-	if err == nil {
-		var input Site
-		err = decode(r, &input)
-		if err == nil {
-			err = validateSite(&input)
-		}
-		if err == nil {
-			var client *remote.Client
-			client, err = s.makeClient(input)
-			if err == nil {
-				input.BaseURL = client.BaseURL()
-				if input.GatewayURL != "" {
-					input.GatewayURL = client.GatewayURL()
-				}
-			}
-		}
-		if err == nil {
-			if input.Kind != v.Kind || input.BaseURL != v.BaseURL ||
-				input.GatewayURL != v.GatewayURL || input.Legacy != v.Legacy {
-				err = issue(409, "site_origin_fixed", "请为新地址建立独立站点，避免把原有密钥发送到其他站点")
-			} else {
-				v.Name, v.Owned, v.Poll = input.Name, input.Owned, input.Poll
-			}
-		}
+	input.BaseURL = client.BaseURL()
+	if input.GatewayURL != "" {
+		input.GatewayURL = client.GatewayURL()
 	}
+	var v Site
+	err = s.store.withLocks(ctx, []string{"remote-bindings", "site:" + id}, func() error {
+		rec, current, err := s.siteRecord(ctx, id, role)
+		if err != nil {
+			return err
+		}
+		if input.Kind != current.Kind || input.BaseURL != current.BaseURL ||
+			input.GatewayURL != current.GatewayURL || input.Legacy != current.Legacy {
+			return issue(409, "site_origin_fixed", "请为新地址建立独立站点，避免把原有密钥发送到其他站点")
+		}
+		current.Name, current.Owned, current.Poll = input.Name, input.Owned, input.Poll
+		rec.Data = jsonData(current)
+		rec.Secret = nil
+		_, err = s.store.Update(ctx, rec)
+		v = current
+		return err
+	})
 	if err != nil {
-		problem(w, err)
-		return
-	}
-	rec.Data = jsonData(v)
-	rec.Secret = nil
-	if _, err := s.store.Update(ctx, rec); err != nil {
 		problem(w, err)
 		return
 	}
@@ -202,6 +286,11 @@ func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
 func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("site")
 	err := s.store.withLocks(ctx, []string{"remote-bindings", "site:" + id}, func() error {
+		if role := requestSiteRole(ctx); role != anySite {
+			if _, _, err := s.siteRecord(ctx, id, role); err != nil {
+				return err
+			}
+		}
 		return s.detachSite(ctx, id)
 	})
 	if err != nil {
@@ -260,7 +349,7 @@ func (s *Server) setAdminCredential(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(400, "invalid_credential", "管理令牌或用户 ID 有误"))
 		return
 	}
-	v, client, err := s.loadSite(ctx, id)
+	v, client, err := s.requestSite(r)
 	if err != nil {
 		problem(w, err)
 		return
@@ -284,7 +373,7 @@ func (s *Server) setAdminCredential(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
-	rec, err := s.store.Get(ctx, "site", id)
+	rec, _, err := s.siteRecord(ctx, id, requestSiteRole(ctx))
 	if err == nil {
 		rec.Secret = jsonData(auth)
 		_, err = s.store.Update(ctx, rec)
@@ -299,12 +388,13 @@ func (s *Server) setAdminCredential(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) clearAdminCredential(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("site")
-	rec, err := s.store.Get(ctx, "site", id)
+	role := requestSiteRole(ctx)
+	rec, _, err := s.siteRecord(ctx, id, role)
 	if err == nil {
 		rec.Secret = []byte{}
 		_, err = s.store.Update(ctx, rec)
 	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
+	if err != nil && (role != anySite || !errors.Is(err, ErrNotFound)) {
 		problem(w, err)
 		return
 	}

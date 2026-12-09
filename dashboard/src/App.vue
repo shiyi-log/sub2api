@@ -15,16 +15,19 @@ import Feedback from './components/Feedback.vue';
 import { useWork } from './workflow';
 
 const menus = [
-  { path: '/', name: '站点与账号', icon: Cloud },
+  { path: '/external-sites', name: '外部接入', icon: Cloud },
+  { path: '/owned-sites', name: '自有站点', icon: Network },
   { path: '/groups', name: '分组与模型', icon: Layers },
   { path: '/keys', name: 'API Key', icon: KeyRound },
-  { path: '/upstreams', name: '自有站与上游', icon: Network },
   { path: '/prices', name: '单次请求比价', icon: CircleDollarSign },
   { path: '/audit', name: '操作记录', icon: Activity },
 ];
 const route = useRoute();
 const router = useRouter();
-const title = computed(() => menus.find(({ path }) => path === route.path)?.name ?? '管理台');
+const isExternalKeys = computed(() => route.name === 'keys' && route.query.scope === 'external');
+const title = computed(() => isExternalKeys.value ? '上游密钥' : menus.find(({ path }) => path === route.path)?.name ?? '管理台');
+const activeMenu = computed(() => isExternalKeys.value ? '/external-sites' : route.path);
+const pageKey = computed(() => isExternalKeys.value ? 'external-keys' : route.path);
 const isMobile = useMediaQuery('(max-width: 760px)');
 const collapsed = shallowRef(isMobile.value);
 watch(isMobile, (value) => { collapsed.value = value; });
@@ -139,7 +142,7 @@ onUnmounted(() => window.removeEventListener('manager:unauthorized', clearSessio
     <template #menu>
       <nav class="main-nav" aria-label="功能导航" :aria-hidden="isMobile && collapsed || undefined"
         :inert="isMobile && collapsed">
-        <VbenMenu :menus="menus" :default-active="route.path" :collapse="collapsed && !isMobile"
+        <VbenMenu :menus="menus" :default-active="activeMenu" :collapse="collapsed && !isMobile"
           theme="light" @select="selectMenu" />
       </nav>
     </template>
@@ -147,10 +150,10 @@ onUnmounted(() => window.removeEventListener('manager:unauthorized', clearSessio
       <div class="topbar">
         <Breadcrumb aria-label="当前位置">
           <BreadcrumbList class="topbar-crumb">
-            <BreadcrumbItem v-if="route.path !== '/' && !isMobile">
+            <BreadcrumbItem v-if="route.name !== 'external-sites' && !isMobile">
               <BreadcrumbLink as-child><RouterLink to="/">管理台</RouterLink></BreadcrumbLink>
             </BreadcrumbItem>
-            <BreadcrumbSeparator v-if="route.path !== '/' && !isMobile" />
+            <BreadcrumbSeparator v-if="route.name !== 'external-sites' && !isMobile" />
             <BreadcrumbItem><BreadcrumbPage>{{ title }}</BreadcrumbPage></BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
@@ -175,7 +178,7 @@ onUnmounted(() => window.removeEventListener('manager:unauthorized', clearSessio
     <template #content>
       <main class="workspace">
         <Feedback :error="error" />
-        <RouterView />
+        <RouterView :key="pageKey" />
       </main>
     </template>
   </VbenAdminLayout>

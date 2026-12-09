@@ -225,7 +225,11 @@ func TestBindingWorkflow(t *testing.T) {
 			if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
 				t.Errorf("invalid scheduler update: %v", err)
 			}
-			if len(patch) != 3 {
+			if credentials, ok := patch["credentials"].(map[string]any); ok {
+				if credentials["api_key"] != apiKey || credentials["base_url"] != source.URL {
+					t.Error("unexpected legacy binding update credentials")
+				}
+			} else if len(patch) != 3 {
 				t.Error("scheduler update sent unrelated fields")
 			}
 			for k, v := range patch {
@@ -247,13 +251,19 @@ func TestBindingWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	key, err := store.Insert(ctx, Record{Kind: gatewayKeyKind, Data: jsonData(GatewayKey{
-		Name: "Binding source", Endpoint: source.URL, Protocol: "openai_chat", Enabled: true,
+		Name: "Binding source", Endpoint: source.URL, Protocol: "openai_chat", Status: "imported", Enabled: true,
 	}), Secret: []byte(apiKey)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceSite := Site{Kind: remote.KindSub2API, Name: "Legacy source role", BaseURL: source.URL}
+	sourceRow, err := store.Insert(ctx, Record{Kind: "site", Key: "source-" + randomID(8), Data: jsonData(sourceSite)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	mux := http.NewServeMux()
+	s.registerSites(mux)
 	s.registerAdmin(mux)
 	call := func(method, route string, body any, code int) map[string]any {
 		t.Helper()
@@ -275,12 +285,30 @@ func TestBindingWorkflow(t *testing.T) {
 		Protocol: "openai_chat", Priority: &priority, LoadFactor: &factor}
 	result := call("POST", "/api/v1/bindings/preview", input, 200)
 	apply := applyInput{PreviewID: result["id"].(string)}
+	sourceSite.Owned = true
+	call("PUT", "/api/v1/sites/"+sourceRow.ID, sourceSite, 200)
+	result = call("POST", "/api/v1/bindings/preview", input, 400)
+	if result["error"].(map[string]any)["code"] != "owned_upstream_source" {
+		t.Fatalf("owned endpoint alias was not rejected: %v", result)
+	}
+	call("POST", "/api/v1/bindings/apply", apply, 400)
+	sourceSite.Owned = false
+	call("PUT", "/api/v1/sites/"+sourceRow.ID, sourceSite, 200)
 	call("POST", "/api/v1/bindings/apply", apply, 409)
+	sourceSite.Owned = true
+	call("PUT", "/api/v1/sites/"+sourceRow.ID, sourceSite, 200)
 	result = call("POST", "/api/v1/bindings/apply", apply, 200)
 	if result["status"] != "bound" || result["account_id"] != "81" {
 		t.Fatal("failed to recover the account from the original operation")
 	}
 	bindingID := result["id"].(string)
+	call("POST", "/api/v1/bindings/preview", input, 400)
+	input.BindingID = bindingID
+	legacyUpdate := call("POST", "/api/v1/bindings/preview", input, 200)
+	call("POST", "/api/v1/bindings/apply", applyInput{PreviewID: legacyUpdate["id"].(string)}, 200)
+	sourceSite.Owned = false
+	call("PUT", "/api/v1/sites/"+sourceRow.ID, sourceSite, 200)
+	input.BindingID = ""
 	call("POST", "/api/v1/bindings/preview", input, 409)
 	schedulable := false
 	priority, factor = 1, 0

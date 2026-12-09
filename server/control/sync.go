@@ -113,6 +113,11 @@ func (s *Server) syncAccountRequest(w http.ResponseWriter, r *http.Request) {
 func (s *Server) syncAccount(ctx context.Context, id string) (Account, error) {
 	var result Account
 	err := s.store.WithLock(ctx, "account.sync:"+id, func() error {
+		if requestSiteRole(ctx) != anySite {
+			if _, err := s.requestAccountRecord(ctx, id); err != nil {
+				return err
+			}
+		}
 		checkCtx, stopCheck := context.WithTimeout(ctx, 42*time.Second)
 		defer stopCheck()
 		base, client, auth, connectionErr := s.loadAccountLocked(checkCtx, id)
