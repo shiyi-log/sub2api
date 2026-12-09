@@ -41,6 +41,7 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
+      source_dir: ${{ steps.layout.outputs.dir }}
       sha: ${{ steps.plan.outputs.sha }}
       owner_lower: ${{ steps.plan.outputs.owner_lower }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -55,18 +56,22 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Preserve tooling for releases of older tags
-        run: cp -R .github/release-tools "$RUNNER_TEMP/release-tools"
+        run: cp -R sub2api/.github/release-tools "$RUNNER_TEMP/release-tools"
       - name: Checkout selected application source
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
+      - name: Detect the Sub2API source layout at the selected ref
+        id: layout
+        run: bash "$RUNNER_TEMP/release-tools/source-dir.sh"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
       - name: Resolve one source commit and target matrix
         id: plan
+        working-directory: ${{ steps.layout.outputs.dir }}
         env:
           REQUESTED_REF: ${{ inputs.tag || github.ref_name }}
           ALLOW_VERSION_MISMATCH: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_version_mismatch == true }}
@@ -86,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: version-file
-          path: backend/cmd/server/VERSION
+          path: ${{ steps.layout.outputs.dir }}/backend/cmd/server/VERSION
           retention-days: 1
 
   build-frontend:
@@ -103,15 +108,15 @@ jobs:
         with:
           node-version: '24'
           cache: pnpm
-          cache-dependency-path: frontend/pnpm-lock.yaml
+          cache-dependency-path: ${{ needs.prepare.outputs.source_dir }}/frontend/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-        working-directory: frontend
+        working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
       - run: pnpm run build
-        working-directory: frontend
+        working-directory: ${{ needs.prepare.outputs.source_dir }}/frontend
       - uses: actions/upload-artifact@v7
         with:
           name: frontend-dist
-          path: backend/internal/web/dist/
+          path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
           retention-days: 1
 
   build-binaries:
@@ -135,14 +140,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: version-file
-          path: backend/cmd/server/
+          path: ${{ needs.prepare.outputs.source_dir }}/backend/cmd/server/
       - uses: actions/download-artifact@v8
         with:
           name: frontend-dist
-          path: backend/internal/web/dist/
+          path: ${{ needs.prepare.outputs.source_dir }}/backend/internal/web/dist/
       - uses: actions/setup-go@v6
         with:
-          go-version-file: backend/go.mod
+          go-version-file: ${{ needs.prepare.outputs.source_dir }}/backend/go.mod
           check-latest: false
           cache: false
       - name: Verify Go version
@@ -154,15 +159,16 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-${{ needs.prepare.outputs.sha }}
+          key: release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles(format('{0}/backend/go.mod', needs.prepare.outputs.source_dir), format('{0}/backend/go.sum', needs.prepare.outputs.source_dir)) }}-${{ needs.prepare.outputs.sha }}
           restore-keys: |
-            release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles('backend/go.mod', 'backend/go.sum') }}-
+            release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-${{ hashFiles(format('{0}/backend/go.mod', needs.prepare.outputs.source_dir), format('{0}/backend/go.sum', needs.prepare.outputs.source_dir)) }}-
             release-go-${{ runner.os }}-${{ runner.arch }}-${{ matrix.goos }}-${{ matrix.goarch }}-
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
       - name: Select one GoReleaser target
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
         env:
           TARGET_OS: ${{ matrix.goos }}
           TARGET_ARCH: ${{ matrix.goarch }}
@@ -171,6 +177,7 @@ jobs:
         uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
+          workdir: ${{ needs.prepare.outputs.source_dir }}
           args: release --snapshot --clean --skip=validate,publish,docker,announce --config=${{ runner.temp }}/goreleaser.matrix.yaml
         env:
           GITHUB_REPO_OWNER: ${{ github.repository_owner }}
@@ -179,6 +186,7 @@ jobs:
           DOCKERHUB_USERNAME: skip
           TAG_MESSAGE: ''
       - name: Verify and collect the target archive
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
         env:
           TARGET_OS: ${{ matrix.goos }}
           TARGET_ARCH: ${{ matrix.goarch }}
@@ -187,7 +195,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-binary-${{ matrix.goos }}-${{ matrix.goarch }}
-          path: matrix-output/
+          path: ${{ needs.prepare.outputs.source_dir }}/matrix-output/
           if-no-files-found: error
           retention-days: 1
       - name: Save updated target cache
@@ -223,20 +231,21 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           pattern: release-binary-*
-          path: release-input
+          path: ${{ needs.prepare.outputs.source_dir }}/release-input
           merge-multiple: true
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - run: python -m pip install -r "$RUNNER_TEMP/release-tools/requirements-release.txt"
       - name: Verify complete matrix and prepare Docker contexts
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
         run: |
           args=(--version "$RELEASE_VERSION" --sha "$RELEASE_SHA" --input release-input --output .release-context)
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
           python "$RUNNER_TEMP/release-tools/release_matrix.py" contexts "${args[@]}"
       - uses: actions/setup-go@v6
         with:
-          go-version-file: backend/go.mod
+          go-version-file: ${{ needs.prepare.outputs.source_dir }}/backend/go.mod
           cache: false
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -258,6 +267,7 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build images and publish manifests
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
         run: bash "$RUNNER_TEMP/release-tools/release-images.sh"
@@ -272,6 +282,7 @@ jobs:
             echo "$DELIMITER"
           } >> "$GITHUB_OUTPUT"
       - name: Prepare publication-only GoReleaser config
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
         run: |
           args=(publish --output "$RUNNER_TEMP/goreleaser.publisher.yaml")
           if [[ "$SIMPLE_RELEASE" == true ]]; then args+=(--simple); fi
@@ -280,6 +291,7 @@ jobs:
         uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
+          workdir: ${{ needs.prepare.outputs.source_dir }}
           args: release --clean --skip=validate,before,docker ${{ env.DRY_RUN == 'true' && '--snapshot --skip=publish,announce' || '' }} --config=${{ runner.temp }}/goreleaser.publisher.yaml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -295,9 +307,9 @@ jobs:
         with:
           name: release-dry-run-report
           path: |
-            dist/checksums.txt
-            dist/artifacts.json
-            dist/metadata.json
+            ${{ needs.prepare.outputs.source_dir }}/dist/checksums.txt
+            ${{ needs.prepare.outputs.source_dir }}/dist/artifacts.json
+            ${{ needs.prepare.outputs.source_dir }}/dist/metadata.json
           if-no-files-found: error
           retention-days: 3
 
@@ -312,7 +324,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ secrets.DOCKERHUB_USERNAME }}/sub2api
           short-description: "Sub2API - AI API Gateway Platform"
-          readme-filepath: ./deploy/DOCKER.md
+          readme-filepath: ${{ needs.prepare.outputs.source_dir }}/deploy/DOCKER.md
 
       # Send Telegram notification
       - name: Send Telegram Notification
