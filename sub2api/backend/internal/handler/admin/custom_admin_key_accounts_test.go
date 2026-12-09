@@ -21,12 +21,14 @@ import (
 
 func TestScopedAdminAccountDTORedactsSecretsAndForeignGroups(t *testing.T) {
 	p := adminaccess.Policy{Rules: []adminaccess.Rule{{Permissions: []string{"accounts.read"}, GroupIDs: []int64{1}, AccountTypes: []string{"oauth"}}}}
-	a := &service.Account{ID: 9, Type: "oauth", GroupIDs: []int64{1, 2}, Credentials: map[string]any{"access_token": "TOP_SECRET", "refresh_token": "REFRESH_SECRET", "base_url": "URL_SECRET", "model_mapping": map[string]any{"alias": "target", "invalid": map[string]any{"token": "NESTED_SECRET"}}}, Extra: map[string]any{"private": "EXTRA_SECRET"}}
+	loadFactor := 4
+	a := &service.Account{ID: 9, Type: "oauth", LoadFactor: &loadFactor, GroupIDs: []int64{1, 2}, Credentials: map[string]any{"access_token": "TOP_SECRET", "refresh_token": "REFRESH_SECRET", "base_url": "URL_SECRET", "model_mapping": map[string]any{"alias": "target", "invalid": map[string]any{"token": "NESTED_SECRET"}}}, Extra: map[string]any{"private": "EXTRA_SECRET"}}
 	body, _ := json.Marshal(scopedAdminAccountDTO(a, p))
 	s := string(body)
 	if strings.Contains(s, "SECRET") || strings.Contains(s, "extra") {
 		t.Fatalf("泄漏敏感字段: %s", s)
 	}
+	require.Contains(t, s, `"load_factor":4`)
 	require.Contains(t, s, `"credentials":{"model_mapping":{"alias":"target"}}`)
 	if !strings.Contains(s, `"group_ids":[1]`) {
 		t.Fatalf("泄漏越权组: %s", s)
