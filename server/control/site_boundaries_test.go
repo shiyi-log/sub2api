@@ -149,4 +149,53 @@ func TestSiteWorkflowBoundaries(t *testing.T) {
 	if !keyIDs[imported.ID] || !keyIDs[standalone.ID] || keyIDs[legacyOwned.ID] || keyIDs[alias.ID] {
 		t.Fatal("external key list misclassified imported, owned, or aliased keys")
 	}
+
+	var gateway Site
+	call("POST", external, Site{Name: "Imported gateway", Kind: "gateway",
+		BaseURL: "https://127.0.0.1:19104/relay"}, 201, &gateway)
+	var linked GatewayKey
+	call("POST", external+"/cc-switch/import", ccImportInput{Link: makeImport(gateway.BaseURL), SiteID: gateway.ID}, 201, &linked)
+	before, err := store.Get(ctx, "gateway_key", linked.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/user/self" ||
+			r.Header.Get("Authorization") != "Bearer "+secret || r.Header.Get("New-Api-User") != "17" {
+			t.Error("登录凭证必须发往配置的 New API 面板和账号")
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		reply(w, 200, map[string]any{"success": true, "data": map[string]any{"id": 17}})
+	}))
+	defer panel.Close()
+
+	configured := Site{Name: gateway.Name, Kind: "newapi", BaseURL: panel.URL + "/", Legacy: true}
+	gatewayPath := external + "/" + gateway.ID
+	call("PUT", legacy+"/"+gateway.ID, configured, 409, nil)
+	repoint := configured
+	repoint.GatewayURL = "https://127.0.0.1:19105"
+	call("PUT", gatewayPath, repoint, 409, nil)
+	var promoted Site
+	call("PUT", gatewayPath, configured, 200, &promoted)
+	if promoted.ID != gateway.ID || promoted.Owned || promoted.Kind != "newapi" || !promoted.Legacy ||
+		promoted.BaseURL != panel.URL || promoted.GatewayURL != gateway.BaseURL {
+		t.Fatalf("网关面板配置未正确保存：%+v", promoted)
+	}
+	stored, err := store.GetByKey(ctx, "site", "", "newapi:"+panel.URL)
+	if err != nil || stored.ID != gateway.ID {
+		t.Fatalf("站点去重标识未更新：%v", err)
+	}
+	after, err := store.Get(ctx, "gateway_key", linked.ID)
+	if err != nil || string(after.Data) != string(before.Data) || string(after.Secret) != string(before.Secret) {
+		t.Fatalf("原调用密钥记录已变化：%v", err)
+	}
+	var authenticated Account
+	call("POST", gatewayPath+"/accounts", accountInput{Name: "Legacy account", Token: secret, UserID: 17}, 201, &authenticated)
+	if authenticated.SiteID != gateway.ID || authenticated.RemoteID != "17" {
+		t.Fatal("账号未绑定到已有网关站点")
+	}
+	configured.BaseURL = "https://127.0.0.1:19106"
+	configured.GatewayURL = promoted.GatewayURL
+	call("PUT", gatewayPath, configured, 409, nil)
 }
