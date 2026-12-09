@@ -93,6 +93,8 @@ func asIssue(err error) *apiIssue {
 			return &apiIssue{409, "authorization", "站点授权失效，请重新绑定凭证"}
 		case "permission":
 			return &apiIssue{403, "permission", "站点拒绝操作，请检查远端权限"}
+		case "admin_compliance_required":
+			return &apiIssue{423, "admin_compliance_required", "请先登录该 Sub2API 原后台，完成管理员合规确认"}
 		case "rate_limited":
 			return &apiIssue{429, "rate_limited", "站点限流，请稍后重试"}
 		case "not_found":
