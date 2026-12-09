@@ -1,26 +1,32 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, shallowRef, watch } from 'vue';
-import { RouterLink, RouterView, useRoute } from 'vue-router';
+import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import { useMediaQuery } from '@vueuse/core';
 import { VbenAdminLayout } from '@vben-core/layout-ui';
-import { Activity, ArrowRight, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, LogOut, Menu, Network, ServerCog } from '@vben-core/icons';
+import { Menu as VbenMenu } from '@vben-core/menu-ui';
+import {
+  Avatar, AvatarFallback, Breadcrumb, BreadcrumbItem, BreadcrumbLink,
+  BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator, DropdownMenu,
+  DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Input, VbenButton,
+} from '@vben-core/shadcn-ui';
+import { Activity, ArrowRight, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, LogOut, Network, ServerCog } from '@vben-core/icons';
 import { api, RequestError, setSession, type Session } from './api';
 import Feedback from './components/Feedback.vue';
 import { useWork } from './workflow';
 
-const nav = [
-  { to: '/', title: '站点与账号', icon: Cloud },
-  { to: '/groups', title: '分组与模型', icon: Layers },
-  { to: '/keys', title: 'API Key', icon: KeyRound },
-  { to: '/upstreams', title: '自有站与上游', icon: Network },
-  { to: '/prices', title: '单次请求比价', icon: CircleDollarSign },
-  { to: '/audit', title: '操作记录', icon: Activity },
+const menus = [
+  { path: '/', name: '站点与账号', icon: Cloud },
+  { path: '/groups', name: '分组与模型', icon: Layers },
+  { path: '/keys', name: 'API Key', icon: KeyRound },
+  { path: '/upstreams', name: '自有站与上游', icon: Network },
+  { path: '/prices', name: '单次请求比价', icon: CircleDollarSign },
+  { path: '/audit', name: '操作记录', icon: Activity },
 ];
 const route = useRoute();
-const realTitle = computed(() => nav.find(({ to }) => to === route.path)?.title ?? nav[0].title);
+const router = useRouter();
+const title = computed(() => menus.find(({ path }) => path === route.path)?.name ?? '管理台');
 const isMobile = useMediaQuery('(max-width: 760px)');
 const collapsed = shallowRef(isMobile.value);
-const accountMenu = shallowRef(false);
 watch(isMobile, (value) => { collapsed.value = value; });
 
 const session = shallowRef<Session>();
@@ -31,7 +37,17 @@ const { busy, error, run } = useWork();
 function clearSession(): void {
   session.value = undefined;
   setSession(undefined);
-  accountMenu.value = false;
+}
+
+function closeMobileMenu(): void {
+  if (isMobile.value) {
+    collapsed.value = true;
+  }
+}
+
+async function selectMenu(path: string): Promise<void> {
+  await router.push(path);
+  closeMobileMenu();
 }
 
 function authenticate(value: Session): void {
@@ -95,9 +111,12 @@ onUnmounted(() => window.removeEventListener('manager:unauthorized', clearSessio
       <p>登录后管理中转站点、密钥和模型分组。</p>
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="login">
-        <label>管理员账号<input v-model.trim="credentials.username" autocomplete="username" required /></label>
-        <label>密码<input v-model="credentials.password" type="password" autocomplete="current-password" required /></label>
-        <button type="submit" class="button primary" :disabled="busy">{{ busy ? '正在登录…' : '登录' }} <ArrowRight :size="17" /></button>
+        <label>管理员账号<Input v-model.trim="credentials.username" autocomplete="username" required /></label>
+        <label>密码<Input v-model="credentials.password" type="password" autocomplete="current-password" required /></label>
+        <VbenButton type="submit" :loading="busy" class="login-button">
+          {{ busy ? '正在登录…' : '登录' }}
+          <ArrowRight v-if="!busy" :size="17" />
+        </VbenButton>
       </form>
     </section>
   </main>
@@ -106,43 +125,144 @@ onUnmounted(() => window.removeEventListener('manager:unauthorized', clearSessio
     v-else
     v-model:sidebar-collapse="collapsed"
     :sidebar-width="232" :header-height="64" :tabbar-enable="false"
-    :sidebar-theme="'light'" :header-theme="'light'" :is-mobile="isMobile"
+    sidebar-theme="light" header-theme="light" :is-mobile="isMobile"
     :sidebar-draggable="false" :sidebar-fixed-button="false" :sidebar-collapsed-button="false"
-    :header-toggle-sidebar-button="false"
+    :sidebar-expand-on-hover="true"
+    @toggle-sidebar="collapsed = !collapsed"
   >
     <template #logo>
-      <RouterLink to="/" class="brand" @click="isMobile && (collapsed = true)">
+      <RouterLink to="/" class="brand" aria-label="Sub2API 管理台" @click="closeMobileMenu">
         <span class="brand-icon"><ServerCog :size="21" /></span>
-        <span v-if="!collapsed || isMobile">Sub2API 管理台</span>
+        <span v-if="!collapsed || isMobile" class="brand-name">Sub2API 管理台</span>
       </RouterLink>
     </template>
     <template #menu>
-      <nav class="main-nav" aria-label="功能导航">
-        <RouterLink v-for="item in nav" :key="item.to" :to="item.to" class="nav-item"
-          :title="item.title" :aria-label="item.title" @click="isMobile && (collapsed = true)">
-          <component :is="item.icon" :size="18" />
-          <span v-if="!collapsed || isMobile">{{ item.title }}</span>
-        </RouterLink>
+      <nav class="main-nav" aria-label="功能导航" :aria-hidden="isMobile && collapsed || undefined"
+        :inert="isMobile && collapsed">
+        <VbenMenu :menus="menus" :default-active="route.path" :collapse="collapsed && !isMobile"
+          theme="light" @select="selectMenu" />
       </nav>
     </template>
     <template #header>
       <div class="topbar">
-        <div class="topbar-crumb">
-          <button type="button" class="icon-button" aria-label="切换侧边栏" :aria-expanded="!collapsed" @click="collapsed = !collapsed"><Menu :size="20" /></button>
-          <span class="crumb-home">管理台</span><span class="crumb-divider">/</span><span>{{ realTitle }}</span>
-        </div>
-        <div class="session-control">
-          <button type="button" class="button account-button" :aria-expanded="accountMenu" @click="accountMenu = !accountMenu">
-            <span class="avatar">{{ session.username.slice(0, 1).toUpperCase() }}</span>
-            <span>{{ session.username }}</span><ChevronDown :size="14" />
-          </button>
-          <section v-if="accountMenu" class="session-popup">
-            <Feedback :error="error" />
-            <button type="button" class="button" :disabled="busy" @click="logout"><LogOut :size="15" /> 退出登录</button>
-          </section>
-        </div>
+        <Breadcrumb aria-label="当前位置">
+          <BreadcrumbList class="topbar-crumb">
+            <BreadcrumbItem v-if="route.path !== '/' && !isMobile">
+              <BreadcrumbLink as-child><RouterLink to="/">管理台</RouterLink></BreadcrumbLink>
+            </BreadcrumbItem>
+            <BreadcrumbSeparator v-if="route.path !== '/' && !isMobile" />
+            <BreadcrumbItem><BreadcrumbPage>{{ title }}</BreadcrumbPage></BreadcrumbItem>
+          </BreadcrumbList>
+        </Breadcrumb>
+        <DropdownMenu>
+          <DropdownMenuTrigger as-child>
+            <VbenButton type="button" variant="ghost" class="account-button" :aria-label="`${session.username}，账号菜单`">
+              <Avatar class="size-7">
+                <AvatarFallback class="account-avatar">{{ session.username.slice(0, 1).toUpperCase() }}</AvatarFallback>
+              </Avatar>
+              <span class="account-name">{{ session.username }}</span>
+              <ChevronDown :size="14" />
+            </VbenButton>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" :side-offset="8">
+            <DropdownMenuItem :disabled="busy" @select="logout">
+              <LogOut class="mr-2 size-4" /> 退出登录
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       </div>
     </template>
-    <template #content><main class="workspace"><RouterView /></main></template>
+    <template #content>
+      <main class="workspace">
+        <Feedback :error="error" />
+        <RouterView />
+      </main>
+    </template>
   </VbenAdminLayout>
 </template>
+
+<style scoped>
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 64px;
+  padding: 0 14px;
+  color: var(--ink);
+  font-size: 16px;
+  font-weight: 740;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.brand-icon {
+  display: inline-grid;
+  flex: 0 0 auto;
+  width: 33px;
+  height: 33px;
+  place-items: center;
+  border-radius: 8px;
+  background: #123b42;
+  color: #c1f6e8;
+}
+
+.main-nav {
+  padding: 12px 8px;
+}
+
+.main-nav :deep(.vben-menu-item:focus-visible) {
+  outline: 2px solid hsl(var(--ring));
+  outline-offset: -2px;
+}
+
+.topbar {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-inline: 8px 14px;
+}
+
+.topbar-crumb {
+  white-space: nowrap;
+}
+
+.account-button {
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.account-avatar {
+  background: hsl(var(--accent));
+  color: hsl(var(--accent-foreground));
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.account-name {
+  max-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.login-button {
+  justify-content: space-between;
+}
+
+@media (max-width: 760px) {
+  header .brand {
+    padding-inline: 5px;
+  }
+
+  header .brand-name,
+  .account-name {
+    display: none;
+  }
+
+  .topbar {
+    padding-inline: 4px 8px;
+  }
+}
+</style>

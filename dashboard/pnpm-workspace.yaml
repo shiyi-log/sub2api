@@ -8,6 +8,7 @@ catalog:
   "@tanstack/vue-store": ^0.11.0
   "@types/lodash.clonedeep": ^4.5.9
   "@types/nprogress": ^0.2.3
+  "@types/qs": ^6.15.1
   "@types/sortablejs": ^1.15.9
   "@vue/shared": ^3.5.34
   "@vueuse/core": ^14.3.0
@@ -19,6 +20,7 @@ catalog:
   "lodash.clonedeep": ^4.5.0
   "lucide-vue-next": ^0.577.0
   "nprogress": ^0.2.0
+  "qs": ^6.15.2
   "reka-ui": ^2.9.7
   "sortablejs": ^1.15.7
   "tailwind-merge": ^3.6.0

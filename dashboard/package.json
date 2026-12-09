@@ -17,6 +17,9 @@
     "@vben-core/design": "workspace:*",
     "@vben-core/icons": "workspace:*",
     "@vben-core/layout-ui": "workspace:*",
+    "@vben-core/menu-ui": "workspace:*",
+    "@vben-core/popup-ui": "workspace:*",
+    "@vben-core/shadcn-ui": "workspace:*",
     "@vueuse/core": "catalog:",
     "vue": "catalog:",
     "vue-router": "catalog:"

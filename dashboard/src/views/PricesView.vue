@@ -5,6 +5,8 @@ import { api, segment } from '../api';
 import { type Account, type Group, type Site, localTime, tokens } from '../domain';
 import { useWork } from '../workflow';
 import Feedback from '../components/Feedback.vue';
+import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 
 type BillingMode = 'token' | 'per_request';
@@ -218,20 +220,17 @@ onMounted(() => void run(load));
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>单次请求比价</h1><p>用相同的 Token 用量估算各站点的请求费用。</p></div>
-      <div class="toolbar">
-        <button type="button" class="button" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</button>
-        <button type="button" class="button primary" :disabled="!sites.length" @click="openQuote()"><Plus :size="17" /> 录入采购价</button>
-      </div>
-    </header>
+  <AdminPage title="单次请求比价" description="用相同的 Token 用量估算各站点的请求费用。">
+    <template #actions>
+      <VbenButton class="gap-1.5" type="button" variant="outline" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</VbenButton>
+      <VbenButton class="gap-1.5" type="button" :disabled="!sites.length" @click="openQuote()"><Plus :size="17" /> 录入采购价</VbenButton>
+    </template>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
-    <section class="section-card">
+    <Card class="section-card">
       <div class="section-heading"><h2>请求用量</h2></div>
       <form class="form-stack" @submit.prevent="estimate">
         <div class="form-pair">
-          <label class="field">模型 ID<input v-model.trim="search.model" list="price-models" placeholder="输入或选择模型 ID" required /></label>
+          <label class="field">模型 ID<Input v-model.trim="search.model" list="price-models" placeholder="输入或选择模型 ID" required /></label>
           <datalist id="price-models"><option v-for="model in modelIDs" :key="model" :value="model" /></datalist>
           <label class="field">非缓存输入 Token<input v-model.number="search.input_tokens" type="number" min="0" max="1000000000" step="1" required /></label>
           <label class="field">输出 Token<input v-model.number="search.output_tokens" type="number" min="0" max="1000000000" step="1" required /></label>
@@ -239,12 +238,12 @@ onMounted(() => void run(load));
         <div class="form-pair">
           <label class="field">缓存读取 Token<input v-model.number="search.cache_read_tokens" type="number" min="0" max="1000000000" step="1" required /></label>
           <label class="field">缓存写入 Token<input v-model.number="search.cache_write_tokens" type="number" min="0" max="1000000000" step="1" required /></label>
-          <button type="submit" class="button primary" :disabled="busy"><Calculator :size="16" /> 计算费用</button>
+          <VbenButton class="gap-1.5" type="submit" :disabled="busy"><Calculator :size="16" /> 计算费用</VbenButton>
         </div>
       </form>
-    </section>
+    </Card>
 
-    <section v-if="estimated" class="table-card" aria-live="polite">
+    <Card v-if="estimated" class="table-card" aria-live="polite">
       <div class="section-heading"><h2>{{ estimatedModel }} 费用估算</h2><span class="hint">按币种分别展示</span></div>
       <p v-if="!sortedEstimates.length" class="empty">当前模型没有报价。可以录入对应站点的采购价。</p>
       <div v-else v-for="[currency, items] in sortedEstimates" :key="currency" class="table-scroll">
@@ -265,9 +264,9 @@ onMounted(() => void run(load));
           </tbody>
         </table>
       </div>
-    </section>
+    </Card>
 
-    <section class="table-card">
+    <Card class="table-card">
       <div class="section-heading"><h2>手工采购价 <span class="tag">{{ quotes.length }}</span></h2></div>
       <div v-if="quotes.length" class="table-scroll">
         <table class="data-table">
@@ -276,12 +275,12 @@ onMounted(() => void run(load));
             <td class="small-break mono">{{ quote.model }}<span v-if="quote.aliases?.length" class="subtext">{{ quote.aliases.join(', ') }}</span></td>
             <td>{{ siteLabel(quote.site_id) }} <span class="subtext">{{ groupLabel(quote) }}</span></td>
             <td class="wide-cell">{{ quote.currency }} {{ priceSummary(quote) }}</td><td class="nonwrap">{{ localTime(quote.observed_at) }}</td>
-            <td><div class="button-group"><button type="button" class="button small" @click="openQuote(quote)">编辑</button><button type="button" class="button small danger" @click="openRemove(quote)">移除</button></div></td>
+            <td><div class="button-group"><VbenButton type="button" variant="outline" size="sm" @click="openQuote(quote)">编辑</VbenButton><VbenButton type="button" variant="destructive" size="sm" @click="openRemove(quote)">移除</VbenButton></div></td>
           </tr></tbody>
         </table>
       </div>
       <p v-else class="empty">{{ sites.length ? '尚未录入采购价。站点报价会在估算结果中显示。' : '登记站点后即可录入采购价。' }}</p>
-    </section>
+    </Card>
 
     <PanelDialog v-if="dialog === 'quote'" :title="workingQuote ? '编辑采购价' : '录入采购价'" :busy="busy" wide @close="close">
       <Feedback :error="error" />
@@ -293,28 +292,28 @@ onMounted(() => void run(load));
           <label>适用账号<select v-model="draft.account_id" @change="draft.group_id = ''">
             <option value="">该站点通用</option><option v-for="account in accountOptions" :key="account.id" :value="account.id">{{ account.name }}</option>
           </select></label>
-          <label>分组 ID<input v-model.trim="draft.group_id" list="quote-groups" placeholder="选择或输入分组 ID" required /></label>
+          <label>分组 ID<Input v-model.trim="draft.group_id" list="quote-groups" placeholder="选择或输入分组 ID" required /></label>
           <datalist id="quote-groups"><option v-for="group in groupOptions" :key="group.id" :value="group.id">{{ group.name }}</option></datalist>
-          <label>模型 ID<input v-model.trim="draft.model" list="price-models" required /></label>
-          <label>币种<input v-model.trim="draft.currency" pattern="[A-Za-z]{3,6}" maxlength="6" required /></label>
+          <label>模型 ID<Input v-model.trim="draft.model" list="price-models" required /></label>
+          <label>币种<Input v-model.trim="draft.currency" pattern="[A-Za-z]{3,6}" maxlength="6" required /></label>
           <label>计费方式<select v-model="draft.billing_mode"><option value="token">按 Token</option><option value="per_request">按次</option></select></label>
-          <label class="full-width">模型别名（选填）<input v-model.trim="draft.aliases" placeholder="用逗号分隔完整模型 ID" /></label>
+          <label class="full-width">模型别名（选填）<Input v-model.trim="draft.aliases" placeholder="用逗号分隔完整模型 ID" /></label>
           <template v-if="draft.billing_mode === 'token'">
-            <label>输入 / 百万 Token<input v-model.trim="draft.input_price" required inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
-            <label>输出 / 百万 Token<input v-model.trim="draft.output_price" required inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
-            <label>缓存读取 / 百万 Token<input v-model.trim="draft.cache_read_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
-            <label>缓存写入 / 百万 Token<input v-model.trim="draft.cache_write_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
+            <label>输入 / 百万 Token<Input v-model.trim="draft.input_price" required inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
+            <label>输出 / 百万 Token<Input v-model.trim="draft.output_price" required inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
+            <label>缓存读取 / 百万 Token<Input v-model.trim="draft.cache_read_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
+            <label>缓存写入 / 百万 Token<Input v-model.trim="draft.cache_write_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" /></label>
           </template>
-          <label v-else>单次价格<input v-model.trim="draft.per_request_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" required /></label>
+          <label v-else>单次价格<Input v-model.trim="draft.per_request_price" inputmode="decimal" pattern="[0-9]{1,18}(\.[0-9]{1,18})?" required /></label>
         </div>
         <p class="hint">缓存单价可留空。零价请输入 0。</p>
-        <div class="form-actions"><button type="submit" class="button primary" :disabled="busy">保存采购价</button></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy">保存采购价</VbenButton></div>
       </form>
     </PanelDialog>
     <PanelDialog v-if="dialog === 'remove'" title="移除手工采购价" :busy="busy" @close="close">
       <p>移除 {{ workingQuote?.model }} 的这条采购价？</p>
       <Feedback :error="error" />
-      <div class="form-actions"><button type="button" class="button" @click="close">取消</button><button type="button" class="button danger" :disabled="busy" @click="remove">移除</button></div>
+      <div class="form-actions"><VbenButton type="button" variant="outline" @click="close">取消</VbenButton><VbenButton type="button" variant="destructive" :disabled="busy" @click="remove">移除</VbenButton></div>
     </PanelDialog>
-  </section>
+  </AdminPage>
 </template>

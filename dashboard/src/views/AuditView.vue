@@ -1,6 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, shallowRef } from 'vue';
 import { RefreshCw } from '@vben-core/icons';
+import { Badge, Button, Card } from '@vben-core/shadcn-ui';
+import AdminPage from '../components/AdminPage.vue';
+import AdminSelect from '../components/AdminSelect.vue';
 import { api } from '../api';
 import { localTime, type Site } from '../domain';
 import { useWork } from '../workflow';
@@ -10,34 +13,41 @@ import StatusTag from '../components/StatusTag.vue';
 type AuditEntry = { time: string; action: string; site_id?: string; resource?: string; status: string };
 const rows = shallowRef<AuditEntry[]>([]);
 const sites = shallowRef<Site[]>([]);
-const filter = shallowRef('');
+const allSites = 'all-sites';
+const filter = shallowRef(allSites);
 const { busy, error, run } = useWork();
 const names = computed(() => new Map(sites.value.map(({ id, name }) => [id, name])));
-const entries = computed(() => filter.value ? rows.value.filter(({ site_id }) => site_id === filter.value) : rows.value);
+const siteOptions = computed(() => [
+  { value: allSites, label: '全部站点' },
+  ...sites.value.map(({ id, name }) => ({ value: id, label: name })),
+]);
+const entries = computed(() => filter.value === allSites ? rows.value : rows.value.filter(({ site_id }) => site_id === filter.value));
 
 async function load(): Promise<void> {
-  const [history, allSites] = await Promise.all([api<AuditEntry[]>('/audit'), api<Site[]>('/sites')]);
+  const [history, availableSites] = await Promise.all([api<AuditEntry[]>('/audit'), api<Site[]>('/sites')]);
   rows.value = history ?? [];
-  sites.value = allSites ?? [];
+  sites.value = availableSites ?? [];
+  if (filter.value !== allSites && !sites.value.some(({ id }) => id === filter.value)) {
+    filter.value = allSites;
+  }
 }
 
 onMounted(() => void run(load));
 </script>
 
 <template>
-  <section>
-    <header class="page-heading">
-      <div><h1>操作记录</h1><p>查看同步、远程改动和检查结果。</p></div>
-      <button type="button" class="button" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</button>
-    </header>
+  <AdminPage title="操作记录" description="查看同步、远程改动和检查结果。">
+    <template #actions>
+      <Button type="button" variant="outline" class="gap-1.5" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</Button>
+    </template>
     <Feedback :error="error" />
-    <section class="table-card">
+    <Card class="table-card">
       <div class="section-heading">
-        <h2>最近操作 <span class="tag">{{ entries.length }}</span></h2>
-        <label class="field">站点<select v-model="filter">
-          <option value="">全部站点</option>
-          <option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option>
-        </select></label>
+        <h2>最近操作 <Badge variant="secondary">{{ entries.length }}</Badge></h2>
+        <div class="toolbar">
+          <label for="audit-site">站点</label>
+          <AdminSelect id="audit-site" v-model="filter" :options="siteOptions" />
+        </div>
       </div>
       <div v-if="entries.length" class="table-scroll">
         <table class="data-table">
@@ -51,6 +61,6 @@ onMounted(() => void run(load));
         </table>
       </div>
       <p v-else class="empty">{{ busy ? '正在读取操作记录…' : '当前没有操作记录。' }}</p>
-    </section>
-  </section>
+    </Card>
+  </AdminPage>
 </template>
