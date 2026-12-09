@@ -1,0 +1,602 @@
+<script setup lang="ts">
+import { Download, Plus, RotateCw } from '@vben-core/icons';
+import { computed, onMounted, reactive, shallowRef, watch } from 'vue';
+import { api, segment } from '../api';
+import Feedback from '../components/Feedback.vue';
+import PanelDialog from '../components/PanelDialog.vue';
+import StatusTag from '../components/StatusTag.vue';
+import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
+import { useWork } from '../workflow';
+
+type GatewayKey = {
+  id: string;
+  account_id?: string;
+  site_id?: string;
+  remote_id?: string;
+  name: string;
+  group_id?: string;
+  status: string;
+  enabled: boolean;
+  expires_at?: string;
+  quota?: number;
+  used_quota?: number;
+  quota_unit?: string;
+  unlimited: boolean;
+  key_hint?: string;
+  endpoint: string;
+  protocol?: string;
+  model?: string;
+  app?: string;
+  models?: string[];
+  checked_at?: string;
+  probe_status?: string;
+  probed_model?: string;
+  probed_at?: string;
+  directory_status?: string;
+  metadata_status?: string;
+  metadata_at?: string;
+  available_secret: boolean;
+};
+
+type KeyOperation = {
+  id: string;
+  account_id: string;
+  name: string;
+  remote_name: string;
+  state: string;
+  reason?: string;
+  updated_at: string;
+};
+type KeyMutation = {
+  name?: string;
+  group_id?: string;
+  enabled?: boolean;
+  expires_at?: string;
+  clear_expiry?: boolean;
+  quota?: number;
+  unlimited?: boolean;
+};
+type DialogMode = 'create' | 'edit' | 'check' | 'probe' | 'import' | 'export' | 'models' | 'remove';
+
+const { busy, error, run } = useWork();
+const notice = shallowRef('');
+
+function perform(task: () => Promise<void>, message = ''): Promise<void> {
+  notice.value = '';
+  return run(async () => {
+    await task();
+    if (message) {
+      notice.value = message;
+    }
+  });
+}
+const sites = shallowRef<Site[]>([]);
+const accounts = shallowRef<Account[]>([]);
+const keys = shallowRef<GatewayKey[]>([]);
+const operations = shallowRef<KeyOperation[]>([]);
+const accountFilter = shallowRef('');
+const nameFilter = shallowRef('');
+const dialog = shallowRef<DialogMode>();
+const editingKey = shallowRef<GatewayKey>();
+const ccPreview = shallowRef<GatewayKey>();
+const ccImport = reactive({ link: '', site_id: '' });
+
+const keyDraft = reactive({
+  accountId: '',
+  name: '',
+  group: '',
+  enabled: true,
+  expiry: '',
+  quota: '',
+  limit: 'unchanged',
+});
+const connection = reactive({ protocol: 'openai_chat', model: '', app: 'codex', websocket: false });
+const desktopURL = shallowRef('');
+
+const accountMap = computed(() => new Map(accounts.value.map((row) => [row.id, row])));
+const siteMap = computed(() => new Map(sites.value.map((row) => [row.id, row])));
+const activeAccount = computed(() => accountMap.value.get(keyDraft.accountId));
+const activeSite = computed(() => siteMap.value.get(activeAccount.value?.site_id ?? ''));
+const groups = computed(() => activeAccount.value?.groups ?? []);
+const selectGroups = computed(() => {
+  const unknownGroup = editingKey.value?.group_id;
+  if (!unknownGroup || groups.value.some((group) => group.id === unknownGroup)) {
+    return groups.value;
+  }
+  return [...groups.value, { id: unknownGroup, name: `当前分组 ${unknownGroup}` }];
+});
+const modelChoices = computed(() => {
+  const key = editingKey.value;
+  const accountGroup = accountMap.value.get(key?.account_id ?? '')?.groups?.find((group) => group.id === key?.group_id);
+  return [...new Set([...(key?.models ?? []), ...(accountGroup?.models ?? [])])];
+});
+const filteredKeys = computed(() => {
+  const name = nameFilter.value.toLocaleLowerCase();
+  return keys.value.filter((key) =>
+    (!accountFilter.value || (accountFilter.value === 'imported' ? !key.account_id : key.account_id === accountFilter.value))
+    && (!name || [key.name, key.remote_id, key.endpoint].some((value) => value?.toLocaleLowerCase().includes(name))),
+  );
+});
+const canClearGroup = computed(() => dialog.value !== 'edit' || activeSite.value?.kind !== 'sub2api' || !editingKey.value?.group_id);
+const pending = computed(() => operations.value.filter((op) =>
+  ['needs_reconciliation', 'pending'].includes(op.state)
+  && (!accountFilter.value || op.account_id === accountFilter.value),
+));
+const exportProtocols = computed(() => protocols.filter((item) => {
+  if (connection.app === 'codex') {
+    return item.value === 'openai_responses';
+  }
+  if (connection.app === 'gemini') {
+    return item.value === 'gemini_native';
+  }
+  return item.value !== 'gemini_native';
+}));
+const dialogTitle = computed(() => ({
+  create: '创建 API Key', edit: '编辑 API Key', check: '检查密钥与模型目录',
+  probe: '验证模型调用', import: '从 CC Switch 导入', export: '导入到 CC Switch', models: '模型目录', remove: '移除导入密钥',
+}[dialog.value ?? 'create']));
+
+watch(() => [ccImport.link, ccImport.site_id], () => { ccPreview.value = undefined; }, { flush: 'sync' });
+watch(() => [connection.protocol, connection.model, connection.app, connection.websocket], () => {
+  desktopURL.value = '';
+}, { flush: 'sync' });
+
+function displaySite(key: GatewayKey): string {
+  return siteMap.value.get(key.site_id ?? '')?.name ?? (key.account_id ? '—' : 'CC Switch 导入');
+}
+
+function displayQuota(key: GatewayKey): string {
+  if (key.unlimited) {
+    return '不限额';
+  }
+  if (key.quota === undefined || key.quota === null) {
+    return '—';
+  }
+  if (key.quota_unit === 'quota') {
+    return `剩余 ${key.quota} 配额`;
+  }
+  if (key.quota_unit === 'usd') {
+    return `总计 ${key.quota} USD`;
+  }
+  return String(key.quota);
+}
+
+function displayGroup(key: GatewayKey): string {
+  const group = accountMap.value.get(key.account_id ?? '')?.groups?.find((item) => item.id === key.group_id);
+  return group?.name || key.group_id || '—';
+}
+
+function keyPath(key: GatewayKey): string {
+  return '/keys/' + segment(key.id);
+}
+
+async function loadLists(): Promise<void> {
+  const [siteRows, accountRows, keyRows, operationRows] = await Promise.all([
+    api<Site[]>('/sites'), api<Account[]>('/accounts'), api<GatewayKey[]>('/keys'), api<KeyOperation[]>('/key-operations'),
+  ]);
+  sites.value = siteRows ?? [];
+  accounts.value = accountRows ?? [];
+  keys.value = keyRows ?? [];
+  operations.value = operationRows ?? [];
+}
+
+async function syncAccount(): Promise<void> {
+  const accountId = accountFilter.value;
+  if (!accountMap.value.has(accountId)) {
+    return;
+  }
+  await perform(async () => {
+    const rows = await api<GatewayKey[]>('/accounts/' + segment(accountId) + '/keys');
+    keys.value = [...keys.value.filter((key) => key.account_id !== accountId), ...(rows ?? [])];
+  }, '已从站点同步密钥。');
+}
+
+function replaceKey(row: GatewayKey): void {
+  const existed = keys.value.some(({ id }) => id === row.id);
+  keys.value = existed ? keys.value.map((key) => key.id === row.id ? row : key) : [row, ...keys.value];
+}
+
+function closeDialog(): void {
+  dialog.value = undefined;
+  editingKey.value = undefined;
+  desktopURL.value = '';
+  ccImport.link = '';
+  ccImport.site_id = '';
+  ccPreview.value = undefined;
+  error.value = '';
+}
+
+function openKeyForm(mode: 'create' | 'edit', key?: GatewayKey): void {
+  error.value = '';
+  notice.value = '';
+  editingKey.value = key;
+  const accountId = accountMap.value.has(accountFilter.value) ? accountFilter.value : accounts.value[0]?.id;
+  Object.assign(keyDraft, {
+    accountId: key?.account_id ?? (mode === 'create' ? accountId ?? '' : ''),
+    name: key?.name ?? '',
+    group: key?.group_id ?? '',
+    enabled: key?.enabled ?? true,
+    expiry: dateTimeField(key?.expires_at),
+    quota: key?.quota?.toString() ?? '',
+    limit: mode === 'edit' ? 'unchanged' : 'default',
+  });
+  dialog.value = mode;
+}
+
+function expiresAtOrClear(draft: string, key?: GatewayKey): Pick<KeyMutation, 'expires_at' | 'clear_expiry'> {
+  if (draft === dateTimeField(key?.expires_at)) {
+    return {};
+  }
+  if (!draft) {
+    return { clear_expiry: true };
+  }
+  return { expires_at: new Date(draft).toISOString() };
+}
+
+function quotaFields(): Pick<KeyMutation, 'quota' | 'unlimited'> {
+  if (keyDraft.limit === 'limited') {
+    const quota = Number(keyDraft.quota);
+    if (!keyDraft.quota || !Number.isFinite(quota) || quota <= 0 || (activeSite.value?.kind === 'newapi' && !Number.isSafeInteger(quota))) {
+      throw new Error(activeSite.value?.kind === 'newapi' ? '请输入大于零的整数配额。' : '请输入大于零的额度。');
+    }
+    return { quota, ...(activeSite.value?.kind === 'newapi' ? { unlimited: false } : {}) };
+  }
+  if (keyDraft.limit === 'unlimited') {
+    return activeSite.value?.kind === 'newapi' ? { unlimited: true } : { quota: 0 };
+  }
+  return {};
+}
+
+function buildMutation(key?: GatewayKey): KeyMutation {
+  const changedName = keyDraft.name !== key?.name ? { name: keyDraft.name } : {};
+  const maxNameBytes = key && !key.account_id ? 120 : activeSite.value?.kind === 'newapi' && key ? 30 : 50;
+  if (changedName.name !== undefined && new TextEncoder().encode(changedName.name).length > maxNameBytes) {
+    throw new Error(`密钥名称最长 ${maxNameBytes} 字节，请缩短名称。`);
+  }
+  if (!key && keyDraft.expiry && Date.parse(keyDraft.expiry) <= Date.now()) {
+    throw new Error('新密钥的有效期必须晚于当前时间。');
+  }
+  if (key && !key.account_id) {
+    return changedName;
+  }
+  return {
+    ...changedName,
+    ...(keyDraft.group !== (key?.group_id ?? '') ? { group_id: keyDraft.group } : {}),
+    ...(key && keyDraft.enabled !== key.enabled ? { enabled: keyDraft.enabled } : {}),
+    ...expiresAtOrClear(keyDraft.expiry, key),
+    ...quotaFields(),
+  };
+}
+
+function operationResult(result: GatewayKey | KeyOperation): result is KeyOperation {
+  return 'state' in result;
+}
+
+async function saveKey(): Promise<void> {
+  const existing = editingKey.value;
+  await perform(async () => {
+    const input = buildMutation(existing);
+    if (existing && Object.keys(input).length === 0) {
+      closeDialog();
+      return;
+    }
+    const result = existing
+      ? await api<GatewayKey>(keyPath(existing), 'PUT', input)
+      : await api<GatewayKey | KeyOperation>('/accounts/' + segment(keyDraft.accountId) + '/keys', 'POST', input);
+    if (operationResult(result)) {
+      operations.value = [result, ...operations.value];
+      closeDialog();
+      notice.value = '站点创建结果待核对。请先核对远端结果。';
+    } else {
+      replaceKey(result);
+      closeDialog();
+      notice.value = existing ? '已更新密钥。' : '已创建密钥。';
+    }
+  });
+}
+
+function openConnection(mode: 'check' | 'probe' | 'export' | 'models', key: GatewayKey): void {
+  error.value = '';
+  editingKey.value = key;
+  const group = accountMap.value.get(key.account_id ?? '')?.groups?.find((item) => item.id === key.group_id);
+  const protocol = key.protocol || protocolForPlatform(group?.platform);
+  const app = key.app || (protocol === 'gemini_native' ? 'gemini' : protocol === 'anthropic' ? 'claude' : 'codex');
+  Object.assign(connection, { protocol, app, websocket: false, model: key.model || key.models?.[0] || '' });
+  if (mode === 'export') {
+    selectExportApp();
+  }
+  dialog.value = mode;
+}
+
+function selectExportApp(): void {
+  if (!exportProtocols.value.some(({ value }) => value === connection.protocol)) {
+    connection.protocol = exportProtocols.value[0].value;
+  }
+  if (connection.app !== 'codex') {
+    connection.websocket = false;
+  }
+}
+
+async function runConnection(): Promise<void> {
+  const key = editingKey.value;
+  const mode = dialog.value;
+  if (!key || (mode !== 'check' && mode !== 'probe')) {
+    return;
+  }
+  await perform(async () => {
+    const row = await api<GatewayKey>(keyPath(key) + '/' + mode, 'POST',
+      { protocol: connection.protocol, ...(mode === 'probe' ? { model: connection.model } : {}) });
+    replaceKey(row);
+    closeDialog();
+    notice.value = mode === 'probe' ? '已返回模型调用结果。' : '已更新密钥检查结果。';
+  });
+}
+
+async function reconcile(op: KeyOperation): Promise<void> {
+  await perform(async () => {
+    const result = await api<KeyOperation>('/key-operations/' + segment(op.id) + '/reconcile', 'POST');
+    operations.value = operations.value.map((item) => item.id === op.id ? result : item);
+    if (result.state === 'complete') {
+      keys.value = await api<GatewayKey[]>('/keys') ?? [];
+      notice.value = '已找到远端密钥并纳入管理。';
+    } else {
+      notice.value = '结果仍待核对。请查看站点后重试核对。';
+    }
+  });
+}
+
+function openRemove(key: GatewayKey): void {
+  error.value = '';
+  editingKey.value = key;
+  dialog.value = 'remove';
+}
+
+async function removeImported(): Promise<void> {
+  const key = editingKey.value;
+  if (!key || key.account_id) {
+    return;
+  }
+  await perform(async () => {
+    await api(keyPath(key), 'DELETE');
+    keys.value = keys.value.filter(({ id }) => id !== key.id);
+    closeDialog();
+  }, '已移除导入密钥。');
+}
+
+function openImport(): void {
+  error.value = '';
+  dialog.value = 'import';
+}
+
+async function importProvider(): Promise<void> {
+  const path = ccPreview.value ? '/cc-switch/import' : '/cc-switch/preview';
+  await perform(async () => {
+    const row = await api<GatewayKey>(path, 'POST', ccImport);
+    if (path.endsWith('/preview')) {
+      ccPreview.value = row;
+    } else {
+      accountFilter.value = 'imported';
+      nameFilter.value = '';
+      replaceKey(row);
+      closeDialog();
+      notice.value = '已登记 CC Switch 密钥。';
+    }
+  });
+}
+
+async function prepareDesktopLink(): Promise<void> {
+  const key = editingKey.value;
+  if (!key) {
+    return;
+  }
+  await perform(async () => {
+    const { url } = await api<{ url: string }>(keyPath(key) + '/cc-switch', 'POST', connection);
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'ccswitch:' || parsed.host !== 'v1' || parsed.pathname !== '/import'
+      || parsed.username || parsed.password || parsed.searchParams.get('resource') !== 'provider') {
+      throw new Error('管理服务返回了无效的 CC Switch 链接。');
+    }
+    desktopURL.value = url;
+  });
+}
+
+function launchCCSwitch(): void {
+  const path = desktopURL.value;
+  if (path) {
+    desktopURL.value = '';
+    window.location.assign(path);
+  }
+}
+
+onMounted(() => { void perform(loadLists); });
+</script>
+
+<template>
+  <section>
+    <header class="page-heading">
+      <div><h1>API Key</h1><p>创建和更新中转密钥，查看目录和模型调用结果。</p></div>
+      <div class="toolbar">
+        <button class="button" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</button>
+        <button class="button primary" type="button" :disabled="busy || accounts.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</button>
+      </div>
+    </header>
+    <Feedback v-if="!dialog" :error="error" :notice="notice" />
+
+    <div class="filter-card toolbar">
+      <label class="key-filter">
+        <span>账号</span>
+        <select v-model="accountFilter" :disabled="busy">
+          <option value="">全部账号</option>
+          <option value="imported">仅 CC Switch 导入</option>
+          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ siteMap.get(account.site_id)?.name }} / {{ account.name }}</option>
+        </select>
+      </label>
+      <label class="key-filter">
+        <span>搜索</span><input v-model.trim="nameFilter" type="search" placeholder="密钥名称、地址或远端 ID" />
+      </label>
+      <button class="button" type="button" :disabled="busy || !accountMap.has(accountFilter)" @click="syncAccount"><RotateCw :size="15" /> 同步选中账号</button>
+      <button class="button" type="button" :disabled="busy" @click="perform(loadLists)"><RotateCw :size="15" /> 刷新</button>
+    </div>
+
+    <article v-if="pending.length" class="table-card">
+      <div class="section-heading"><h2>待核对的创建操作</h2></div>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">密钥</th><th scope="col">账号</th><th scope="col">远端名称</th><th scope="col">最近更新</th><th scope="col">操作</th></tr></thead>
+          <tbody>
+            <tr v-for="op in pending" :key="op.id">
+              <td>{{ op.name }}</td><td>{{ accountMap.get(op.account_id)?.name ?? op.account_id }}</td>
+              <td class="mono">{{ op.remote_name || '—' }}</td><td class="nonwrap">{{ localTime(op.updated_at) }}</td>
+              <td><button class="button small" type="button" :disabled="busy || !op.remote_name" @click="reconcile(op)">核对远端</button></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <article class="table-card">
+      <div class="section-heading"><h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2></div>
+      <p v-if="filteredKeys.length === 0" class="empty">
+        {{ busy ? '正在载入…' : accounts.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '先绑定一个站点账号，或导入现有的 CC Switch 供应商。' }}
+      </p>
+      <div v-else class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr><th scope="col">密钥</th><th scope="col">站点 / 分组</th><th scope="col">密钥状态</th><th scope="col">额度 / 有效期</th><th scope="col">模型目录</th><th scope="col">模型调用</th><th scope="col">操作</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in filteredKeys" :key="row.id">
+              <td class="wide-cell"><strong>{{ row.name }}</strong><span v-if="row.key_hint" class="subtext mono">{{ row.key_hint }}</span><span class="subtext mono">{{ row.endpoint }}</span></td>
+              <td class="compact">{{ displaySite(row) }}<span class="subtext">{{ displayGroup(row) }}</span></td>
+              <td>
+                <StatusTag :value="row.status === 'imported' ? 'enabled' : row.status || row.enabled" />
+                <span v-if="row.metadata_status && row.metadata_status !== 'ok'" class="subtext"><StatusTag :value="row.metadata_status" /></span>
+              </td>
+              <td class="nonwrap">{{ displayQuota(row) }}
+                <span v-if="row.used_quota !== undefined && row.used_quota !== null" class="subtext">已用 {{ row.used_quota }}</span>
+                <span class="subtext">{{ row.expires_at ? localTime(row.expires_at) : '无已知到期时间' }}</span>
+              </td>
+              <td class="compact">
+                <StatusTag :value="row.directory_status" />
+                <span v-if="row.checked_at" class="subtext">{{ localTime(row.checked_at) }}</span>
+                <button v-if="row.models?.length" class="button small key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.models.length }} 个模型</button>
+              </td>
+              <td class="compact"><StatusTag :value="row.probe_status" /><span v-if="row.probed_model" class="subtext mono">{{ row.probed_model }}</span><span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span></td>
+              <td class="action-cell">
+                <div class="button-group key-row-actions">
+                  <button type="button" class="button small" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</button>
+                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</button>
+                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('probe', row)">验证调用</button>
+                  <button type="button" class="button small" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</button>
+                  <button v-if="!row.account_id" type="button" class="button small danger" :disabled="busy" @click="openRemove(row)">移除</button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </article>
+
+    <PanelDialog v-if="dialog" :title="dialogTitle" :busy="busy" @close="closeDialog">
+      <Feedback :error="error" />
+      <form v-if="dialog === 'create' || dialog === 'edit'" class="form-stack" @submit.prevent="saveKey">
+        <label v-if="dialog === 'create'">账号
+          <select v-model="keyDraft.accountId" required @change="keyDraft.group = ''; keyDraft.quota = ''; keyDraft.limit = 'default'">
+            <option v-for="acct in accounts" :key="acct.id" :value="acct.id">{{ siteMap.get(acct.site_id)?.name }} / {{ acct.name }}</option>
+          </select>
+          <span v-if="activeSite" class="hint">{{ siteKinds[activeSite.kind] }}</span>
+        </label>
+        <label>密钥名称<input v-model.trim="keyDraft.name" required maxlength="120" /></label>
+        <template v-if="keyDraft.accountId">
+          <label>分组<select v-model="keyDraft.group"><option value="" :disabled="!canClearGroup">站点默认</option><option v-for="group in selectGroups" :key="group.id" :value="group.id">{{ group.name }}</option></select>
+            <span v-if="!groups.length" class="hint">可在站点与账号页面同步可用分组。</span>
+          </label>
+          <label>有效期<input v-model="keyDraft.expiry" type="datetime-local" /><span class="hint">按本地时间填写，留空时不设到期时间。</span></label>
+          <label>额度
+            <select v-model="keyDraft.limit">
+              <option v-if="dialog === 'edit'" value="unchanged">保留当前额度</option>
+              <option v-else value="default">站点默认</option>
+              <option value="limited">设置额度</option>
+              <option value="unlimited">不限额</option>
+            </select>
+          </label>
+          <label v-if="keyDraft.limit === 'limited'">限制值（{{ activeSite?.kind === 'newapi' ? '剩余配额' : '总额度 USD' }}）
+            <input v-model="keyDraft.quota" :inputmode="activeSite?.kind === 'newapi' ? 'numeric' : 'decimal'" required />
+          </label>
+          <label v-if="dialog === 'edit'" class="checkrow"><input v-model="keyDraft.enabled" type="checkbox" /> 启用</label>
+        </template>
+        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ dialog === 'create' ? '创建密钥' : '保存更改' }}</button></div>
+      </form>
+
+      <form v-else-if="dialog === 'check' || dialog === 'probe'" class="form-stack" @submit.prevent="runConnection">
+        <p v-if="dialog === 'probe'" class="hint">发送一次最小模型请求，可能消耗站点额度。</p>
+        <p v-else class="hint">检查远端密钥状态并读取模型列表。</p>
+        <label>调用协议<select v-model="connection.protocol"><option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+        <label v-if="dialog === 'probe'">模型 ID
+          <input v-model.trim="connection.model" list="probe-model-choices" required maxlength="256" />
+          <datalist id="probe-model-choices"><option v-for="model in modelChoices" :key="model" :value="model" /></datalist>
+        </label>
+        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</button></div>
+      </form>
+
+      <form v-else-if="dialog === 'import'" class="form-stack" @submit.prevent="importProvider">
+        <label>供应商链接<input v-model.trim="ccImport.link" type="password" autocomplete="off" spellcheck="false" placeholder="ccswitch://v1/import?…" maxlength="65536" required /></label>
+        <label>关联站点<select v-model="ccImport.site_id"><option value="">不关联站点</option><option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
+        <dl v-if="ccPreview" class="provider-summary">
+          <dt>供应商</dt><dd>{{ ccPreview.name }}</dd>
+          <dt>端点</dt><dd class="mono">{{ ccPreview.endpoint }}</dd>
+          <dt>协议</dt><dd>{{ ccPreview.protocol }}</dd>
+          <dt>模型</dt><dd class="mono">{{ ccPreview.model || '—' }}</dd>
+          <dt>密钥</dt><dd class="mono">{{ ccPreview.key_hint }}</dd>
+        </dl>
+        <div class="form-actions"><button class="button primary" type="submit" :disabled="busy">{{ ccPreview ? '登记密钥' : '预览供应商' }}</button></div>
+      </form>
+
+      <form v-else-if="dialog === 'export'" class="form-stack" @submit.prevent="prepareDesktopLink">
+        <label>客户端
+          <select v-model="connection.app" @change="selectExportApp"><option value="codex">Codex</option><option value="claude">Claude Code</option><option value="gemini">Gemini</option></select>
+        </label>
+        <label>调用协议<select v-model="connection.protocol"><option v-for="item in exportProtocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
+        <label>模型 ID<input v-model.trim="connection.model" list="export-model-choices" maxlength="256" />
+          <datalist id="export-model-choices"><option v-for="model in modelChoices" :key="model" :value="model" /></datalist>
+        </label>
+        <label v-if="connection.app === 'codex'" class="checkrow"><input v-model="connection.websocket" type="checkbox" /> 支持 WebSocket</label>
+        <p class="hint">在安装了 CC Switch 的设备上打开链接，并在客户端确认导入。</p>
+        <div class="form-actions">
+          <button v-if="desktopURL" class="button primary" type="button" :disabled="busy" @click="launchCCSwitch">打开 CC Switch</button>
+          <button v-else class="button primary" type="submit" :disabled="busy">生成导入链接</button>
+        </div>
+      </form>
+
+      <form v-else-if="dialog === 'remove' && editingKey" class="form-stack" @submit.prevent="removeImported">
+        <p>确定移除管理台中的「{{ editingKey.name }}」？</p>
+        <div class="form-actions">
+          <button class="button" type="button" :disabled="busy" @click="closeDialog">取消</button>
+          <button class="button danger" type="submit" :disabled="busy">移除密钥</button>
+        </div>
+      </form>
+
+      <div v-else-if="dialog === 'models' && editingKey">
+        <p class="hint">最近检查 {{ localTime(editingKey.checked_at) }}</p>
+        <div class="group-tags key-model-directory">
+          <span v-for="model in editingKey.models" :key="model" class="tag mono">{{ model }}</span>
+        </div>
+      </div>
+    </PanelDialog>
+  </section>
+</template>
+
+<style scoped>
+.key-filter { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.key-count { display: inline-block; font-weight: 450; margin: 0 0 0 5px; }
+.key-models { margin-top: 4px; }
+.key-model-directory { margin-top: 10px; max-height: 52vh; overflow-y: auto; }
+.key-row-actions { max-width: 190px; min-width: 145px; }
+.provider-summary { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
+.provider-summary dt { color: var(--muted); }
+.provider-summary dd { margin: 0; overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+  .key-filter { display: grid; width: 100%; gap: 4px; }
+}
+</style>

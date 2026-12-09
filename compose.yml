@@ -1,0 +1,39 @@
+name: sub2api-manager
+services:
+  manager:
+    build: .
+    init: true
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${MANAGER_PORT:-8098}:8098"
+    environment:
+      MANAGER_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+      MANAGER_ADMIN_USER: "${MANAGER_ADMIN_USER:-admin}"
+      MANAGER_ADMIN_PASSWORD: "${MANAGER_ADMIN_PASSWORD:-}"
+      MANAGER_ENCRYPTION_KEY: "${MANAGER_ENCRYPTION_KEY:?set MANAGER_ENCRYPTION_KEY}"
+      MANAGER_ALLOW_PRIVATE_CIDRS: "${MANAGER_ALLOW_PRIVATE_CIDRS:-}"
+      MANAGER_SECURE_COOKIES: "${MANAGER_SECURE_COOKIES:-true}"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    volumes:
+      - pgdata:/var/lib/postgresql
+    environment:
+      POSTGRES_USER: manager
+      POSTGRES_DB: manager
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U manager -d manager"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  pgdata:

@@ -1,0 +1,425 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, shallowRef } from 'vue';
+import { Plus, RotateCw } from '@vben-core/icons';
+import { api, segment } from '../api';
+import type { Site } from '../domain';
+import { protocolForPlatform, protocols } from '../domain';
+import { useWork } from '../workflow';
+import Feedback from '../components/Feedback.vue';
+import PanelDialog from '../components/PanelDialog.vue';
+import PreviewDiff from '../components/PreviewDiff.vue';
+import type { Preview } from '../components/PreviewDiff.vue';
+import StatusTag from '../components/StatusTag.vue';
+
+type Protocol = typeof protocols[number]['value'];
+type GatewayKey = {
+  id: string;
+  name: string;
+  site_id?: string;
+  key_hint?: string;
+  available_secret: boolean;
+  protocol?: string;
+  status?: string;
+  enabled?: boolean;
+};
+type TargetGroup = { id: string; name: string; platform?: string; status?: string };
+type TargetAccount = {
+  id: string;
+  name: string;
+  platform?: string;
+  type?: string;
+  priority?: number;
+  load_factor?: number | null;
+  load_factor_available?: boolean;
+  schedulable?: boolean;
+  status?: string;
+  group_ids?: string[];
+};
+type Binding = {
+  id: string;
+  site_id: string;
+  key_id: string;
+  account_id: string;
+  group_ids: string[];
+  protocol: Protocol;
+  name: string;
+  status?: string;
+  operation_id?: string;
+};
+type Editor = 'binding' | 'scheduler';
+
+const sites = shallowRef<Site[]>([]);
+const keys = shallowRef<GatewayKey[]>([]);
+const bindings = shallowRef<Binding[]>([]);
+const upstreams = shallowRef<TargetAccount[]>([]);
+const groups = shallowRef<TargetGroup[]>([]);
+const siteId = shallowRef('');
+const selectedSite = computed(() => sites.value.find((site) => site.id === siteId.value));
+const ownedSites = computed(() => sites.value.filter((site) => site.owned && site.kind === 'sub2api'));
+const siteNames = computed(() => new Map(sites.value.map((site) => [site.id, site.name])));
+const keyNames = computed(() => new Map(keys.value.map((key) => [key.id, key.name])));
+const groupNames = computed(() => new Map(groups.value.map((group) => [group.id, group.name])));
+const siteBindings = computed(() => bindings.value.filter((binding) => binding.site_id === siteId.value));
+const availableKeys = computed(() => keys.value.filter((key) => key.available_secret && key.site_id !== siteId.value));
+const editor = shallowRef<Editor>();
+const disconnect = shallowRef<Binding>();
+const preview = shallowRef<Preview>();
+const draft = reactive({
+  name: '',
+  bindingId: '',
+  accountId: '',
+  keyId: '',
+  groupIds: [] as string[],
+  protocol: 'openai_chat' as Protocol,
+  priority: '',
+  originalPriority: '',
+  loadFactor: '',
+  originalLoadFactor: '',
+  hasLoadFactor: true,
+  schedulable: false,
+  originalSchedulable: false,
+});
+const targetPlatform = computed(() => platformOf(draft.protocol));
+const eligibleAccounts = computed(() => upstreams.value.filter(
+  (account) => account.type === 'apikey' && account.platform === targetPlatform.value
+    && !siteBindings.value.some((binding) => binding.account_id === account.id),
+));
+const eligibleGroups = computed(() => groups.value.filter(
+  (group) => group.platform === targetPlatform.value || group.platform === 'composite',
+));
+const { busy, error, notice, run } = useWork();
+const { busy: remoteBusy, error: remoteError, notice: remoteNotice, run: runRemote } = useWork();
+const { busy: groupBusy, error: groupError, run: runGroups } = useWork();
+const { busy: editBusy, error: editError, run: runEdit } = useWork();
+
+function adminPath(suffix: string): string {
+  return `/sites/${segment(siteId.value)}/admin/${suffix}`;
+}
+
+async function loadLocal(): Promise<void> {
+  const [siteRows, keyRows, bindingRows] = await Promise.all([
+    api<Site[]>('/sites'), api<GatewayKey[]>('/keys'), api<Binding[]>('/bindings'),
+  ]);
+  sites.value = siteRows ?? [];
+  keys.value = keyRows ?? [];
+  bindings.value = bindingRows ?? [];
+  if (!ownedSites.value.some(({ id }) => id === siteId.value)) {
+    siteId.value = ownedSites.value[0]?.id ?? '';
+  }
+}
+
+async function refreshRemote(): Promise<void> {
+  upstreams.value = [];
+  groups.value = [];
+  remoteError.value = '';
+  groupError.value = '';
+  if (!selectedSite.value?.has_admin) {
+    return;
+  }
+  await Promise.all([
+    runRemote(async () => { upstreams.value = (await api<TargetAccount[]>(adminPath('accounts'))) ?? []; }),
+    runGroups(async () => { groups.value = (await api<TargetGroup[]>(adminPath('groups'))) ?? []; }),
+  ]);
+}
+
+function platformOf(protocol: Protocol): string {
+  if (protocol === 'anthropic') {
+    return 'anthropic';
+  }
+  if (protocol === 'gemini_native') {
+    return 'gemini';
+  }
+  return 'openai';
+}
+
+function filterGroups(): void {
+  const valid = new Set(eligibleGroups.value.map((group) => group.id));
+  draft.groupIds = draft.groupIds.filter((id) => valid.has(id));
+}
+
+function selectProtocol(): void {
+  if (!draft.bindingId && draft.accountId && !eligibleAccounts.value.some((row) => row.id === draft.accountId)) {
+    draft.accountId = '';
+  }
+  filterGroups();
+}
+
+function protocolValue(value?: string): Protocol {
+  return protocols.find((protocol) => protocol.value === value)?.value ?? 'openai_chat';
+}
+
+function openBinding(existing?: Binding): void {
+  resetEditor();
+  editor.value = 'binding';
+  if (existing) {
+    Object.assign(draft, { name: existing.name, bindingId: existing.id, accountId: existing.account_id,
+      groupIds: [...(existing.group_ids ?? [])], protocol: protocolValue(existing.protocol),
+      hasLoadFactor: upstreams.value.find((account) => account.id === existing.account_id)?.load_factor_available !== false });
+  }
+}
+
+function selectSource(): void {
+  const source = availableKeys.value.find((key) => key.id === draft.keyId);
+  if (source?.protocol) {
+    draft.protocol = protocolValue(source.protocol);
+    selectProtocol();
+  }
+}
+
+function selectTargetAccount(): void {
+  const selected = eligibleAccounts.value.find((account) => account.id === draft.accountId);
+  draft.hasLoadFactor = selected?.load_factor_available !== false;
+  if (selected) {
+    draft.groupIds = (selected.group_ids ?? []).filter((id) => groupNames.value.has(id));
+    if (!draft.keyId) {
+      draft.protocol = protocolValue(protocolForPlatform(selected.platform));
+    }
+    filterGroups();
+  }
+}
+
+function openScheduler(account: TargetAccount): void {
+  resetEditor();
+  editor.value = 'scheduler';
+  const priority = account.priority === undefined ? '' : String(account.priority);
+  const loadFactor = account.load_factor == null ? '' : String(account.load_factor);
+  Object.assign(draft, { name: account.name, accountId: account.id,
+    priority, originalPriority: priority, loadFactor, originalLoadFactor: loadFactor,
+    hasLoadFactor: account.load_factor_available !== false,
+    schedulable: Boolean(account.schedulable),
+    originalSchedulable: Boolean(account.schedulable) });
+}
+
+function resetEditor(): void {
+  editor.value = undefined;
+  Object.assign(draft, { name: '', bindingId: '', accountId: '', keyId: '', groupIds: [], protocol: 'openai_chat',
+    priority: '', originalPriority: '', loadFactor: '', originalLoadFactor: '', hasLoadFactor: true, schedulable: false, originalSchedulable: false });
+  preview.value = undefined;
+  editError.value = '';
+}
+
+function numberField(raw: string, label: string): number | undefined {
+  if (!raw.trim()) {
+    return undefined;
+  }
+  const number = Number(raw);
+  if (!Number.isSafeInteger(number) || number < 0) {
+    throw new Error(`${label}须为非负整数。`);
+  }
+  return number;
+}
+
+function previewEdit(): Promise<void> {
+  return runEdit(async () => {
+    const priority = numberField(draft.priority, '优先级');
+    const load_factor = draft.hasLoadFactor ? numberField(draft.loadFactor, '负载因子') : undefined;
+    if (editor.value === 'scheduler') {
+      const schedulable = draft.schedulable === draft.originalSchedulable ? undefined : draft.schedulable;
+      const changes = {
+        priority: draft.priority === draft.originalPriority ? undefined : priority,
+        load_factor: draft.loadFactor === draft.originalLoadFactor ? undefined : load_factor,
+        schedulable,
+      };
+      if (Object.values(changes).every((value) => value === undefined)) {
+        throw new Error('修改至少一项调度设置。');
+      }
+      preview.value = await api<Preview>(adminPath('preview'), 'POST', {
+        kind: 'scheduler', resource_id: draft.accountId, ...changes,
+      });
+      return;
+    }
+    if (!draft.keyId || !draft.groupIds.length) {
+      throw new Error('选择外站 Key 和至少一个目标分组。');
+    }
+    preview.value = await api<Preview>('/bindings/preview', 'POST', {
+      site_id: siteId.value, key_id: draft.keyId, group_ids: draft.groupIds, protocol: draft.protocol,
+      binding_id: draft.bindingId || undefined, account_id: draft.accountId || undefined,
+      name: draft.name || undefined, priority, load_factor,
+    });
+  });
+}
+
+function applyEdit(): Promise<void> {
+  const id = preview.value?.id;
+  if (!id) {
+    return Promise.resolve();
+  }
+  return runEdit(async () => {
+    const path = editor.value === 'scheduler' ? adminPath('apply') : '/bindings/apply';
+    try {
+      await api(path, 'POST', { preview_id: id });
+    } catch (failure) {
+      if (editor.value === 'binding') {
+        // A timed-out native create can leave a pending record to reconcile.
+        await run(loadLocal);
+      }
+      throw failure;
+    }
+    resetEditor();
+    await Promise.all([run(loadLocal), refreshRemote()]);
+    remoteNotice.value = '修改已应用。';
+  });
+}
+
+function reconcileBinding(binding: Binding): Promise<void> {
+  const id = binding.operation_id;
+  if (!id || binding.account_id) {
+    return Promise.resolve();
+  }
+  return run(async () => {
+    await api('/bindings/apply', 'POST', { preview_id: id });
+    await Promise.all([loadLocal(), refreshRemote()]);
+  }, '创建结果已核对。');
+}
+
+function beginDisconnect(binding: Binding): void {
+  editError.value = '';
+  disconnect.value = binding;
+}
+
+function disconnectBinding(): Promise<void> {
+  const binding = disconnect.value;
+  if (!binding) {
+    return Promise.resolve();
+  }
+  return runEdit(async () => {
+    await api(`/bindings/${segment(binding.id)}`, 'DELETE');
+    bindings.value = bindings.value.filter(({ id }) => id !== binding.id);
+    disconnect.value = undefined;
+    remoteNotice.value = '已移除管理关联。';
+  });
+}
+
+onMounted(() => { void run(loadLocal).then(refreshRemote); });
+</script>
+
+<template>
+  <section>
+    <header class="page-heading">
+      <div><h1>自有站与上游</h1><p>绑定外站调用 Key，管理目标 Sub2API 实例的原生调度配置。</p></div>
+    </header>
+
+    <Feedback :error="error" :notice="notice" />
+    <div class="filter-card">
+      <div class="form-pair">
+        <label class="field">目标 Sub2API
+          <select v-model="siteId" :disabled="busy || remoteBusy || groupBusy || !ownedSites.length" @change="refreshRemote">
+            <option v-if="!ownedSites.length" value="">暂无自有站</option>
+            <option v-for="site in ownedSites" :key="site.id" :value="site.id">{{ site.name }}</option>
+          </select>
+        </label>
+        <button type="button" class="button" :disabled="busy || remoteBusy || groupBusy || !selectedSite?.has_admin" @click="refreshRemote"><RotateCw :size="15" /> 刷新远端</button>
+      </div>
+      <p v-if="selectedSite && !selectedSite.has_admin" class="hint">请在站点与账号中绑定该站点的管理员凭证。</p>
+      <p v-else-if="!selectedSite && !busy" class="hint">在站点与账号中将 Sub2API 标记为自有站。</p>
+      <Feedback :error="groupError" />
+    </div>
+
+    <div class="table-card">
+      <header class="section-heading">
+        <h2>上游绑定</h2>
+        <button type="button" class="button primary" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length || remoteBusy || groupBusy" @click="openBinding()"><Plus :size="16" /> 绑定外站 Key</button>
+      </header>
+      <div v-if="siteBindings.length" class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">远端账户</th><th scope="col">外站 Key</th><th scope="col">目标分组</th><th scope="col">协议</th><th scope="col">绑定状态</th><th scope="col">操作</th></tr></thead>
+          <tbody><tr v-for="binding in siteBindings" :key="binding.id">
+            <td class="compact"><strong>{{ binding.name || binding.account_id }}</strong><span class="subtext mono">{{ binding.account_id }}</span></td>
+            <td>{{ keyNames.get(binding.key_id) || '已登记 Key' }}</td>
+            <td><div class="group-tags"><span v-for="group in binding.group_ids" :key="group" class="tag">{{ groupNames.get(group) ?? group }}</span></div></td>
+            <td class="compact">{{ protocols.find(({ value }) => value === binding.protocol)?.label ?? binding.protocol }}</td>
+            <td><StatusTag :value="binding.status === 'bound' || !binding.status ? '已绑定' : binding.status" /></td>
+            <td>
+              <button v-if="binding.status === 'pending' && binding.operation_id && !binding.account_id" type="button" class="button small" :disabled="busy" @click="reconcileBinding(binding)">核对创建结果</button>
+              <div v-else-if="binding.status === 'bound' || !binding.status" class="button-group">
+                <button type="button" class="button small" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length" @click="openBinding(binding)">更换 Key</button>
+                <button type="button" class="button small" @click="beginDisconnect(binding)">移除关联</button>
+              </div>
+              <span v-else class="hint">请核对远端账户</span>
+            </td>
+          </tr></tbody>
+        </table>
+      </div>
+      <p v-else class="empty">{{ selectedSite?.has_admin && !availableKeys.length ? '在 API Key 页面登记或创建可用的外站 Key。' : '暂无绑定。' }}</p>
+    </div>
+
+    <div class="table-card">
+      <header class="section-heading"><h2>原生调度</h2></header>
+      <p class="empty scheduler-note">优先级数字越小越优先。负载因子留空时不修改，填 0 可清除并沿用并发数。负载因子不代表流量百分比。</p>
+      <div v-if="remoteError || remoteNotice" class="inner-feedback"><Feedback :error="remoteError" :notice="remoteNotice" /></div>
+      <div v-if="upstreams.length" class="table-scroll">
+        <table class="data-table">
+          <thead><tr><th scope="col">原生账户</th><th scope="col">协议</th><th scope="col">状态</th><th scope="col">可调度</th><th scope="col">优先级</th><th scope="col">负载因子</th><th scope="col">操作</th></tr></thead>
+          <tbody><tr v-for="account in upstreams" :key="account.id">
+            <td class="compact"><strong>{{ account.name }}</strong><span class="subtext mono">{{ account.id }}</span></td>
+            <td>{{ account.platform ?? '—' }}</td>
+            <td><StatusTag :value="account.status" /></td><td><StatusTag :value="account.schedulable" /></td>
+            <td>{{ account.priority ?? '—' }}</td><td>{{ account.load_factor_available === false ? '不可读取' : account.load_factor || '沿用并发数' }}</td>
+            <td><button type="button" class="button small" :disabled="remoteBusy" @click="openScheduler(account)">编辑调度</button></td>
+          </tr></tbody>
+        </table>
+      </div>
+      <p v-else-if="!remoteError" class="empty">{{ remoteBusy ? '正在读取远端账户…' : '暂无可读取的原生账户。' }}</p>
+    </div>
+
+    <PanelDialog v-if="editor" :title="editor === 'scheduler' ? '编辑调度 · ' + draft.name : draft.bindingId ? '更换外站 Key' : '绑定外站 Key'" :wide="!!preview" :busy="editBusy" @close="resetEditor">
+      <Feedback :error="editError" />
+      <form v-if="!preview" class="form-stack" @submit.prevent="previewEdit">
+        <template v-if="editor === 'binding'">
+          <label>外站 Key
+            <select v-model="draft.keyId" aria-label="外站 Key" required @change="selectSource">
+              <option value="" disabled>选择外站 Key</option>
+              <option v-for="key in availableKeys" :key="key.id" :value="key.id">
+                {{ siteNames.get(key.site_id ?? '') || '外站' }} / {{ key.name }} {{ key.key_hint || '' }}
+              </option>
+            </select>
+          </label>
+          <label>调用协议<select v-model="draft.protocol" aria-label="调用协议" required @change="selectProtocol"><option v-for="protocol in protocols" :key="protocol.value" :value="protocol.value">{{ protocol.label }}</option></select></label>
+          <label v-if="!draft.bindingId">目标原生账户
+            <select v-model="draft.accountId" aria-label="目标原生账户" @change="selectTargetAccount">
+              <option value="">新建上游账户</option>
+              <option v-for="account in eligibleAccounts" :key="account.id" :value="account.id">{{ account.name }}</option>
+            </select>
+          </label>
+          <label>目标分组（可多选）
+            <select v-model="draft.groupIds" aria-label="目标分组" multiple required>
+              <option v-for="group in eligibleGroups" :key="group.id" :value="group.id">{{ group.name }}{{ group.platform ? ' / ' + group.platform : '' }}</option>
+            </select>
+          </label>
+          <p v-if="!eligibleGroups.length" class="hint">当前协议没有匹配的目标分组。</p>
+          <label v-if="!draft.bindingId && !draft.accountId">新建账户名称（选填）<input v-model.trim="draft.name" maxlength="80" /></label>
+        </template>
+        <div class="form-grid">
+          <label>优先级<input v-model.trim="draft.priority" inputmode="numeric" placeholder="沿用远端默认值" /></label>
+          <label v-if="draft.hasLoadFactor">负载因子<input v-model.trim="draft.loadFactor" inputmode="numeric" placeholder="0 可清除" /></label>
+        </div>
+        <label v-if="editor === 'scheduler'" class="checkrow"><input v-model="draft.schedulable" type="checkbox" /> 可调度</label>
+        <p v-if="editor === 'scheduler' && !draft.hasLoadFactor" class="hint">该版本或凭证无法读取负载因子。升级目标站后可修改。</p>
+        <div class="form-actions">
+          <button type="button" class="button" :disabled="editBusy" @click="resetEditor">取消</button>
+          <button type="submit" class="button primary" :disabled="editBusy">预览修改</button>
+        </div>
+      </form>
+      <template v-else>
+        <PreviewDiff :preview="preview" />
+        <div class="form-actions">
+          <button type="button" class="button" :disabled="editBusy" @click="preview = undefined; editError = ''">返回修改</button>
+          <button type="button" class="button primary" :disabled="editBusy" @click="applyEdit">应用修改</button>
+        </div>
+      </template>
+    </PanelDialog>
+    <PanelDialog v-if="disconnect" title="移除管理关联" :busy="editBusy" @close="disconnect = undefined">
+      <Feedback :error="editError" />
+      <p class="hint">移除 {{ disconnect.name || disconnect.account_id }} 在本站的关联，远端账户与调用 Key 会继续生效。</p>
+      <div class="form-actions">
+        <button type="button" class="button" :disabled="editBusy" @click="disconnect = undefined">取消</button>
+        <button type="button" class="button danger" :disabled="editBusy" @click="disconnectBinding">移除关联</button>
+      </div>
+    </PanelDialog>
+  </section>
+</template>
+
+<style scoped>
+.inner-feedback { padding-inline: 14px; }
+.scheduler-note { border-bottom: 1px solid var(--line); padding-block: 10px; }
+</style>
