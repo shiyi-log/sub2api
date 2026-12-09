@@ -249,24 +249,39 @@ func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
-	client, err := s.makeClient(input)
-	if err != nil {
-		problem(w, err)
-		return
-	}
-	input.BaseURL = client.BaseURL()
-	if input.GatewayURL != "" {
-		input.GatewayURL = client.GatewayURL()
-	}
 	var v Site
-	err = s.store.withLocks(ctx, []string{"remote-bindings", "site:" + id}, func() error {
+	err := s.store.withLocks(ctx, []string{"remote-bindings", "site:" + id}, func() error {
 		rec, current, err := s.siteRecord(ctx, id, role)
 		if err != nil {
 			return err
 		}
-		if input.Kind != current.Kind || input.BaseURL != current.BaseURL ||
-			input.GatewayURL != current.GatewayURL || input.Legacy != current.Legacy {
+		addPanel := role == externalSite && current.Kind == remote.KindGateway &&
+			(input.Kind == remote.KindSub2API || input.Kind == remote.KindNewAPI)
+		gatewayURL := current.GatewayURL
+		if addPanel {
+			// 通用网关没有登录面板，新增面板时应保留原先实际使用的调用地址。
+			if gatewayURL == "" {
+				gatewayURL = current.BaseURL
+			}
+			if input.GatewayURL == "" {
+				input.GatewayURL = gatewayURL
+			}
+		}
+		client, err := s.makeClient(input)
+		if err != nil {
+			return err
+		}
+		input.BaseURL = client.BaseURL()
+		if input.GatewayURL != "" {
+			input.GatewayURL = client.GatewayURL()
+		}
+		if input.GatewayURL != gatewayURL || (!addPanel &&
+			(input.Kind != current.Kind || input.BaseURL != current.BaseURL || input.Legacy != current.Legacy)) {
 			return issue(409, "site_origin_fixed", "请为新地址建立独立站点，避免把原有密钥发送到其他站点")
+		}
+		if addPanel {
+			current.Kind, current.BaseURL, current.GatewayURL, current.Legacy = input.Kind, input.BaseURL, gatewayURL, input.Legacy
+			rec.Key = current.Kind + ":" + current.BaseURL
 		}
 		current.Name, current.Owned, current.Poll = input.Name, input.Owned, input.Poll
 		rec.Data = jsonData(current)

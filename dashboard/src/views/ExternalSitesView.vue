@@ -19,17 +19,21 @@ const siteFilter = shallowRef('');
 const selectedSite = shallowRef<Site>();
 const selectedAccount = shallowRef<Account>();
 const dialog = shallowRef<Dialog>();
+const returnToSite = shallowRef(false);
 const challenge = shallowRef('');
 const { busy, error, notice, run } = useWork();
+const siteForm = reactive({ name: '', kind: 'sub2api' as SiteKind, base_url: '', gateway_url: '', poll: true, legacy: false });
 const form = reactive({
-  name: '', kind: 'sub2api' as SiteKind, base_url: '', gateway_url: '', poll: true, legacy: false,
-  email: '', password: '', token: '', user_id: '', totp_code: '', turnstile_token: '',
+  name: '', email: '', password: '', token: '', user_id: '', totp_code: '', turnstile_token: '',
 });
 
 const siteNames = computed(() => new Map(sites.value.map(({ id, name }) => [id, name])));
 const filteredAccounts = computed(() => accounts.value.filter(({ site_id }) =>
   !siteFilter.value || siteFilter.value === site_id,
 ));
+const siteAccounts = computed(() => accounts.value.filter(({ site_id }) => site_id === selectedSite.value?.id));
+const importedGateway = computed(() => selectedSite.value?.kind === 'gateway');
+const configuringPanel = computed(() => importedGateway.value && siteForm.kind !== 'gateway');
 const hasSub2API = computed(() => selectedSite.value?.kind === 'sub2api');
 
 async function load(): Promise<void> {
@@ -41,17 +45,23 @@ async function load(): Promise<void> {
   }
 }
 
-function open(view: Dialog, site?: Site, account?: Account): void {
+function open(view: Dialog, site?: Site, account?: Account, fromSite = false): void {
   error.value = '';
   notice.value = '';
   selectedSite.value = site;
   selectedAccount.value = account;
+  returnToSite.value = fromSite;
+  challenge.value = '';
+  if (view === 'site') {
+    Object.assign(siteForm, {
+      name: site?.name ?? '', kind: site?.kind ?? 'sub2api', base_url: site?.base_url ?? '',
+      gateway_url: site?.gateway_url ?? '', poll: site?.poll ?? true, legacy: site?.legacy ?? false,
+    });
+  }
   Object.assign(form, {
-    name: view === 'site' ? site?.name ?? '' : account?.name ?? '',
-    kind: site?.kind ?? 'sub2api', base_url: site?.base_url ?? '', gateway_url: site?.gateway_url ?? '',
-    poll: site?.poll ?? true, legacy: site?.legacy ?? false,
+    name: account?.name ?? '',
     email: typeof account?.profile?.email === 'string' ? account.profile.email : '',
-    password: '', token: '', user_id: '', totp_code: '', turnstile_token: '',
+    password: '', token: '', user_id: account && site?.legacy ? account.remote_id ?? '' : '', totp_code: '', turnstile_token: '',
   });
   dialog.value = view;
 }
@@ -60,20 +70,49 @@ function close(): void {
   Object.assign(form, { email: '', password: '', token: '', user_id: '', totp_code: '', turnstile_token: '' });
   challenge.value = '';
   error.value = '';
+  if (returnToSite.value && selectedSite.value) {
+    returnToSite.value = false;
+    selectedAccount.value = undefined;
+    dialog.value = 'site';
+    return;
+  }
   dialog.value = undefined;
 }
 
-function saveSite(): Promise<void> {
+function changePanelKind(): void {
+  const site = selectedSite.value;
+  if (!site || site.kind !== 'gateway') return;
+  siteForm.base_url = siteForm.kind === 'gateway' ? site.base_url : '';
+  siteForm.gateway_url = siteForm.kind === 'gateway' ? site.gateway_url : (site.gateway_url || site.base_url);
+  siteForm.legacy = false;
+}
+
+function saveSite(event: SubmitEvent): Promise<void> {
   return run(async () => {
     const site = selectedSite.value;
     const path = site ? '/external-sites/' + segment(site.id) : '/external-sites';
-    await api(path, site ? 'PUT' : 'POST', {
-      name: form.name, kind: form.kind, base_url: form.base_url, gateway_url: form.gateway_url,
-      poll: form.poll, legacy: form.kind === 'newapi' && form.legacy,
+    const addAccount = event.submitter?.getAttribute('value') === 'add-account';
+    const saved = await api<Site>(path, site ? 'PUT' : 'POST', {
+      name: siteForm.name, kind: siteForm.kind, base_url: siteForm.base_url, gateway_url: siteForm.gateway_url,
+      poll: siteForm.poll, legacy: siteForm.kind === 'newapi' && siteForm.legacy,
     });
-    close();
+    if (addAccount && saved.kind !== 'gateway') {
+      open('site', saved);
+      editSiteAccount();
+    } else if (configuringPanel.value) {
+      open('site', saved);
+    } else {
+      close();
+    }
     await load();
   }, '站点已保存。');
+}
+
+function editSiteAccount(account?: Account): void {
+  const site = selectedSite.value;
+  if (site && site.kind !== 'gateway') {
+    open('account', site, account, true);
+  }
 }
 
 function saveAccount(): Promise<void> {
@@ -83,7 +122,7 @@ function saveAccount(): Promise<void> {
     if (!site) {
       return;
     }
-    const numberID = form.user_id ? Number(form.user_id) : undefined;
+    const numberID = site.legacy && form.token ? Number(form.user_id) : undefined;
     const data = site.kind === 'sub2api'
       ? { name: form.name, email: !account || form.password ? form.email : undefined, password: form.password || undefined,
           turnstile_token: form.turnstile_token || undefined }
@@ -99,7 +138,7 @@ function saveAccount(): Promise<void> {
     }
     close();
     await load();
-  });
+  }, selectedAccount.value ? '账号已保存。' : '账号已绑定。');
 }
 
 function confirmTOTP(): Promise<void> {
@@ -112,7 +151,7 @@ function confirmTOTP(): Promise<void> {
     });
     close();
     await load();
-  }, '账号已绑定。');
+  }, selectedAccount.value ? '账号已重新授权。' : '账号已绑定。');
 }
 
 function saveAdmin(): Promise<void> {
@@ -199,7 +238,7 @@ onMounted(() => void run(load));
               <td><StatusTag :value="site.poll" /></td>
               <td><StatusTag v-if="site.kind !== 'gateway'" :value="site.has_admin ? 'connected' : 'unknown'" /><span v-else>—</span></td>
               <td><div class="button-group">
-                <VbenButton v-if="site.kind !== 'gateway'" type="button" variant="outline" size="sm" @click="open('account', site)">绑定账号</VbenButton>
+                <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="open(site.kind === 'gateway' ? 'site' : 'account', site)">添加账号登录</VbenButton>
                 <VbenButton class="gap-1.5" v-if="site.kind !== 'gateway'" type="button" variant="outline" size="sm" @click="open('admin', site)"><ServerCog :size="13" /> 管理凭证</VbenButton>
                 <VbenButton as-child variant="outline" size="sm">
                   <RouterLink :to="{ name: 'keys', query: { scope: 'external', site: site.id } }">上游密钥</RouterLink>
@@ -232,7 +271,7 @@ onMounted(() => void run(load));
               <td><StatusTag :value="account.keys_status" /></td><td><StatusTag :value="account.price_status" /></td>
               <td><div class="button-group">
                 <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="sync(account)">立即检查</VbenButton>
-                <VbenButton type="button" variant="outline" size="sm" @click="openAccount('account', account)">编辑</VbenButton>
+                <VbenButton type="button" variant="outline" size="sm" @click="openAccount('account', account)">编辑账号</VbenButton>
                 <VbenButton type="button" variant="outline" size="sm" @click="openAccount('profile', account)">详情</VbenButton>
                 <VbenButton type="button" variant="destructive" size="sm" @click="openAccount('remove-account', account)">移除</VbenButton>
               </div></td>
@@ -240,27 +279,49 @@ onMounted(() => void run(load));
           </tbody>
         </table>
       </div>
-      <p v-else class="empty">{{ busy ? '正在读取账号…' : '当前没有用户账号。可在站点行内绑定账号。' }}</p>
+      <p v-else class="empty">{{ busy ? '正在读取账号…' : '当前没有外部账号。可从站点行添加账号登录。' }}</p>
     </Card>
 
     <PanelDialog v-if="dialog === 'site'" :title="selectedSite ? '编辑外部站点' : '添加外部站点'" :busy="busy" @close="close">
-      <Feedback :error="error" />
+      <Feedback :error="error" :notice="notice" />
       <form class="form-stack" @submit.prevent="saveSite">
         <div class="form-grid">
-          <label>站点名称<Input v-model.trim="form.name" required maxlength="120" /></label>
-          <label>平台<select v-model="form.kind" :disabled="Boolean(selectedSite)"><option v-for="(name, value) in siteKinds" :key="value" :value="value">{{ name }}</option></select></label>
-          <label class="full-width">{{ form.kind === 'gateway' ? '网关地址' : '面板地址' }}<Input v-model.trim="form.base_url" :disabled="Boolean(selectedSite)" type="url" placeholder="https://relay.example" required /></label>
-          <label v-if="form.kind !== 'gateway' || form.gateway_url" class="full-width">模型调用地址<Input v-model.trim="form.gateway_url" :disabled="Boolean(selectedSite)" type="url" placeholder="留空时沿用面板地址" /></label>
-          <p v-if="form.kind === 'gateway' && !selectedSite" class="full-width hint">登记后，可在「上游密钥」中导入此网关的 CC Switch 供应商。</p>
-          <label v-if="form.kind === 'newapi'" class="checkrow"><Switch v-model="form.legacy" aria-label="使用旧版 New API 授权" :disabled="Boolean(selectedSite)" /> 使用旧版 New API 授权</label>
-          <label class="checkrow"><Switch v-model="form.poll" aria-label="启用定期巡检" /> 启用定期巡检</label>
+          <label>站点名称<Input v-model.trim="siteForm.name" required maxlength="120" /></label>
+          <div>
+            <label for="external-site-kind">{{ importedGateway ? '账号登录方式' : '平台' }}</label>
+            <select id="external-site-kind" v-model="siteForm.kind" :disabled="Boolean(selectedSite) && !importedGateway" @change="changePanelKind">
+              <option v-for="(name, value) in siteKinds" :key="value" :value="value">{{ importedGateway && value === 'gateway' ? '仅调用 Key' : name }}</option>
+            </select>
+          </div>
+          <label class="full-width">{{ siteForm.kind === 'gateway' ? '网关地址' : '面板地址' }}<Input v-model.trim="siteForm.base_url" :disabled="Boolean(selectedSite) && !configuringPanel" type="url" placeholder="https://relay.example" required /></label>
+          <label v-if="siteForm.kind !== 'gateway' || siteForm.gateway_url" class="full-width">模型调用地址<Input v-model.trim="siteForm.gateway_url" :disabled="Boolean(selectedSite)" type="url" placeholder="留空时沿用面板地址" /></label>
+          <p v-if="importedGateway" class="full-width hint">如供应商提供 Sub2API 或 New API 面板，可填写面板地址开通账号登录。原调用地址和已导入的 Key 会保留。</p>
+          <p v-else-if="siteForm.kind === 'gateway'" class="full-width hint">登记后，可在「上游密钥」中导入此网关的 CC Switch 供应商。</p>
+          <label v-if="siteForm.kind === 'newapi'" class="checkrow"><Switch v-model="siteForm.legacy" aria-label="使用旧版 New API 授权" :disabled="Boolean(selectedSite) && !configuringPanel" /> 使用旧版 New API 授权</label>
+          <label class="checkrow"><Switch v-model="siteForm.poll" aria-label="启用定期巡检" /> 启用定期巡检</label>
         </div>
-        <div class="form-actions"><VbenButton type="submit" :disabled="busy">保存站点</VbenButton></div>
+        <div class="form-actions">
+          <VbenButton type="submit" :disabled="busy">保存站点</VbenButton>
+          <VbenButton v-if="!selectedSite && siteForm.kind !== 'gateway'" type="submit" value="add-account" variant="outline" :disabled="busy">保存并添加账号登录</VbenButton>
+        </div>
       </form>
+      <section v-if="selectedSite && !importedGateway" class="space-y-3 border-t pt-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h3 class="font-semibold">外部账号</h3>
+          <VbenButton type="button" size="sm" variant="outline" :disabled="busy" @click="editSiteAccount()">添加账号登录</VbenButton>
+        </div>
+        <ul v-if="siteAccounts.length" class="space-y-2">
+          <li v-for="account in siteAccounts" :key="account.id" class="flex items-center justify-between gap-2">
+            <span class="min-w-0 break-all">{{ account.name }} <StatusTag :value="account.check_status" /></span>
+            <VbenButton type="button" size="sm" variant="outline" :disabled="busy" @click="editSiteAccount(account)">编辑账号</VbenButton>
+          </li>
+        </ul>
+        <p v-else class="hint">此站点尚未绑定账号。</p>
+      </section>
     </PanelDialog>
 
-    <PanelDialog v-if="dialog === 'account'" :title="selectedAccount ? '编辑账号' : '绑定账号'" :busy="busy" @close="close">
-      <p class="hint">{{ selectedSite?.name }}</p>
+    <PanelDialog v-if="dialog === 'account'" :title="selectedAccount ? '编辑外部账号' : '添加外部账号'" :busy="busy" @close="close">
+      <p class="hint">{{ selectedSite?.name }} <span class="mono break-all">{{ selectedSite?.base_url }}</span></p>
       <Feedback :error="error" />
       <form class="form-stack" @submit.prevent="saveAccount">
         <label>显示名称<Input v-model.trim="form.name" maxlength="120" required /></label>
@@ -273,9 +334,12 @@ onMounted(() => void run(load));
           <label>{{ selectedSite?.legacy ? '系统访问令牌' : '个人访问令牌' }}
             <Input v-model.trim="form.token" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '留空以保留现有令牌' : ''" />
           </label>
-          <label v-if="selectedSite?.legacy">用户 ID<Input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" :required="!selectedAccount" /></label>
+          <label v-if="selectedSite?.legacy">用户 ID<Input v-model.trim="form.user_id" inputmode="numeric" pattern="[1-9][0-9]*" :required="!selectedAccount || Boolean(form.token)" :readonly="Boolean(selectedAccount)" /></label>
         </template>
-        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ selectedAccount ? '保存账号' : '验证并绑定' }}</VbenButton></div>
+        <div class="form-actions">
+          <VbenButton v-if="returnToSite" type="button" variant="outline" :disabled="busy" @click="close">返回站点编辑</VbenButton>
+          <VbenButton type="submit" :disabled="busy">{{ selectedAccount ? '保存账号' : '验证并绑定' }}</VbenButton>
+        </div>
       </form>
     </PanelDialog>
 
