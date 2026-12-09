@@ -54,3 +54,7 @@ docker compose up -d manager
 `cd server && go test ./... && go vet ./...` 运行后端检查。提供隔离的 PostgreSQL 测试库并设置 `MANAGER_TEST_DATABASE_URL` 可运行数据库集成测试。界面运行 `cd dashboard && pnpm typecheck && pnpm build`。真实站点上线验收使用你可操作的测试实例和对应授权。
 
 上游契约参考 [Sub2API 管理员密钥权限](sub2api/docs/admin-api-keys.md)、[New API 新版路由](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.52/router/api-router.go)、[New API 旧版路由](https://github.com/QuantumNous/new-api/blob/v0.12.0/router/api-router.go) 和 [CC Switch 导入指南](https://github.com/farion1231/cc-switch/blob/main/docs/guides/deeplink-site-integration-guide-en.md)。
+
+## 开源许可证
+
+本项目采用 GNU Lesser General Public License v3.0（LGPL v3.0），完整条款见 [LICENSE](LICENSE)。
