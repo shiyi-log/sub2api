@@ -1,0 +1,10 @@
+*
+!dashboard/
+!dashboard/**
+!server/
+!server/**
+**/node_modules
+**/dist
+**/.env*
+**/.git
+**/.DS_Store

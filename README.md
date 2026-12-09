@@ -1,0 +1,48 @@
+# Sub2API 多站点管理台
+
+一个独立部署的管理台，用于管理多套 Sub2API 和 New API 的账号、模型分组、调用密钥和报价。自有 Sub2API 可以把外站密钥接为原生上游，并在管理台调整调度参数。原网关项目保留在 [sub2api/](sub2api/README_CN.md)，有自己的数据库、构建和发布流程。
+
+## 启动
+
+1. 复制 `.env.example` 为 `.env`。生成数据库密码（`openssl rand -hex 24`）和加密密钥（`openssl rand -base64 32`），设置初始管理员密码。
+2. 运行 `docker compose up -d --build`。管理台默认监听宿主机 `127.0.0.1:8098`，PostgreSQL 只在 Compose 网络中可访问。
+3. 本机 HTTP 验收时设置 `MANAGER_SECURE_COOKIES=false`，打开 [本地管理台](http://127.0.0.1:8098)。对外访问时由反向代理终止 HTTPS，保留 `MANAGER_SECURE_COOKIES=true`。首次启动写入管理员凭证，之后重启继续使用数据库中的管理员账号。
+
+单独运行后端时，设置 `MANAGER_DATABASE_URL`、`MANAGER_ENCRYPTION_KEY` 和适用的管理员变量。构建界面用 `cd dashboard && pnpm install --frozen-lockfile && pnpm build`，从仓库根目录启动后端时使用已构建的 `dashboard/dist`，或通过 `MANAGER_WEB_DIR` 指定产物路径。后端使用 Go 1.27.4，前端使用 Node 24 和项目锁定的 pnpm。
+
+## 接入方式
+
+| 站点 | 账号管理授权 | 管理操作授权 |
+| --- | --- | --- |
+| Sub2API | 用户邮箱和密码，按站点提示输入 TOTP。登录完成后保存加密会话。 | 在站点「系统设置 → 安全」创建受限管理员 Key，按目标账号和分组授予读取、分组模型更新、账号创建、凭证、调度、分组及网络权限。 |
+| New API v1.0.0-rc.52 | 个人访问令牌。授权 `profile:read`、`api_key:read`、`api_key:write`，需要主动读取调用密钥时加 `api_key:reveal`。 | 管理凭证需要 `group:read`。为需操作的渠道授予读取、修改权限。全站分组倍率另需 Root、`option:read` 和 `option:write`。 |
+| New API v0.12.0 | 系统访问令牌与匹配的数字用户 ID，登记时启用旧版模式。 | 渠道修改需要远端管理员。全站分组倍率需要 Root。 |
+| CC Switch 或通用网关 | 粘贴单个供应商导入链接，预览后登记调用地址、协议和密钥。 | 站点管理接口依平台授权单独绑定。 |
+
+面板地址用于账号与配置操作，调用地址用于模型检查和客户端配置。有独立调用域名时明确填写。默认连接允许公开 HTTPS 站点。网关在内网时，通过 `MANAGER_ALLOW_PRIVATE_CIDRS` 显式放行必要的地址范围，建议按实际部署使用尽可能小的网段。
+
+- 每个站点可以关联多个用户账号。默认巡检间隔为 15 分钟，目录、密钥和推理结果分别显示。推理验证由用户手动触发并可能产生费用。
+- 自有 Sub2API 的优先级数值越小越优先，负载因子为空时沿用并发数。修改前核对目标站、分组和账号。New API 的全站倍率变更适用于选中的现有分组。
+- 从 API Key 页导入 CC Switch 时，选择与站点能力匹配的 Codex、Claude Code 或 Gemini 配置。入口使用单条供应商协议，推荐 CC Switch v4.0.10 或更高。
+- 比价输入的是本次请求的非缓存输入、输出、缓存读取和写入 Token，四项分别计费。单次调用报价按一次计算。各币种分别排序，动态、过期或资料不足的报价单独显示。实际采购价可以手动录入。
+
+## 备份与恢复
+
+备份前妥善保管部署时的 `MANAGER_ENCRYPTION_KEY`，恢复远程凭证需要同一把密钥。
+
+```sh
+docker compose exec -T postgres pg_dump -U manager -Fc manager > manager.backup
+# 在使用相同加密密钥的新部署中，启动数据库，恢复之前保持管理台停止。
+docker compose stop manager
+docker compose up -d postgres
+docker compose exec -T postgres pg_restore --exit-on-error -U manager -d manager < manager.backup
+docker compose up -d manager
+```
+
+恢复命令的目标数据库应为空库。备份和环境文件应按凭证保护要求保存。管理台迁移不会读取原 Sub2API 的数据库或卷。
+
+## 本地验收
+
+`cd server && go test ./... && go vet ./...` 运行后端检查。提供隔离的 PostgreSQL 测试库并设置 `MANAGER_TEST_DATABASE_URL` 可运行数据库集成测试。界面运行 `cd dashboard && pnpm typecheck && pnpm build`。真实站点上线验收使用你可操作的测试实例和对应授权。
+
+上游契约参考 [Sub2API 管理员密钥权限](sub2api/docs/admin-api-keys.md)、[New API 新版路由](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.52/router/api-router.go)、[New API 旧版路由](https://github.com/QuantumNous/new-api/blob/v0.12.0/router/api-router.go) 和 [CC Switch 导入指南](https://github.com/farion1231/cc-switch/blob/main/docs/guides/deeplink-site-integration-guide-en.md)。
