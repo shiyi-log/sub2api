@@ -447,6 +447,8 @@ func responseError(status int, body json.RawMessage) *Error {
 		case "permission_denied", "permission_error", "insufficient_permissions",
 			"access_token_scope_denied", "access_token_route_undeclared", "auth_session_required":
 			kind = "permission"
+		case "admin_compliance_ack_required":
+			kind = "admin_compliance_required"
 		case "insufficient_quota", "quota_exhausted", "quota_exceeded", "billing_hard_limit_reached":
 			kind = "quota"
 		case "rate_limit_error", "rate_limit_exceeded":
