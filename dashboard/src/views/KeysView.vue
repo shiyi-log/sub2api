@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { Download, Plus, RotateCw } from '@vben-core/icons';
 import { computed, onMounted, reactive, shallowRef, watch } from 'vue';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, segment } from '../api';
 import Feedback from '../components/Feedback.vue';
 import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
@@ -60,6 +61,12 @@ type KeyMutation = {
 };
 type DialogMode = 'create' | 'edit' | 'check' | 'probe' | 'import' | 'export' | 'models' | 'remove';
 
+const route = useRoute();
+const router = useRouter();
+const externalScope = route.query.scope === 'external';
+const externalRoot = externalScope ? '/external-sites' : '';
+const keyListPath = `${externalRoot}/keys`;
+const siteFilter = computed(() => externalScope && typeof route.query.site === 'string' ? route.query.site : '');
 const { busy, error, run } = useWork();
 const notice = shallowRef('');
 
@@ -97,6 +104,17 @@ const desktopURL = shallowRef('');
 
 const accountMap = computed(() => new Map(accounts.value.map((row) => [row.id, row])));
 const siteMap = computed(() => new Map(sites.value.map((row) => [row.id, row])));
+const sourceSite = computed(() => siteMap.value.get(siteFilter.value));
+const accountChoices = computed(() => siteFilter.value
+  ? accounts.value.filter(({ site_id }) => site_id === siteFilter.value)
+  : accounts.value,
+);
+const pageDescription = computed(() => {
+  if (siteFilter.value) {
+    return sourceSite.value ? `管理「${sourceSite.value.name}」提供给自有站点的调用密钥。` : '查看所选外部站点的调用密钥。';
+  }
+  return externalScope ? '管理自有 Sub2API 可选用的上游调用密钥。' : '创建和更新调用密钥，查看模型目录和调用结果。';
+});
 const activeAccount = computed(() => accountMap.value.get(keyDraft.accountId));
 const activeSite = computed(() => siteMap.value.get(activeAccount.value?.site_id ?? ''));
 const groups = computed(() => activeAccount.value?.groups ?? []);
@@ -115,13 +133,15 @@ const modelChoices = computed(() => {
 const filteredKeys = computed(() => {
   const name = nameFilter.value.toLocaleLowerCase();
   return keys.value.filter((key) =>
-    (!accountFilter.value || (accountFilter.value === 'imported' ? !key.account_id : key.account_id === accountFilter.value))
+    (!siteFilter.value || key.site_id === siteFilter.value)
+    && (!accountFilter.value || (accountFilter.value === 'imported' ? !key.account_id : key.account_id === accountFilter.value))
     && (!name || [key.name, key.remote_id, key.endpoint].some((value) => value?.toLocaleLowerCase().includes(name))),
   );
 });
 const canClearGroup = computed(() => dialog.value !== 'edit' || activeSite.value?.kind !== 'sub2api' || !editingKey.value?.group_id);
 const pending = computed(() => operations.value.filter((op) =>
   ['needs_reconciliation', 'pending'].includes(op.state)
+  && (!externalScope || accountChoices.value.some(({ id }) => id === op.account_id))
   && (!accountFilter.value || op.account_id === accountFilter.value),
 ));
 const exportProtocols = computed(() => protocols.filter((item) => {
@@ -144,7 +164,7 @@ watch(() => [connection.protocol, connection.model, connection.app, connection.w
 }, { flush: 'sync' });
 
 function displaySite(key: GatewayKey): string {
-  return siteMap.value.get(key.site_id ?? '')?.name ?? (key.account_id ? '—' : 'CC Switch 导入');
+  return siteMap.value.get(key.site_id ?? '')?.name ?? (key.account_id ? '—' : '独立 CC Switch 供应商');
 }
 
 function displayQuota(key: GatewayKey): string {
@@ -174,7 +194,8 @@ function keyPath(key: GatewayKey): string {
 
 async function loadLists(): Promise<void> {
   const [siteRows, accountRows, keyRows, operationRows] = await Promise.all([
-    api<Site[]>('/sites'), api<Account[]>('/accounts'), api<GatewayKey[]>('/keys'), api<KeyOperation[]>('/key-operations'),
+    api<Site[]>(externalRoot || '/sites'), api<Account[]>(`${externalRoot}/accounts`),
+    api<GatewayKey[]>(keyListPath), api<KeyOperation[]>('/key-operations'),
   ]);
   sites.value = siteRows ?? [];
   accounts.value = accountRows ?? [];
@@ -189,7 +210,9 @@ async function syncAccount(): Promise<void> {
   }
   await perform(async () => {
     const rows = await api<GatewayKey[]>('/accounts/' + segment(accountId) + '/keys');
-    keys.value = [...keys.value.filter((key) => key.account_id !== accountId), ...(rows ?? [])];
+    keys.value = externalScope
+      ? await api<GatewayKey[]>(keyListPath) ?? []
+      : [...keys.value.filter((key) => key.account_id !== accountId), ...(rows ?? [])];
   }, '已从站点同步密钥。');
 }
 
@@ -212,7 +235,7 @@ function openKeyForm(mode: 'create' | 'edit', key?: GatewayKey): void {
   error.value = '';
   notice.value = '';
   editingKey.value = key;
-  const accountId = accountMap.value.has(accountFilter.value) ? accountFilter.value : accounts.value[0]?.id;
+  const accountId = accountChoices.value.find(({ id }) => id === accountFilter.value)?.id ?? accountChoices.value[0]?.id;
   Object.assign(keyDraft, {
     accountId: key?.account_id ?? (mode === 'create' ? accountId ?? '' : ''),
     name: key?.name ?? '',
@@ -290,7 +313,11 @@ async function saveKey(): Promise<void> {
       closeDialog();
       notice.value = '站点创建结果待核对。请先核对远端结果。';
     } else {
-      replaceKey(result);
+      if (externalScope && !existing) {
+        keys.value = await api<GatewayKey[]>(keyListPath) ?? [];
+      } else {
+        replaceKey(result);
+      }
       closeDialog();
       notice.value = existing ? '已更新密钥。' : '已创建密钥。';
     }
@@ -339,7 +366,7 @@ async function reconcile(op: KeyOperation): Promise<void> {
     const result = await api<KeyOperation>('/key-operations/' + segment(op.id) + '/reconcile', 'POST');
     operations.value = operations.value.map((item) => item.id === op.id ? result : item);
     if (result.state === 'complete') {
-      keys.value = await api<GatewayKey[]>('/keys') ?? [];
+      keys.value = await api<GatewayKey[]>(keyListPath) ?? [];
       notice.value = '已找到远端密钥并纳入管理。';
     } else {
       notice.value = '结果仍待核对。请查看站点后重试核对。';
@@ -367,20 +394,28 @@ async function removeImported(): Promise<void> {
 
 function openImport(): void {
   error.value = '';
+  ccPreview.value = undefined;
+  ccImport.site_id = sourceSite.value?.id ?? '';
   dialog.value = 'import';
 }
 
 async function importProvider(): Promise<void> {
-  const path = ccPreview.value ? '/cc-switch/import' : '/cc-switch/preview';
+  const preview = !ccPreview.value;
+  const initialSite = siteFilter.value;
   await perform(async () => {
-    const row = await api<GatewayKey>(path, 'POST', ccImport);
-    if (path.endsWith('/preview')) {
-      ccPreview.value = row;
+    const row = await api<GatewayKey>(`${externalRoot}/cc-switch/${preview ? 'preview' : 'import'}`, 'POST', ccImport);
+    if (preview) {
+      if (dialog.value === 'import') {
+        ccPreview.value = row;
+      }
     } else {
+      closeDialog();
+      if (route.name === 'keys' && initialSite && siteFilter.value === initialSite && row.site_id !== initialSite) {
+        await router.replace({ query: { scope: 'external', site: row.site_id } });
+      }
       accountFilter.value = 'imported';
       nameFilter.value = '';
       replaceKey(row);
-      closeDialog();
       notice.value = '已登记 CC Switch 密钥。';
     }
   });
@@ -411,23 +446,33 @@ function launchCCSwitch(): void {
 }
 
 onMounted(() => { void perform(loadLists); });
+
+watch(siteFilter, () => {
+  accountFilter.value = '';
+  nameFilter.value = '';
+  notice.value = '';
+  closeDialog();
+});
 </script>
 
 <template>
-  <AdminPage title="API Key" description="创建和更新中转密钥，查看目录和模型调用结果。">
+  <AdminPage :title="externalScope ? '上游调用密钥' : 'API Key'" :description="pageDescription">
     <template #actions>
+      <VbenButton v-if="externalScope" variant="outline" as-child><RouterLink to="/external-sites">返回外部接入</RouterLink></VbenButton>
+      <VbenButton v-else variant="outline" as-child><RouterLink to="/keys?scope=external">上游调用密钥</RouterLink></VbenButton>
       <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</VbenButton>
-      <VbenButton class="gap-1.5" type="button" :disabled="busy || accounts.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
+      <VbenButton class="gap-1.5" type="button" :disabled="busy || accountChoices.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
     </template>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
 
     <div class="filter-card toolbar">
+      <VbenButton v-if="siteFilter" variant="outline" as-child><RouterLink to="/keys?scope=external">全部上游密钥</RouterLink></VbenButton>
       <label class="key-filter">
         <span>账号</span>
         <select v-model="accountFilter" :disabled="busy">
           <option value="">全部账号</option>
           <option value="imported">仅 CC Switch 导入</option>
-          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ siteMap.get(account.site_id)?.name }} / {{ account.name }}</option>
+          <option v-for="account in accountChoices" :key="account.id" :value="account.id">{{ siteMap.get(account.site_id)?.name }} / {{ account.name }}</option>
         </select>
       </label>
       <label class="key-filter">
@@ -456,7 +501,7 @@ onMounted(() => { void perform(loadLists); });
     <Card class="table-card">
       <div class="section-heading"><h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2></div>
       <p v-if="filteredKeys.length === 0" class="empty">
-        {{ busy ? '正在载入…' : accounts.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '先绑定一个站点账号，或导入现有的 CC Switch 供应商。' }}
+        {{ busy ? '正在载入…' : accountChoices.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '可从 CC Switch 导入供应商，或在外部接入页绑定站点账号。' }}
       </p>
       <div v-else class="table-scroll">
         <table class="data-table">
@@ -501,14 +546,14 @@ onMounted(() => { void perform(loadLists); });
       <form v-if="dialog === 'create' || dialog === 'edit'" class="form-stack" @submit.prevent="saveKey">
         <label v-if="dialog === 'create'">账号
           <select v-model="keyDraft.accountId" required @change="keyDraft.group = ''; keyDraft.quota = ''; keyDraft.limit = 'default'">
-            <option v-for="acct in accounts" :key="acct.id" :value="acct.id">{{ siteMap.get(acct.site_id)?.name }} / {{ acct.name }}</option>
+            <option v-for="acct in accountChoices" :key="acct.id" :value="acct.id">{{ siteMap.get(acct.site_id)?.name }} / {{ acct.name }}</option>
           </select>
           <span v-if="activeSite" class="hint">{{ siteKinds[activeSite.kind] }}</span>
         </label>
         <label>密钥名称<Input v-model.trim="keyDraft.name" required maxlength="120" /></label>
         <template v-if="keyDraft.accountId">
           <label>分组<select v-model="keyDraft.group"><option value="" :disabled="!canClearGroup">站点默认</option><option v-for="group in selectGroups" :key="group.id" :value="group.id">{{ group.name }}</option></select>
-            <span v-if="!groups.length" class="hint">可在站点与账号页面同步可用分组。</span>
+            <span v-if="!groups.length" class="hint">可先检查站点账号，同步可用分组。</span>
           </label>
           <label>有效期<Input v-model="keyDraft.expiry" type="datetime-local" /><span class="hint">按本地时间填写，留空时不设到期时间。</span></label>
           <label>额度
@@ -540,7 +585,7 @@ onMounted(() => { void perform(loadLists); });
 
       <form v-else-if="dialog === 'import'" class="form-stack" @submit.prevent="importProvider">
         <label>供应商链接<Input v-model.trim="ccImport.link" type="password" autocomplete="off" spellcheck="false" placeholder="ccswitch://v1/import?…" maxlength="65536" required /></label>
-        <label>关联站点<select v-model="ccImport.site_id"><option value="">不关联站点</option><option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
+        <label>供应商来源<select v-model="ccImport.site_id"><option value="">独立外部供应商</option><option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></label>
         <dl v-if="ccPreview" class="provider-summary">
           <dt>供应商</dt><dd>{{ ccPreview.name }}</dd>
           <dt>端点</dt><dd class="mono">{{ ccPreview.endpoint }}</dd>

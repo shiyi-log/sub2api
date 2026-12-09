@@ -170,7 +170,7 @@ onMounted(() => {
       <header class="section-heading">
         <h2>用户可用目录</h2>
         <div class="toolbar">
-          <label for="catalog-account">外站账号</label>
+          <label for="catalog-account">用户账号</label>
           <AdminSelect id="catalog-account" v-model="accountId" :options="accountOptions"
             placeholder="暂无账号" :disabled="busy || !accounts.length" />
           <Button type="button" variant="outline" class="gap-1.5" :disabled="busy || !accountId" @click="syncAccount"><RotateCw :size="15" /> 同步目录</Button>
@@ -198,7 +198,7 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
-      <p v-else class="empty">{{ busy ? '正在读取目录…' : accountId ? '暂无分组，请同步该账号的目录。' : '在站点与账号中添加账号后同步模型。' }}</p>
+      <p v-else class="empty">{{ busy ? '正在读取目录…' : accountId ? '暂无分组，请同步该账号的目录。' : '在「外部接入」绑定账号后即可同步模型。' }}</p>
     </Card>
 
     <Card class="table-card">

@@ -191,16 +191,41 @@ func (s *Server) registerAccounts(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/accounts/{account}/groups", s.listAccountGroups)
 	mux.HandleFunc("GET /api/v1/groups", s.listGroups)
 	mux.HandleFunc("POST /api/v1/accounts/{account}/sync", s.syncAccountRequest)
+
+	mux.HandleFunc("GET /api/v1/external-sites/accounts", externalSite.handler(s.listAccounts))
+	mux.HandleFunc("POST /api/v1/external-sites/{site}/accounts", externalSite.handler(s.createAccount))
+	mux.HandleFunc("POST /api/v1/external-sites/{site}/accounts/totp", externalSite.handler(s.completeTOTP))
+	mux.HandleFunc("GET /api/v1/external-accounts/{account}", externalSite.handler(s.getAccount))
+	mux.HandleFunc("PUT /api/v1/external-accounts/{account}", externalSite.handler(s.updateAccount))
+	mux.HandleFunc("DELETE /api/v1/external-accounts/{account}", externalSite.handler(s.deleteAccount))
+	mux.HandleFunc("POST /api/v1/external-accounts/{account}/sync", externalSite.handler(s.syncAccountRequest))
 }
 
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
-	records, err := s.store.List(r.Context(), "account", r.PathValue("site"))
+	ctx, siteID := r.Context(), r.PathValue("site")
+	role := requestSiteRole(ctx)
+	var includedSites map[string]bool
+	if role != anySite && siteID == "" {
+		sites, err := s.sites(ctx)
+		if err != nil {
+			problem(w, err)
+			return
+		}
+		includedSites = make(map[string]bool, len(sites))
+		for _, site := range sites {
+			includedSites[site.ID] = role.matches(site)
+		}
+	}
+	records, err := s.store.List(ctx, "account", siteID)
 	if err != nil {
 		problem(w, err)
 		return
 	}
 	out := make([]Account, 0, len(records))
 	for _, rec := range records {
+		if includedSites != nil && !includedSites[rec.Scope] {
+			continue
+		}
 		v, err := accountDTO(rec)
 		if err != nil {
 			problem(w, err)
@@ -211,8 +236,16 @@ func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, out)
 }
 
+func (s *Server) requestAccountRecord(ctx context.Context, id string) (Record, error) {
+	rec, err := s.store.Get(ctx, "account", id)
+	if role := requestSiteRole(ctx); err == nil && role != anySite {
+		_, _, err = s.siteRecord(ctx, rec.Scope, role)
+	}
+	return rec, err
+}
+
 func (s *Server) getAccount(w http.ResponseWriter, r *http.Request) {
-	rec, err := s.store.Get(r.Context(), "account", r.PathValue("account"))
+	rec, err := s.requestAccountRecord(r.Context(), r.PathValue("account"))
 	if err != nil {
 		problem(w, err)
 		return
@@ -237,7 +270,7 @@ func (s *Server) createAccount(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(400, "invalid_name", "请输入账号名称"))
 		return
 	}
-	site, client, err := s.loadSite(ctx, r.PathValue("site"))
+	site, client, err := s.requestSite(r)
 	if err != nil {
 		problem(w, err)
 		return
@@ -298,7 +331,7 @@ func (s *Server) attachAccount(ctx context.Context, site Site, client *remote.Cl
 	}
 	v := Account{SiteID: site.ID, Name: name, RemoteID: id, Profile: profile, CheckStatus: "unchecked", PriceStatus: "unchecked", KeysStatus: "unchecked", Groups: []Group{}}
 	err = s.store.WithLock(ctx, "site:"+site.ID, func() error {
-		if _, err := s.store.Get(ctx, "site", site.ID); err != nil {
+		if _, _, err := s.siteRecord(ctx, site.ID, requestSiteRole(ctx)); err != nil {
 			return err
 		}
 		rec, err := s.store.Insert(ctx, Record{Kind: "account", Scope: site.ID, Key: id, Data: jsonData(v), Secret: jsonData(sec)})
@@ -326,7 +359,7 @@ func (s *Server) completeTOTP(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(400, "invalid_totp", "请输入六位验证码"))
 		return
 	}
-	site, client, err := s.loadSite(ctx, r.PathValue("site"))
+	site, client, err := s.requestSite(r)
 	if err != nil {
 		problem(w, err)
 		return
@@ -368,7 +401,7 @@ func (s *Server) completeTOTP(w http.ResponseWriter, r *http.Request) {
 	if challenge.AccountID != "" {
 		status = http.StatusOK
 		err = s.store.WithLock(ctx, "account.sync:"+challenge.AccountID, func() error {
-			rec, err := s.store.Get(ctx, "account", challenge.AccountID)
+			rec, err := s.requestAccountRecord(ctx, challenge.AccountID)
 			if err != nil {
 				return err
 			}
@@ -430,7 +463,7 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 	var v Account
 	var challengeID string
 	err := s.store.WithLock(ctx, "account.sync:"+id, func() error {
-		rec, err := s.store.Get(ctx, "account", id)
+		rec, err := s.requestAccountRecord(ctx, id)
 		if err != nil {
 			return err
 		}
@@ -442,7 +475,7 @@ func (s *Server) updateAccount(w http.ResponseWriter, r *http.Request) {
 		rec.Secret = nil
 		// An expired Sub2API session can be reauthorized in place without losing its key and binding records.
 		if input.Token != "" || input.Password != "" {
-			site, client, err := s.loadSite(ctx, v.SiteID)
+			site, client, err := s.loadSiteForRole(ctx, v.SiteID, requestSiteRole(ctx))
 			if err != nil {
 				return err
 			}
@@ -497,6 +530,11 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	ctx, id := r.Context(), r.PathValue("account")
 	var sid string
 	err := s.store.withLocks(ctx, []string{"remote-bindings", "account.sync:" + id}, func() error {
+		if requestSiteRole(ctx) != anySite {
+			if _, err := s.requestAccountRecord(ctx, id); err != nil {
+				return err
+			}
+		}
 		var err error
 		sid, err = s.detachAccount(ctx, id)
 		return err

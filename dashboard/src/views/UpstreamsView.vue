@@ -9,6 +9,8 @@ import type { Site } from '../domain';
 import { protocolForPlatform, protocols } from '../domain';
 import { useWork } from '../workflow';
 import Feedback from '../components/Feedback.vue';
+import OwnedLegacyAccounts from '../components/OwnedLegacyAccounts.vue';
+import OwnedSiteSettings from '../components/OwnedSiteSettings.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import PreviewDiff from '../components/PreviewDiff.vue';
 import type { Preview } from '../components/PreviewDiff.vue';
@@ -19,6 +21,7 @@ type GatewayKey = {
   id: string;
   name: string;
   site_id?: string;
+  endpoint?: string;
   key_hint?: string;
   available_secret: boolean;
   protocol?: string;
@@ -46,25 +49,27 @@ type Binding = {
   group_ids: string[];
   protocol: Protocol;
   name: string;
+  source_site_id?: string;
+  source_url?: string;
   status?: string;
   operation_id?: string;
 };
 type Editor = 'binding' | 'scheduler';
 
 const sites = shallowRef<Site[]>([]);
+const externalSites = shallowRef<Site[]>([]);
 const keys = shallowRef<GatewayKey[]>([]);
 const bindings = shallowRef<Binding[]>([]);
 const upstreams = shallowRef<TargetAccount[]>([]);
 const groups = shallowRef<TargetGroup[]>([]);
 const siteId = shallowRef('');
 const selectedSite = computed(() => sites.value.find((site) => site.id === siteId.value));
-const ownedSites = computed(() => sites.value.filter((site) => site.owned && site.kind === 'sub2api'));
-const siteOptions = computed(() => ownedSites.value.map(({ id, name }) => ({ value: id, label: name })));
-const siteNames = computed(() => new Map(sites.value.map((site) => [site.id, site.name])));
+const siteOptions = computed(() => sites.value.map(({ id, name }) => ({ value: id, label: name })));
+const siteNames = computed(() => new Map(externalSites.value.map((site) => [site.id, site.name])));
 const keyNames = computed(() => new Map(keys.value.map((key) => [key.id, key.name])));
 const groupNames = computed(() => new Map(groups.value.map((group) => [group.id, group.name])));
 const siteBindings = computed(() => bindings.value.filter((binding) => binding.site_id === siteId.value));
-const availableKeys = computed(() => keys.value.filter((key) => key.available_secret && key.site_id !== siteId.value));
+const availableKeys = computed(() => keys.value.filter((key) => key.available_secret));
 const editor = shallowRef<Editor>();
 const disconnect = shallowRef<Binding>();
 const preview = shallowRef<Preview>();
@@ -91,10 +96,17 @@ const eligibleAccounts = computed(() => upstreams.value.filter(
 const eligibleGroups = computed(() => groups.value.filter(
   (group) => group.platform === targetPlatform.value || group.platform === 'composite',
 ));
-const keyOptions = computed(() => availableKeys.value.map((key) => ({
-  value: key.id,
-  label: [siteNames.value.get(key.site_id ?? '') || '外站', key.name, key.key_hint].filter(Boolean).join(' / '),
-})));
+const keyOptions = computed(() => {
+  const options = availableKeys.value.map((key) => ({
+    value: key.id,
+    label: [siteNames.value.get(key.site_id ?? '') || key.endpoint || '外部接入', key.name, key.key_hint].filter(Boolean).join(' / '),
+  }));
+  const existing = siteBindings.value.find(({ id }) => id === draft.bindingId);
+  if (existing && !options.some(({ value }) => value === existing.key_id)) {
+    options.unshift({ value: existing.key_id, label: '保留当前来源' });
+  }
+  return options;
+});
 const createAccount = 'new-upstream-account';
 const targetAccountChoice = computed({
   get: () => draft.accountId || createAccount,
@@ -109,6 +121,7 @@ const protocolChoice = computed({
   set: (value: string) => { draft.protocol = protocolValue(value); },
 });
 const { busy, error, notice, run } = useWork();
+const { busy: sourceBusy, error: sourceError, run: runSources } = useWork();
 const { busy: remoteBusy, error: remoteError, notice: remoteNotice, run: runRemote } = useWork();
 const { busy: groupBusy, error: groupError, run: runGroups } = useWork();
 const { busy: editBusy, error: editError, run: runEdit } = useWork();
@@ -117,22 +130,43 @@ function adminPath(suffix: string): string {
   return `/sites/${segment(siteId.value)}/admin/${suffix}`;
 }
 
-async function loadLocal(): Promise<void> {
-  const [siteRows, keyRows, bindingRows] = await Promise.all([
-    api<Site[]>('/sites'), api<GatewayKey[]>('/keys'), api<Binding[]>('/bindings'),
-  ]);
-  sites.value = siteRows ?? [];
+async function loadSites(preferredSiteId = siteId.value): Promise<void> {
+  sites.value = (await api<Site[]>('/owned-sites')) ?? [];
+  siteId.value = sites.value.some(({ id }) => id === preferredSiteId) ? preferredSiteId : sites.value[0]?.id ?? '';
+}
+
+async function loadSources(): Promise<void> {
+  const [siteRows, keyRows] = await Promise.all([api<Site[]>('/external-sites'), api<GatewayKey[]>('/external-sites/keys')]);
+  externalSites.value = siteRows ?? [];
   keys.value = keyRows ?? [];
-  bindings.value = bindingRows ?? [];
-  if (!ownedSites.value.some(({ id }) => id === siteId.value)) {
-    siteId.value = ownedSites.value[0]?.id ?? '';
-  }
+}
+
+async function loadBindings(): Promise<void> {
+  bindings.value = (await api<Binding[]>('/bindings')) ?? [];
+}
+
+async function refreshPage(): Promise<void> {
+  await Promise.all([
+    run(async () => {
+      await loadSites();
+      await Promise.all([loadBindings(), refreshRemote()]);
+    }),
+    runSources(loadSources),
+  ]);
+}
+
+function siteChanged(id: string, message: string): Promise<void> {
+  return run(async () => {
+    await loadSites(id);
+    await refreshRemote();
+  }, message);
 }
 
 async function refreshRemote(): Promise<void> {
   upstreams.value = [];
   groups.value = [];
   remoteError.value = '';
+  remoteNotice.value = '';
   groupError.value = '';
   if (!selectedSite.value?.has_admin) {
     return;
@@ -181,7 +215,7 @@ function openBinding(existing?: Binding): void {
   resetEditor();
   editor.value = 'binding';
   if (existing) {
-    Object.assign(draft, { name: existing.name, bindingId: existing.id, accountId: existing.account_id,
+    Object.assign(draft, { name: existing.name, bindingId: existing.id, accountId: existing.account_id, keyId: existing.key_id,
       groupIds: [...(existing.group_ids ?? [])], protocol: protocolValue(existing.protocol),
       hasLoadFactor: upstreams.value.find((account) => account.id === existing.account_id)?.load_factor_available !== false });
   }
@@ -258,7 +292,7 @@ function previewEdit(): Promise<void> {
       return;
     }
     if (!draft.keyId || !draft.groupIds.length) {
-      throw new Error('选择外站 Key 和至少一个目标分组。');
+      throw new Error('选择外部接入 Key 和至少一个目标分组。');
     }
     preview.value = await api<Preview>('/bindings/preview', 'POST', {
       site_id: siteId.value, key_id: draft.keyId, group_ids: draft.groupIds, protocol: draft.protocol,
@@ -280,12 +314,12 @@ function applyEdit(): Promise<void> {
     } catch (failure) {
       if (editor.value === 'binding') {
         // A timed-out native create can leave a pending record to reconcile.
-        await run(loadLocal);
+        await run(loadBindings);
       }
       throw failure;
     }
     resetEditor();
-    await Promise.all([run(loadLocal), refreshRemote()]);
+    await Promise.all([run(loadBindings), refreshRemote()]);
     remoteNotice.value = '修改已应用。';
   });
 }
@@ -297,7 +331,7 @@ function reconcileBinding(binding: Binding): Promise<void> {
   }
   return run(async () => {
     await api('/bindings/apply', 'POST', { preview_id: id });
-    await Promise.all([loadLocal(), refreshRemote()]);
+    await Promise.all([loadBindings(), refreshRemote()]);
   }, '创建结果已核对。');
 }
 
@@ -319,45 +353,60 @@ function disconnectBinding(): Promise<void> {
   });
 }
 
-onMounted(() => { void run(loadLocal).then(refreshRemote); });
+onMounted(() => { void refreshPage(); });
 </script>
 
 <template>
-  <AdminPage title="自有站与上游" description="绑定外站调用 Key，管理目标 Sub2API 实例的原生调度配置。">
-
+  <AdminPage title="自有站点" description="连接自有 Sub2API 实例，将外部接入绑定为上游，并管理原生调度。">
+    <template #actions>
+      <Button type="button" variant="outline" class="gap-1.5" :disabled="busy || sourceBusy || remoteBusy || groupBusy || editBusy" @click="refreshPage"><RotateCw :size="15" /> 刷新</Button>
+    </template>
     <Feedback :error="error" :notice="notice" />
-    <Card class="filter-card">
+    <Card class="section-card">
       <div class="form-pair">
         <div class="field">
-          <label for="upstream-site">目标 Sub2API</label>
-          <AdminSelect id="upstream-site" v-model="siteId" :options="siteOptions" placeholder="暂无自有站"
-            :disabled="busy || remoteBusy || groupBusy || !ownedSites.length" @change="refreshRemote" />
+          <label for="upstream-site">自有 Sub2API 实例</label>
+          <AdminSelect id="upstream-site" v-model="siteId" :options="siteOptions" placeholder="暂无自有站点"
+            :disabled="busy || remoteBusy || groupBusy || editBusy || !sites.length" @change="refreshRemote" />
         </div>
-        <Button type="button" variant="outline" class="gap-1.5" :disabled="busy || remoteBusy || groupBusy || !selectedSite?.has_admin" @click="refreshRemote"><RotateCw :size="15" /> 刷新远端</Button>
+        <OwnedSiteSettings :site="selectedSite" :disabled="busy || remoteBusy || groupBusy || editBusy" @changed="siteChanged" />
       </div>
-      <p v-if="selectedSite && !selectedSite.has_admin" class="hint">请在站点与账号中绑定该站点的管理员凭证。</p>
-      <p v-else-if="!selectedSite && !busy" class="hint">在站点与账号中将 Sub2API 标记为自有站。</p>
+      <template v-if="selectedSite">
+        <div class="site-connection">
+          <span class="mono">{{ selectedSite.base_url }}</span>
+          <StatusTag :value="selectedSite.has_admin ? '已绑定管理员 Key' : '待绑定管理员 Key'" />
+        </div>
+        <p v-if="!selectedSite.has_admin" class="hint">绑定管理员 Key 后即可读取远端分组、配置上游及调整原生调度。</p>
+      </template>
+      <p v-else-if="!busy && !error" class="hint">添加自有 Sub2API 实例来配置上游。</p>
       <Feedback :error="groupError" />
     </Card>
 
-    <Card class="table-card">
+    <Card v-if="selectedSite" class="table-card">
       <header class="section-heading">
         <h2>上游绑定</h2>
-        <Button type="button" variant="default" class="gap-1.5" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length || remoteBusy || groupBusy" @click="openBinding()"><Plus :size="16" /> 绑定外站 Key</Button>
+        <Button type="button" variant="default" class="gap-1.5"
+          :disabled="busy || sourceBusy || !selectedSite.has_admin || !availableKeys.length || !groups.length || remoteBusy || groupBusy"
+          @click="openBinding()"><Plus :size="16" /> 绑定外部上游</Button>
       </header>
+      <div v-if="sourceError" class="inner-feedback"><Feedback :error="sourceError" /></div>
       <div v-if="siteBindings.length" class="table-scroll">
         <table class="data-table">
-          <thead><tr><th scope="col">远端账户</th><th scope="col">外站 Key</th><th scope="col">目标分组</th><th scope="col">协议</th><th scope="col">绑定状态</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">原生账户</th><th scope="col">上游来源</th><th scope="col">目标分组</th><th scope="col">协议</th><th scope="col">绑定状态</th><th scope="col">操作</th></tr></thead>
           <tbody><tr v-for="binding in siteBindings" :key="binding.id">
             <td class="compact"><strong>{{ binding.name || binding.account_id }}</strong><span class="subtext mono">{{ binding.account_id }}</span></td>
-            <td>{{ keyNames.get(binding.key_id) || '已登记 Key' }}</td>
+            <td class="wide-cell">
+              <strong>{{ siteNames.get(binding.source_site_id ?? '') || keyNames.get(binding.key_id) || '历史来源' }}</strong>
+              <span v-if="binding.source_site_id && siteNames.has(binding.source_site_id) && keyNames.has(binding.key_id)" class="subtext">{{ keyNames.get(binding.key_id) }}</span>
+              <span v-if="binding.source_url" class="subtext mono">{{ binding.source_url }}</span>
+            </td>
             <td><div class="group-tags"><Badge v-for="group in binding.group_ids" :key="group" variant="secondary" class="whitespace-normal break-all">{{ groupNames.get(group) ?? group }}</Badge></div></td>
             <td class="compact">{{ protocols.find(({ value }) => value === binding.protocol)?.label ?? binding.protocol }}</td>
             <td><StatusTag :value="binding.status === 'bound' || !binding.status ? '已绑定' : binding.status" /></td>
             <td>
-              <Button v-if="binding.status === 'pending' && binding.operation_id && !binding.account_id" type="button" variant="outline" size="sm" class="gap-1.5" :disabled="busy" @click="reconcileBinding(binding)">核对创建结果</Button>
+              <Button v-if="binding.status === 'pending' && binding.operation_id && !binding.account_id" type="button" variant="outline" size="sm" class="gap-1.5" :disabled="busy || !selectedSite.has_admin" @click="reconcileBinding(binding)">核对创建结果</Button>
               <div v-else-if="binding.status === 'bound' || !binding.status" class="button-group">
-                <Button type="button" variant="outline" size="sm" class="gap-1.5" :disabled="!selectedSite?.has_admin || !availableKeys.length || !groups.length" @click="openBinding(binding)">更换 Key</Button>
+                <Button type="button" variant="outline" size="sm" class="gap-1.5" :disabled="busy || sourceBusy || !selectedSite.has_admin || !groups.length" @click="openBinding(binding)">编辑上游</Button>
                 <Button type="button" variant="outline" size="sm" class="gap-1.5" @click="beginDisconnect(binding)">移除关联</Button>
               </div>
               <span v-else class="hint">请核对远端账户</span>
@@ -365,10 +414,14 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
           </tr></tbody>
         </table>
       </div>
-      <p v-else class="empty">{{ selectedSite?.has_admin && !availableKeys.length ? '在 API Key 页面登记或创建可用的外站 Key。' : '暂无绑定。' }}</p>
+      <p v-else-if="!busy" class="empty">暂无上游绑定。</p>
+      <p v-if="selectedSite.has_admin && !sourceBusy && !sourceError && !availableKeys.length" class="empty source-empty">
+        还没有可用的上游 Key。<RouterLink class="underline" to="/keys?scope=external">创建或导入外部 Key</RouterLink>
+      </p>
+      <p v-if="selectedSite.has_admin && !groupBusy && !groupError && !groups.length" class="empty source-empty">请先在目标站配置至少一个可用分组。</p>
     </Card>
 
-    <Card class="table-card">
+    <Card v-if="selectedSite?.has_admin" class="table-card">
       <header class="section-heading"><h2>原生调度</h2></header>
       <p class="empty scheduler-note">优先级数字越小越优先。负载因子留空时不修改，填 0 可清除并沿用并发数。负载因子不代表流量百分比。</p>
       <div v-if="remoteError || remoteNotice" class="inner-feedback"><Feedback :error="remoteError" :notice="remoteNotice" /></div>
@@ -387,14 +440,16 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
       <p v-else-if="!remoteError" class="empty">{{ remoteBusy ? '正在读取远端账户…' : '暂无可读取的原生账户。' }}</p>
     </Card>
 
-    <PanelDialog v-if="editor" :title="editor === 'scheduler' ? '编辑调度 · ' + draft.name : draft.bindingId ? '更换外站 Key' : '绑定外站 Key'" :wide="!!preview" :busy="editBusy" @close="resetEditor">
+    <OwnedLegacyAccounts v-if="selectedSite" :key="selectedSite.id" :site-id="selectedSite.id" />
+
+    <PanelDialog v-if="editor" :title="editor === 'scheduler' ? '编辑调度 · ' + draft.name : draft.bindingId ? '编辑上游' : '绑定外部上游'" :wide="!!preview" :busy="editBusy" @close="resetEditor">
       <Feedback :error="editError" />
       <form v-if="!preview" class="form-stack" @submit.prevent="previewEdit">
         <template v-if="editor === 'binding'">
           <div class="field">
-            <label for="binding-source">外站 Key</label>
+            <label for="binding-source">外部接入 Key</label>
             <AdminSelect id="binding-source" v-model="draft.keyId" :options="keyOptions"
-              placeholder="选择外站 Key" @change="selectSource" />
+              placeholder="选择上游调用 Key" @change="selectSource" />
           </div>
           <div class="field">
             <label for="binding-protocol">调用协议</label>
@@ -446,6 +501,8 @@ onMounted(() => { void run(loadLocal).then(refreshRemote); });
 
 <style scoped>
 .inner-feedback { padding-inline: 14px; }
+.site-connection { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; }
+.source-empty { padding-block: 10px; }
 .scheduler-note { border-bottom: 1px solid var(--line); padding-block: 10px; }
 .target-groups { display: grid; max-height: 125px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px 8px; }
 .target-groups legend { font-size: 13px; font-weight: 650; padding-inline: 4px; }

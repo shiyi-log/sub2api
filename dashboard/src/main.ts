@@ -7,10 +7,12 @@ import './style.css';
 import App from './App.vue';
 
 export const routes = [
-  { path: '/', name: 'sites', component: () => import('./views/SitesView.vue') },
+  { path: '/', redirect: { name: 'external-sites' } },
+  { path: '/external-sites', name: 'external-sites', component: () => import('./views/ExternalSitesView.vue') },
+  { path: '/owned-sites', name: 'owned-sites', component: () => import('./views/UpstreamsView.vue') },
   { path: '/groups', name: 'groups', component: () => import('./views/GroupsView.vue') },
   { path: '/keys', name: 'keys', component: () => import('./views/KeysView.vue') },
-  { path: '/upstreams', name: 'upstreams', component: () => import('./views/UpstreamsView.vue') },
+  { path: '/upstreams', redirect: { name: 'owned-sites' } },
   { path: '/prices', name: 'prices', component: () => import('./views/PricesView.vue') },
   { path: '/audit', name: 'audit', component: () => import('./views/AuditView.vue') },
 ];

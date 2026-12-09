@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -29,19 +30,32 @@ func (s *Server) readCCProvider(r *http.Request) (GatewayKey, string, error) {
 	}
 	key := GatewayKey{SiteID: in.SiteID, Name: item.Name, App: item.App, Protocol: item.APIFormat, Endpoint: item.Endpoint,
 		Model: item.Model, KeyHint: maskGatewayKey(item.APIKey), Status: "imported", Enabled: true, AvailableSecret: true}
+	ctx := r.Context()
+	if requestSiteRole(ctx) == externalSite {
+		if err := s.validateCCExternalSource(ctx, key); err != nil {
+			return GatewayKey{}, "", err
+		}
+	} else if in.SiteID != "" {
+		if _, _, err = s.loadSite(ctx, in.SiteID); err != nil {
+			return GatewayKey{}, "", err
+		}
+	}
 	client, err := s.keyGateway(key)
 	if err != nil {
 		return GatewayKey{}, "", err
 	}
-	if err := client.ValidateGateway(r.Context()); err != nil {
+	if err := client.ValidateGateway(ctx); err != nil {
 		return GatewayKey{}, "", err
 	}
-	if in.SiteID != "" {
-		if _, _, err = s.loadSite(r.Context(), in.SiteID); err != nil {
-			return GatewayKey{}, "", err
-		}
-	}
 	return key, item.APIKey, nil
+}
+
+func (s *Server) validateCCExternalSource(ctx context.Context, key GatewayKey) error {
+	sites, err := s.sites(ctx)
+	if err != nil {
+		return err
+	}
+	return newExternalSources(sites).check(key, false)
 }
 
 func providerIssue(w http.ResponseWriter, err error) {
@@ -70,12 +84,24 @@ func (s *Server) importCCProvider(w http.ResponseWriter, r *http.Request) {
 		providerIssue(w, err)
 		return
 	}
-	row, err := s.store.Insert(ctx, Record{Kind: gatewayKeyKind, Data: jsonData(key), Secret: []byte(secret)})
+	err = s.store.WithLock(ctx, "remote-bindings", func() error {
+		if requestSiteRole(ctx) == externalSite {
+			if err := s.validateCCExternalSource(ctx, key); err != nil {
+				return err
+			}
+		} else if key.SiteID != "" {
+			if _, _, err := s.siteRecord(ctx, key.SiteID, anySite); err != nil {
+				return err
+			}
+		}
+		row, err := s.store.Insert(ctx, Record{Kind: gatewayKeyKind, Data: jsonData(key), Secret: []byte(secret)})
+		key.ID = row.ID
+		return err
+	})
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	key.ID = row.ID
 	s.audit(ctx, "ccswitch.import", key.SiteID, key.ID, "complete")
 	reply(w, http.StatusCreated, key)
 }
