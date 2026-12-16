@@ -9,7 +9,7 @@ import {
   BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator, DropdownMenu,
   DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Input, VbenButton,
 } from '@vben-core/shadcn-ui';
-import { Activity, ArrowRight, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, LogOut, Network, ServerCog } from '@vben-core/icons';
+import { Activity, ArrowRight, BookOpenText, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, LogOut, Network, ServerCog } from '@vben-core/icons';
 import { api, RequestError, setSession, type Session } from './api';
 import Feedback from './components/Feedback.vue';
 import { useWork } from './workflow';
@@ -19,6 +19,7 @@ const menus = [
   { path: '/owned-sites', name: '自有站点', icon: Network },
   { path: '/groups', name: '分组与模型', icon: Layers },
   { path: '/keys', name: 'API Key', icon: KeyRound },
+  { path: '/billing', name: '外部账单与评分', icon: BookOpenText },
   { path: '/prices', name: '单次请求比价', icon: CircleDollarSign },
   { path: '/audit', name: '操作记录', icon: Activity },
 ];

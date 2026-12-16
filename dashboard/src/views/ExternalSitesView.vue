@@ -333,6 +333,9 @@ onMounted(() => void run(load));
               <td><StatusTag :value="account.keys_status" /></td><td><StatusTag :value="account.price_status" /></td>
               <td><div class="button-group">
                 <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="sync(account)">立即检查</VbenButton>
+                <VbenButton as-child variant="outline" size="sm">
+                  <RouterLink :to="{ name: 'billing', query: { account: account.id } }">账单与评分</RouterLink>
+                </VbenButton>
                 <VbenButton type="button" variant="outline" size="sm" @click="openAccount('account', account)">编辑账号</VbenButton>
                 <VbenButton type="button" variant="outline" size="sm" @click="openAccount('profile', account)">详情</VbenButton>
                 <VbenButton type="button" variant="destructive" size="sm" @click="openAccount('remove-account', account)">移除</VbenButton>

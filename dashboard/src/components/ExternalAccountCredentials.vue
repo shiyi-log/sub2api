@@ -26,5 +26,6 @@ const turnstile = defineModel<string>('turnstile', { required: true });
       <Input v-model.trim="token" type="password" autocomplete="new-password" :required="required" :placeholder="editing ? '留空以保留现有令牌' : ''" />
     </label>
     <label v-if="legacy">用户 ID<Input v-model.trim="userId" inputmode="numeric" pattern="[1-9][0-9]*" :required="required || !!token" :readonly="editing" /></label>
+    <p v-else class="hint">如需读取个人消费账单，请为该令牌授予 <code>usage:read</code> 权限。</p>
   </template>
 </template>

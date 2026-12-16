@@ -199,6 +199,7 @@ func (s *Server) registerAccounts(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/external-accounts/{account}", externalSite.handler(s.updateAccount))
 	mux.HandleFunc("DELETE /api/v1/external-accounts/{account}", externalSite.handler(s.deleteAccount))
 	mux.HandleFunc("POST /api/v1/external-accounts/{account}/sync", externalSite.handler(s.syncAccountRequest))
+	mux.HandleFunc("GET /api/v1/external-accounts/{account}/billing", externalSite.handler(s.accountBilling))
 }
 
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {

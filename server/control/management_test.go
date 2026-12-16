@@ -79,6 +79,7 @@ func TestManagementWorkflow(t *testing.T) {
 		return result
 	}
 	call("GET", "/api/v1/sites", nil, 401)
+	call("GET", "/api/v1/external-accounts/unknown/billing", nil, 401)
 	login := call("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": "testing-password"}, 200)
 	csrf, _ = login["csrf_token"].(string)
 	if csrf == "" {
@@ -92,6 +93,12 @@ func TestManagementWorkflow(t *testing.T) {
 				"name": "fixture user", "email": "user@example.test", "password": "fixture-password", "token": fixture.token,
 			}, 201)
 			accountID := account["id"].(string)
+			billPath := "/api/v1/external-accounts/" + accountID + "/billing"
+			call("GET", billPath+"?page_size=0", nil, 400)
+			bill := call("GET", billPath+"?start_date=2024-01-01&end_date=2024-01-01", nil, 200)
+			if bill["total"] != float64(1) || len(bill["items"].([]any)) != 1 {
+				t.Fatalf("账单记录数不符: %v", bill)
+			}
 			if got := call("POST", "/api/v1/accounts/"+accountID+"/sync", nil, 200); got["check_status"] != "ok" {
 				t.Fatalf("sync did not succeed: %+v", got)
 			}
@@ -164,6 +171,18 @@ func newRelayFixture(t *testing.T) *relayFixture {
 				return
 			}
 			encode(profile)
+		case "/api/v1/usage", "/api/log/self":
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer "+f.token {
+				w.WriteHeader(401)
+				return
+			}
+			row := map[string]any{"id": 7, "request_id": f.token, "ip": f.key}
+			if api {
+				row["created_at"], row["model"], row["actual_cost"] = "2024-01-01T13:00:00+08:00", model, 0.1
+			} else {
+				row["created_at"], row["model_name"], row["quota"], row["type"] = 1704067200, model, 44, 2
+			}
+			encode(map[string]any{"items": []any{row}, "total": 1})
 		case "/api/v1/groups/available":
 			encode([]any{map[string]any{"id": 1, "name": "default", "platform": "openai", "status": "active", "rate_multiplier": 1}})
 		case "/api/v1/groups/rates":

@@ -117,6 +117,7 @@ func TestSiteWorkflowBoundaries(t *testing.T) {
 	call("PUT", ownedAccount, accountInput{Name: "Forbidden"}, 404, nil)
 	call("DELETE", ownedAccount, nil, 404, nil)
 	call("POST", ownedAccount+"/sync", nil, 404, nil)
+	call("GET", ownedAccount+"/billing", nil, 404, nil)
 	call("GET", legacy+"/"+target.ID+"/accounts", nil, 200, &accounts)
 	if len(accounts) != 1 || accounts[0].ID != accountRecords[1].ID {
 		t.Fatal("legacy owned-account access failed")
