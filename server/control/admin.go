@@ -57,6 +57,7 @@ type managedAccount struct {
 	Status        string   `json:"status"`
 	GroupIDs      []string `json:"group_ids"`
 	Priority      int      `json:"priority"`
+	Concurrency   *int     `json:"concurrency,omitempty"`
 	LoadFactor    *int     `json:"load_factor"`
 	Schedulable   bool     `json:"schedulable"`
 
@@ -90,6 +91,7 @@ type nativeAccount struct {
 	Status      string          `json:"status"`
 	GroupIDs    []int64         `json:"group_ids"`
 	Priority    int             `json:"priority"`
+	Concurrency *int            `json:"concurrency"`
 	LoadFactor  json.RawMessage `json:"load_factor"`
 	Schedulable bool            `json:"schedulable"`
 	UpdatedAt   *time.Time      `json:"updated_at"`
@@ -101,14 +103,18 @@ type nativeAccount struct {
 
 func (v nativeAccount) public() managedAccount {
 	var loadFactor *int
-	_ = json.Unmarshal(v.LoadFactor, &loadFactor)
+	// 完整管理员接口会省略空负载，受限接口则返回 null。格式错误时不能按默认负载处理。
+	canReadLoad := v.UpdatedAt != nil
+	if len(v.LoadFactor) > 0 {
+		canReadLoad = json.Unmarshal(v.LoadFactor, &loadFactor) == nil
+	}
 	groupIDs := make([]string, 0, len(v.GroupIDs))
 	for _, id := range v.GroupIDs {
 		groupIDs = append(groupIDs, strconv.FormatInt(id, 10))
 	}
 	return managedAccount{ID: v.ID, Name: v.Name, Platform: v.Platform, Type: v.Type, Status: v.Status,
-		GroupIDs: groupIDs, Priority: v.Priority, LoadFactor: loadFactor, Schedulable: v.Schedulable,
-		Notes: v.Notes, CanReadLoad: len(v.LoadFactor) > 0 || v.UpdatedAt != nil}
+		GroupIDs: groupIDs, Priority: v.Priority, Concurrency: v.Concurrency, LoadFactor: loadFactor, Schedulable: v.Schedulable,
+		Notes: v.Notes, CanReadLoad: canReadLoad}
 }
 
 func (v nativeChannel) public() managedChannel {

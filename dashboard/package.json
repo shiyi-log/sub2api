@@ -1,6 +1,6 @@
 {
   "name": "sub2api-manager-dashboard",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "private": true,
   "packageManager": "pnpm@10.33.4",
