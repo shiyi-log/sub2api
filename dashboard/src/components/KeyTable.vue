@@ -81,6 +81,13 @@ const detailId = shallowRef<string>();
 const detail = computed(() => props.rows.find(row => row.key.id === detailId.value));
 const sources = { idle: '空闲补测', scheduled: '定时补测', manual: '手动直连' };
 
+function focusMenuTrigger(event: MouseEvent) {
+  // 菜单关闭后菜单项会卸载，弹窗需要记住当前行的按钮才能恢复焦点。
+  if (!(event.target instanceof Element) || !event.target.closest('[role="menuitem"]:not([aria-disabled="true"])')) return;
+  const triggerId = event.target.closest('[role="menu"]')?.getAttribute('aria-labelledby');
+  if (triggerId) document.getElementById(triggerId)?.focus({ preventScroll: true });
+}
+
 function displayQuota(key: GatewayKey): string {
   if (key.unlimited) {
     return '不限额';
@@ -198,18 +205,20 @@ function syncHint(row: KeyRow): string {
                   <VbenButton variant="link" size="sm" type="button" :disabled="busy" class="gap-0.5">更多<ChevronDown :size="13" /></VbenButton>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem @select="detailId = row.key.id">密钥详情</DropdownMenuItem>
-                  <template v-if="narrow">
-                    <DropdownMenuItem :disabled="busy || row.key.status === 'not_found'" @select="emit('edit', row.key)">编辑</DropdownMenuItem>
-                    <DropdownMenuItem :disabled="busy || !row.key.available_secret" @select="emit('connect', 'check', row.key)">检查</DropdownMenuItem>
-                  </template>
-                  <DropdownMenuItem :disabled="busy || !row.key.available_secret || manualProbeBlocked(row.key)" @select="emit('connect', 'probe', row.key)">验证调用</DropdownMenuItem>
-                  <DropdownMenuItem :disabled="busy" @select="emit('connect', 'schedule', row.key)">定时测速</DropdownMenuItem>
-                  <DropdownMenuItem :disabled="busy || !row.key.available_secret" @select="emit('connect', 'export', row.key)">导入到 CC Switch</DropdownMenuItem>
-                  <template v-if="!row.key.account_id">
-                    <DropdownMenuSeparator />
-                    <DropdownMenuItem class="text-destructive" :disabled="busy" @select="emit('remove', row.key)">移除</DropdownMenuItem>
-                  </template>
+                  <div @click.capture="focusMenuTrigger">
+                    <DropdownMenuItem @select="detailId = row.key.id">密钥详情</DropdownMenuItem>
+                    <template v-if="narrow">
+                      <DropdownMenuItem :disabled="busy || row.key.status === 'not_found'" @select="emit('edit', row.key)">编辑</DropdownMenuItem>
+                      <DropdownMenuItem :disabled="busy || !row.key.available_secret" @select="emit('connect', 'check', row.key)">检查</DropdownMenuItem>
+                    </template>
+                    <DropdownMenuItem :disabled="busy || !row.key.available_secret || manualProbeBlocked(row.key)" @select="emit('connect', 'probe', row.key)">验证调用</DropdownMenuItem>
+                    <DropdownMenuItem :disabled="busy" @select="emit('connect', 'schedule', row.key)">定时测速</DropdownMenuItem>
+                    <DropdownMenuItem :disabled="busy || !row.key.available_secret" @select="emit('connect', 'export', row.key)">导入到 CC Switch</DropdownMenuItem>
+                    <template v-if="!row.key.account_id">
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem class="text-destructive" :disabled="busy" @select="emit('remove', row.key)">移除</DropdownMenuItem>
+                    </template>
+                  </div>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
