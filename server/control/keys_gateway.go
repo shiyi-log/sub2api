@@ -149,42 +149,9 @@ func (s *Server) syncGatewayDirectory(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if len(row.Secret) == 0 {
-			continue
-		}
-		key, err := keyRecord(row)
-		protocol := checkProtocol(key, "")
-		if err != nil || !activeGatewayKey(key, time.Now()) || !protocolAllowed(protocol) {
-			continue
-		}
-		if key.SiteID != "" {
-			site, _, err := s.loadSite(ctx, key.SiteID)
-			if err != nil || !site.Poll {
-				continue
-			}
-		}
-		secret, err := s.store.OpenSecret(row)
-		if err != nil {
-			continue
-		}
-		checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		s.refreshGatewayDirectory(checkCtx, &key, string(secret), protocol)
-		cancel()
-		_, err = s.mergeGatewayKey(ctx, row, func(current *GatewayKey) error {
-			if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID ||
-				checkProtocol(*current, "") != protocol || current.KeyHint != key.KeyHint ||
-				(current.CheckedAt != nil && current.CheckedAt.After(*key.CheckedAt)) {
-				return ErrConflict
-			}
-			current.DirectoryStatus, current.CheckedAt = key.DirectoryStatus, key.CheckedAt
-			current.DirectoryLatencyMS, current.Protocol = key.DirectoryLatencyMS, key.Protocol
-			if key.DirectoryStatus == "ok" {
-				current.Models, current.DirectorySyncedAt = key.Models, key.DirectorySyncedAt
-			}
-			return nil
-		})
+		_, err := s.syncOneDirectory(ctx, row)
 		if err != nil && !errors.Is(err, ErrConflict) && ctx.Err() == nil {
-			slog.Warn("could not save model directory check", "key_id", key.ID)
+			slog.Warn("could not save model directory check", "key_id", row.ID)
 		}
 	}
 }
@@ -201,7 +168,9 @@ func (s *Server) probeGatewayKey(w http.ResponseWriter, r *http.Request) {
 		keyIssue(w, http.StatusBadRequest, "model_required")
 		return
 	}
-	key, secret, err := s.loadGatewayKey(ctx, r.PathValue("key_id"))
+	key, secret, err := s.resolveGatewayKey(ctx, r.PathValue("key_id"), func(k GatewayKey) error {
+		return s.validateProbeModel(ctx, k, in.Model)
+	})
 	if err != nil {
 		problem(w, err)
 		return
@@ -217,4 +186,43 @@ func (s *Server) probeGatewayKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	reply(w, http.StatusOK, current)
+}
+
+func (s *Server) syncOneDirectory(ctx context.Context, row Record) (bool, error) {
+	if len(row.Secret) == 0 {
+		return false, nil
+	}
+	key, err := keyRecord(row)
+	protocol := checkProtocol(key, "")
+	if err != nil || !activeGatewayKey(key, time.Now()) || !protocolAllowed(protocol) {
+		return false, nil
+	}
+	if key.SiteID != "" {
+		site, _, err := s.loadSite(ctx, key.SiteID)
+		if err != nil || !site.Poll {
+			return false, nil
+		}
+	}
+	secret, err := s.store.OpenSecret(row)
+	if err != nil {
+		return false, nil
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	s.refreshGatewayDirectory(checkCtx, &key, string(secret), protocol)
+	cancel()
+	_, err = s.mergeGatewayKey(ctx, row, func(current *GatewayKey) error {
+		if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID ||
+			checkProtocol(*current, "") != protocol || current.KeyHint != key.KeyHint ||
+			(current.CheckedAt != nil && current.CheckedAt.After(*key.CheckedAt)) {
+			return ErrConflict
+		}
+		current.DirectoryStatus, current.CheckedAt = key.DirectoryStatus, key.CheckedAt
+		current.DirectoryLatencyMS, current.Protocol = key.DirectoryLatencyMS, key.Protocol
+		if key.DirectoryStatus == "ok" {
+			current.Models, current.DirectorySyncedAt = key.Models, key.DirectorySyncedAt
+		}
+		return nil
+	})
+
+	return key.DirectoryStatus == "ok", err
 }

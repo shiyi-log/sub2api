@@ -8,6 +8,8 @@ import Feedback from '../components/Feedback.vue';
 import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
+import IdleProbeBatch from '../components/IdleProbeBatch.vue';
+import { eligibleIdleKey } from '../idleProbes';
 import ProbeScheduleForm, { intervalLabel, type ProbeSchedule, type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
 import StatusTag from '../components/StatusTag.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
@@ -37,7 +39,9 @@ type GatewayKey = {
   directory_synced_at?: string;
   directory_latency_ms?: number;
   probe_latency_ms?: number;
-  probe_source?: 'manual' | 'scheduled';
+  probe_source?: 'manual' | 'scheduled' | 'idle';
+  idle_status?: string;
+  idle_next_at?: string;
   probed_protocol?: string;
   probe_started_at?: string;
   probe_schedule?: ProbeSchedule;
@@ -98,6 +102,22 @@ const accountFilter = shallowRef('');
 const nameFilter = shallowRef('');
 const dialog = shallowRef<DialogMode>();
 const editingKey = shallowRef<GatewayKey>();
+type ProbeCatalog = { choices: Record<string, string[]>; resolved: Record<string, string> };
+const resolved = shallowRef<Record<string, string>>({});
+function applyCatalog(catalog: ProbeCatalog) {
+  resolved.value = catalog.resolved;
+  latest.value = catalog.choices;
+}
+const latest = shallowRef<Record<string, string[]>>({});
+const probeChoices = computed(() => latest.value[editingKey.value?.id ?? ''] ?? []);
+const batchItems = shallowRef<(GatewayKey & { site: string; group: string })[]>();
+function openIdleBatch() {
+  cancelRefresh();
+  const now = Date.now();
+  batchItems.value = filteredKeys.value.filter(key => eligibleIdleKey(key, now) && !scheduleBlock(key)
+    && protocols.some(p => p.value === key.protocol))
+    .map(key => ({ ...key, models: latest.value[key.id] ?? [], site: displaySite(key), group: displayGroup(key) }));
+}
 const ccPreview = shallowRef<GatewayKey>();
 const ccImport = reactive({ link: '', site_id: '' });
 
@@ -204,13 +224,14 @@ function keyPath(key: GatewayKey): string {
 }
 
 async function loadLists(): Promise<void> {
-  const [siteRows, accountRows, keyRows, operationRows] = await Promise.all([
+  const [siteRows, accountRows, keyRows, operationRows, catalog] = await Promise.all([
     api<Site[]>(externalRoot || '/sites'), api<Account[]>(`${externalRoot}/accounts`),
-    api<GatewayKey[]>(keyListPath), api<KeyOperation[]>('/key-operations'),
+    api<GatewayKey[]>(keyListPath), api<KeyOperation[]>('/key-operations'), api<ProbeCatalog>('/model-updates'),
   ]);
   sites.value = siteRows ?? [];
   accounts.value = accountRows ?? [];
   keys.value = keyRows ?? [];
+  applyCatalog(catalog);
   operations.value = operationRows ?? [];
   refreshFailed.value = false;
 }
@@ -223,16 +244,18 @@ function cancelRefresh(): void {
 watch([busy, dialog], cancelRefresh, { flush: 'sync' });
 onUnmounted(cancelRefresh);
 useIntervalFn(async () => {
-  if (document.hidden || busy.value || dialog.value || refreshRequest) return;
+  if (document.hidden || busy.value || dialog.value || batchItems.value || refreshRequest) return;
   const controller = new AbortController();
   refreshRequest = controller;
   try {
-    const [rows, siteRows] = await Promise.all([
+    const [rows, siteRows, catalog] = await Promise.all([
       api<GatewayKey[]>(keyListPath, 'GET', undefined, controller.signal),
       api<Site[]>(externalRoot || '/sites', 'GET', undefined, controller.signal),
+      api<ProbeCatalog>('/model-updates', 'GET', undefined, controller.signal),
     ]);
     if (!controller.signal.aborted) {
       keys.value = rows ?? [];
+      applyCatalog(catalog);
       sites.value = siteRows ?? [];
       refreshFailed.value = false;
     }
@@ -371,6 +394,7 @@ function openConnection(mode: 'check' | 'probe' | 'schedule' | 'export' | 'model
   const protocol = key.protocol || protocolForPlatform(group?.platform);
   const app = key.app || (protocol === 'gemini_native' ? 'gemini' : protocol === 'anthropic' ? 'claude' : 'codex');
   Object.assign(connection, { protocol, app, websocket: false, model: key.model || key.models?.[0] || '' });
+  if (mode === 'probe' || mode === 'schedule') connection.model = probeChoices.value[0] ?? '';
   if (mode === 'export') {
     selectExportApp();
   }
@@ -390,8 +414,9 @@ async function saveSchedule(input: ProbeScheduleInput) {
   if (!key) return;
   await perform(async () => {
     replaceKey(await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', input));
+    applyCatalog(await api<ProbeCatalog>('/model-updates'));
     closeDialog();
-  }, input.enabled ? '已保存定时测速设置。' : '已关闭定时测速。');
+  }, input.enabled ? input.idle_only ? '已保存空闲补测设置。' : '已保存定时测速设置。' : '已关闭定时测速。');
 }
 
 function selectExportApp(): void {
@@ -414,6 +439,7 @@ async function runConnection(): Promise<void> {
       { protocol: connection.protocol, ...(mode === 'probe' ? { model: connection.model } : {}) });
     replaceKey(row);
     closeDialog();
+    if (mode === 'check') applyCatalog(await api<ProbeCatalog>('/model-updates'));
     notice.value = mode === 'probe' ? '已返回模型调用结果。' : '已更新密钥检查结果。';
   });
 }
@@ -520,6 +546,7 @@ watch(siteFilter, () => {
       <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</VbenButton>
       <VbenButton class="gap-1.5" type="button" :disabled="busy || accountChoices.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
     </template>
+    <IdleProbeBatch v-if="batchItems" :items="batchItems" @close="batchItems = undefined" @saved="perform(loadLists)" />
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
 
     <div class="filter-card toolbar">
@@ -536,6 +563,8 @@ watch(siteFilter, () => {
         <span>搜索</span><Input v-model.trim="nameFilter" type="search" placeholder="密钥名称、地址或远端 ID" />
       </label>
       <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy || !accountMap.has(accountFilter)" @click="syncAccount"><RotateCw :size="15" /> 同步选中账号</VbenButton>
+      <VbenButton variant="outline" as-child><RouterLink to="/model-updates">模型更新</RouterLink></VbenButton>
+      <VbenButton variant="outline" type="button" :disabled="busy" @click="openIdleBatch">批量空闲补测</VbenButton>
       <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="perform(loadLists)"><RotateCw :size="15" /> 刷新</VbenButton>
     </div>
 
@@ -559,7 +588,7 @@ watch(siteFilter, () => {
       <div class="section-heading">
         <h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2>
         <span v-if="refreshFailed" class="status-warn" role="status">刷新失败，当前显示上次读取的结果。</span>
-        <span v-else class="hint">每 15 分钟同步模型目录，页面每分钟刷新结果</span>
+        <span v-else class="hint">可在「定时测速」中设置空闲 2 小时再补测。模型目录每 15 分钟同步。</span>
       </div>
       <p v-if="filteredKeys.length === 0" class="empty">
         {{ busy ? '正在载入…' : accountChoices.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '可从 CC Switch 导入供应商，或在外部接入页绑定站点账号。' }}
@@ -593,13 +622,17 @@ watch(siteFilter, () => {
               <td class="compact">
                 <StatusTag :value="row.probe_status" />
                 <span v-if="row.probe_source" class="subtext">
-                  {{ row.probe_source === 'scheduled' ? '定时' : '手动' }}
+                  {{ row.probe_source === 'idle' ? '空闲补测' : row.probe_source === 'scheduled' ? '定时' : '手动' }}
                   <template v-if="row.probe_latency_ms != null"> · {{ row.probe_status === 'ok' ? '响应' : '失败耗时' }} {{ row.probe_latency_ms }} ms</template>
                 </span>
                 <span v-if="row.probed_model" class="subtext mono" :title="row.probed_protocol">{{ row.probed_model }}</span>
                 <span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span>
                 <span v-if="row.probe_schedule" class="subtext" :title="scheduleBlock(row)">
-                  {{ scheduleBlock(row) ? '测速已暂停' : '每 ' + intervalLabel(row.probe_schedule.interval_minutes) }} · {{ row.probe_schedule.model }}
+                  {{ scheduleBlock(row) || !resolved[row.id] ? '测速已暂停' : (row.probe_schedule.idle_only ? '空闲补测 · ' : '每 ') + intervalLabel(row.probe_schedule.interval_minutes) }} · {{ resolved[row.id] || row.probe_schedule.model }}
+                </span>
+                <span v-if="row.probe_schedule?.idle_only && resolved[row.id] && !scheduleBlock(row)" class="subtext">
+                  {{ row.idle_status === 'active' ? '近期有调用' : row.idle_status === 'paused' ? '绑定账户暂停' : row.idle_status === 'unavailable' ? '状态待核对' : '空闲检查' }}
+                  · 下次检查 {{ localTime(row.idle_next_at) }}
                 </span>
               </td>
               <td class="action-cell">
@@ -653,8 +686,8 @@ watch(siteFilter, () => {
         v-else-if="dialog === 'schedule' && editingKey"
         :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
         :default-protocol="editingKey.probed_protocol || connection.protocol"
-        :default-model="editingKey.probed_model || connection.model"
-        :models="modelChoices" :busy="busy" :blocked-reason="scheduleBlock(editingKey)"
+        :default-model="resolved[editingKey.id] || connection.model"
+        :models="probeChoices" :busy="busy" :blocked-reason="scheduleBlock(editingKey)"
         @save="saveSchedule"
       />
 
@@ -663,10 +696,12 @@ watch(siteFilter, () => {
         <p v-else class="hint">检查远端密钥状态并读取模型列表。</p>
         <label>调用协议<select v-model="connection.protocol"><option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
         <label v-if="dialog === 'probe'">模型 ID
-          <Input v-model.trim="connection.model" list="probe-model-choices" required maxlength="256" />
-          <datalist id="probe-model-choices"><option v-for="model in modelChoices" :key="model" :value="model" /></datalist>
+          <select v-model="connection.model" required>
+            <option value="" disabled>暂无最新模型，请先检查密钥目录</option>
+            <option v-for="model in probeChoices" :key="model">{{ model }}</option>
+          </select>
         </label>
-        <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</VbenButton></div>
+        <div class="form-actions"><VbenButton type="submit" :disabled="busy || (dialog === 'probe' && !probeChoices.includes(connection.model))">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</VbenButton></div>
       </form>
 
       <form v-else-if="dialog === 'import'" class="form-stack" @submit.prevent="importProvider">

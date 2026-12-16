@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 )
@@ -15,7 +16,10 @@ func activeGatewayKey(key GatewayKey, now time.Time) bool {
 
 func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Enabled *bool `json:"enabled"`
+		Enabled       *bool  `json:"enabled"`
+		OnlyIfUnset   bool   `json:"only_if_unset"`
+		ExpectedSite  string `json:"expected_site"`
+		ExpectedGroup string `json:"expected_group"`
 		ProbeSchedule
 	}
 	if err := decode(r, &input); err != nil {
@@ -37,8 +41,17 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
+	// 批量设置以用户看到的目录和分组为准，不能覆盖并发创建的定时任务。
+	if input.OnlyIfUnset && (!*input.Enabled || !input.IdleOnly || key.ProbeSchedule != nil ||
+		key.SiteID != input.ExpectedSite || key.GroupID != input.ExpectedGroup || key.Protocol != input.Protocol ||
+		key.DirectoryStatus != "ok" || key.DirectorySyncedAt == nil || time.Since(*key.DirectorySyncedAt) > 24*time.Hour ||
+		!slices.Contains(key.Models, input.Model)) {
+		problem(w, issue(409, "probe_config_changed", "密钥配置或目录已变化，请刷新后重试"))
+		return
+	}
 	state := "disabled"
 	key.ProbeSchedule = nil
+	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
 	if *input.Enabled {
 		input.Model = strings.TrimSpace(input.Model)
 		if !protocolAllowed(input.Protocol) {
@@ -50,9 +63,13 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch input.IntervalMinutes {
-		case 15, 30, 60, 360, 1440:
+		case 15, 30, 60, 120, 360, 1440:
 		default:
-			problem(w, issue(400, "invalid_probe_interval", "请使用 15 分钟、30 分钟、1 小时、6 小时或 24 小时的间隔"))
+			problem(w, issue(400, "invalid_probe_interval", "请使用 15 分钟、30 分钟、1 小时、2 小时、6 小时或 24 小时的间隔"))
+			return
+		}
+		if input.IdleOnly && input.IntervalMinutes < 120 {
+			problem(w, issue(400, "invalid_probe_interval", "空闲补测间隔至少为 2 小时"))
 			return
 		}
 		if !activeGatewayKey(key, time.Now()) || len(row.Secret) == 0 {
@@ -70,7 +87,15 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if err := s.validateProbeModel(ctx, key, input.Model); err != nil {
+			problem(w, err)
+			return
+		}
 		key.ProbeSchedule = &input.ProbeSchedule
+		if input.IdleOnly {
+			key.IdleNextAt = idleDueAt(key, row.CreatedAt)
+			key.IdleStatus = "waiting"
+		}
 		state = "enabled"
 	}
 	row.Data, row.Secret = jsonData(key), nil
@@ -119,8 +144,14 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 }
 
 func probeDue(key GatewayKey, now time.Time) bool {
-	return key.ProbeSchedule != nil && activeGatewayKey(key, now) &&
-		(key.ProbeStartedAt == nil || now.Sub(*key.ProbeStartedAt) >= time.Duration(key.ProbeSchedule.IntervalMinutes)*time.Minute)
+	if key.ProbeSchedule == nil || !activeGatewayKey(key, now) {
+		return false
+	}
+	if key.ProbeSchedule.IdleOnly {
+		due := idleDueAt(key, time.Time{})
+		return due == nil || !now.Before(*due)
+	}
+	return key.ProbeStartedAt == nil || now.Sub(*key.ProbeStartedAt) >= time.Duration(key.ProbeSchedule.IntervalMinutes)*time.Minute
 }
 
 func (s *Server) scheduleProbe(ctx context.Context, id string) error {
@@ -138,6 +169,37 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 			return err
 		}
 	}
+	source := "scheduled"
+	if key.ProbeSchedule.IdleOnly {
+		source = "idle"
+		now := time.Now().UTC()
+		if due := idleDueAt(key, row.CreatedAt); due != nil && now.Before(*due) {
+			return nil
+		}
+		next, reason, err := s.checkIdleActivity(ctx, key, now)
+		if err != nil {
+			retry := now.Add(15 * time.Minute)
+			next, reason = &retry, "unavailable"
+		}
+		key.IdleCheckedAt, key.IdleStatus, key.IdleNextAt = &now, reason, next
+		if next != nil {
+			row.Data, row.Secret = jsonData(key), nil
+			_, saveErr := s.store.Update(ctx, row)
+			if saveErr != nil {
+				return saveErr
+			}
+			return err
+		}
+	}
+	catalog, err := s.probeCatalog(ctx)
+	if err != nil {
+		return err
+	}
+	model := catalog.resolve(key)
+	if model == "" || !slices.Contains(key.Models, model) || !freshModels(key, time.Now()) {
+		return nil
+	}
+	key.ProbeSchedule.Model = model
 	secret, err := s.store.OpenSecret(row)
 	if err != nil {
 		return err
@@ -145,11 +207,15 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 	// 用版本号先占用本轮，避免多个进程或重启后重复发出可能计费的请求。
 	now := time.Now().UTC()
 	key.ProbeStartedAt = &now
+	if source == "idle" {
+		key.IdleNextAt = idleDueAt(key, row.CreatedAt)
+		key.IdleStatus = "running"
+	}
 	row.Data, row.Secret = jsonData(key), nil
 	if _, err = s.store.Update(ctx, row); err != nil {
 		return err
 	}
-	_, err = s.measureProbe(ctx, key, string(secret), *key.ProbeSchedule, "scheduled")
+	_, err = s.measureProbe(ctx, key, string(secret), *key.ProbeSchedule, source)
 	return err
 }
 
@@ -170,7 +236,9 @@ func (s *Server) measureProbe(ctx context.Context, key GatewayKey, secret string
 	}
 	// 即使执行期间用户关闭了任务，已发出的调用也应留下记录。
 	action := "key.probe"
-	if source == "scheduled" {
+	if source == "idle" {
+		action = "key.probe_idle"
+	} else if source == "scheduled" {
 		action = "key.probe_scheduled"
 	}
 	defer s.audit(ctx, action, key.SiteID, key.ID, status)
@@ -181,14 +249,23 @@ func (s *Server) measureProbe(ctx context.Context, key GatewayKey, secret string
 	}
 	return s.mergeGatewayKey(ctx, row, func(current *GatewayKey) error {
 		if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID ||
-			(source == "scheduled" && (current.ProbeSchedule == nil || *current.ProbeSchedule != config)) {
+			(source != "manual" && (current.ProbeSchedule == nil || *current.ProbeSchedule != config)) {
 			return issue(409, "key_changed_during_probe", keyIssueMessage("key_changed_during_probe"))
 		}
 		if current.ProbedAt != nil && current.ProbedAt.After(now) {
 			return ErrConflict
 		}
+		if current.ProbeSchedule != nil && current.ProbeSchedule.IdleOnly {
+			current.IdleStatus = "waiting"
+			if source == "idle" {
+				current.IdleStatus = status
+			}
+		}
 		current.ProbeStatus, current.ProbedModel, current.ProbedAt = status, config.Model, &now
 		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = latency, config.Protocol, source
+		if current.ProbeSchedule != nil && current.ProbeSchedule.IdleOnly {
+			current.IdleNextAt = idleDueAt(*current, row.CreatedAt)
+		}
 		return nil
 	})
 }
