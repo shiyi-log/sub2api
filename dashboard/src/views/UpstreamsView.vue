@@ -30,6 +30,7 @@ type GatewayKey = {
 };
 type TargetGroup = { id: string; name: string; platform?: string; status?: string };
 type TargetAccount = {
+  score_excluded?: boolean;
   id: string;
   name: string;
   platform?: string;
@@ -241,6 +242,15 @@ function selectTargetAccount(): void {
   }
 }
 
+function toggleScoreExclusion(account: TargetAccount) {
+  const site = siteId.value;
+  const excluded = !account.score_excluded;
+  return runRemote(async () => {
+    await api('/owned-sites/' + segment(site) + '/accounts/' + segment(account.id) + '/score-exclusion', 'POST', { excluded });
+    if (siteId.value === site) upstreams.value = upstreams.value.map(row => row.id === account.id ? { ...row, score_excluded: excluded } : row);
+  }, excluded ? '已排除自动调度，原生调度保持不变。' : '已允许参与自动调度，原生调度保持不变。');
+}
+
 function openScheduler(account: TargetAccount): void {
   resetEditor();
   editor.value = 'scheduler';
@@ -427,12 +437,13 @@ onMounted(() => { void refreshPage(); });
       <div v-if="remoteError || remoteNotice" class="inner-feedback"><Feedback :error="remoteError" :notice="remoteNotice" /></div>
       <div v-if="upstreams.length" class="table-scroll">
         <table class="data-table">
-          <thead><tr><th scope="col">原生账户</th><th scope="col">协议</th><th scope="col">状态</th><th scope="col">可调度</th><th scope="col">优先级</th><th scope="col">负载因子</th><th scope="col">操作</th></tr></thead>
+          <thead><tr><th scope="col">原生账户</th><th scope="col">协议</th><th scope="col">状态</th><th scope="col">可调度</th><th scope="col">优先级</th><th scope="col">负载因子</th><th scope="col">评分联动</th><th scope="col">操作</th></tr></thead>
           <tbody><tr v-for="account in upstreams" :key="account.id">
             <td class="compact"><strong>{{ account.name }}</strong><span class="subtext mono">{{ account.id }}</span></td>
             <td>{{ account.platform ?? '—' }}</td>
             <td><StatusTag :value="account.status" /></td><td><StatusTag :value="account.schedulable" /></td>
             <td>{{ account.priority ?? '—' }}</td><td>{{ account.load_factor_available === false ? '不可读取' : account.load_factor || '沿用并发数' }}</td>
+            <td><Button type="button" variant="outline" size="sm" :disabled="remoteBusy || editBusy" @click="toggleScoreExclusion(account)">{{ account.score_excluded ? '已排除 · 解除' : '排除联动' }}</Button></td>
             <td><Button type="button" variant="outline" size="sm" class="gap-1.5" :disabled="remoteBusy" @click="openScheduler(account)">编辑调度</Button></td>
           </tr></tbody>
         </table>

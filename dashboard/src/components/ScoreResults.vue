@@ -3,6 +3,7 @@ import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
 import { halfLife, minimumSamples, scoreRoutes, type LiveSample, type Metric } from '../scoring';
+import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, groupName, seconds } from '../reportDisplay';
 
@@ -117,6 +118,7 @@ function ratio(value: number | null) {
         </details>
       </footer>
     </Card>
+    <IdleProbeResults :model="model" :price-target="priceTarget" :speed-weight="speedWeight" :target="metric === 'duration_ms' ? target : 10" />
   </div>
 </template>
 

@@ -221,13 +221,17 @@ func TestManagementWorkflow(t *testing.T) {
 				t.Fatalf("模型目录未在恢复后重新同步：%+v，%v", recoveredDirectory, err)
 			}
 			schedule := keyPath + "/probe-schedule"
-			config := map[string]any{"enabled": true, "interval_minutes": 60, "model": "fixture-model", "protocol": "openai_responses"}
+			config := map[string]any{"enabled": true, "interval_minutes": 60, "model": "gpt-6.3-astra", "protocol": "openai_responses"}
 			call("PUT", schedule, map[string]any{"enabled": true}, 400)
 			call("PUT", schedule, map[string]any{"enabled": true, "model": "m", "protocol": "openai_chat", "interval_minutes": 1}, 400)
 			if checked["stored_secret"] != true {
 				t.Fatal("检查成功后应标记本地凭证可用")
 			}
 			count := fixture.probes.Load()
+			call("POST", keyPath+"/probe", map[string]string{"model": "gpt-6.2-astra", "protocol": "openai_responses"}, 409)
+			call("PUT", schedule, map[string]any{"enabled": true, "interval_minutes": 120, "protocol": "openai_responses", "model": "gpt-6.2-astra"}, 409)
+			call("GET", "/api/v1/model-updates", nil, 200)
+			call("POST", "/api/v1/model-updates/"+keyID+"/refresh", map[string]any{}, 200)
 			manager.runScheduledProbes(ctx)
 			if fixture.probes.Load() != count {
 				t.Fatal("默认不应发起推理")
@@ -279,7 +283,7 @@ func TestManagementWorkflow(t *testing.T) {
 				t.Fatalf("已停用任务仍覆盖测速结果：%+v，%v", storedKey, err)
 			}
 			if kind == "sub2api" && (storedKey.ProbeStatus != "ok" || storedKey.ProbeLatencyMS == nil ||
-				storedKey.ProbeSource != "scheduled" || storedKey.ProbedAt == nil || storedKey.ProbedModel != "fixture-model") {
+				storedKey.ProbeSource != "scheduled" || storedKey.ProbedAt == nil || storedKey.ProbedModel != "gpt-6.3-astra") {
 				t.Fatal("未正确保存定时测速结果")
 			}
 			audits, err := store.List(ctx, "audit", siteID)
@@ -297,11 +301,11 @@ func TestManagementWorkflow(t *testing.T) {
 				t.Fatalf("已发出的请求应恰好记录一次审计，实际 %d 条", scheduledAudit)
 			}
 			manager.runScheduledProbes(ctx)
-			manual := call("POST", keyPath+"/probe", map[string]string{"model": "fixture-model", "protocol": "openai_responses"}, 200)
+			manual := call("POST", keyPath+"/probe", map[string]string{"model": "gpt-6.3-astra", "protocol": "openai_responses"}, 200)
 			if manual["probe_source"] != "manual" || manual["probe_latency_ms"] == nil || fixture.probes.Load() != count+2 {
 				t.Fatal("手动测速结果错误")
 			}
-			link := call("POST", keyPath+"/cc-switch", map[string]string{"app": "codex", "model": "fixture-model", "protocol": "openai_responses"}, 200)
+			link := call("POST", keyPath+"/cc-switch", map[string]string{"app": "codex", "model": "gpt-6.3-astra", "protocol": "openai_responses"}, 200)
 			if raw, ok := link["url"].(string); !ok || !strings.HasPrefix(raw, "ccswitch://") {
 				t.Fatal("the export did not return a CC Switch URL")
 			} else {
@@ -310,7 +314,7 @@ func TestManagementWorkflow(t *testing.T) {
 			}
 		})
 	}
-	request := map[string]any{"model": "fixture-model", "input_tokens": 1000, "output_tokens": 500}
+	request := map[string]any{"model": "gpt-6.3-astra", "input_tokens": 1000, "output_tokens": 500}
 	result := call("POST", "/api/v1/prices/estimate", request, 200)
 	items, ok := result["items"].([]any)
 	if !ok || len(items) != 2 {
@@ -351,7 +355,7 @@ func newRelayFixture(t *testing.T) *relayFixture {
 			_ = json.NewEncoder(w).Encode(envelope)
 		}
 		profile := map[string]any{"id": 81, "username": "fixture", "email": "user@example.test", "status": "active", "group": "default", "balance": 10, "quota": 500000}
-		model := "fixture-model"
+		model := "gpt-6.3-astra"
 		switch r.URL.Path {
 		case "/api/v1/auth/login":
 			encode(map[string]any{"access_token": f.token, "refresh_token": "test-remote-refresh", "user": profile, "expires_in": 1800})
