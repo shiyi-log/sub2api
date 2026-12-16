@@ -16,34 +16,48 @@ import (
 const gatewayKeyKind = "gateway_key"
 const keyOperationKind = "key_operation"
 
+type ProbeSchedule struct {
+	IntervalMinutes int    `json:"interval_minutes"`
+	Protocol        string `json:"protocol"`
+	Model           string `json:"model"`
+}
+
 type GatewayKey struct {
-	ID              string     `json:"id"`
-	AccountID       string     `json:"account_id,omitempty"`
-	SiteID          string     `json:"site_id,omitempty"`
-	RemoteID        string     `json:"remote_id,omitempty"`
-	Name            string     `json:"name"`
-	GroupID         string     `json:"group_id,omitempty"`
-	Status          string     `json:"status"`
-	Enabled         bool       `json:"enabled"`
-	ExpiresAt       *time.Time `json:"expires_at,omitempty"`
-	Quota           *float64   `json:"quota,omitempty"`
-	UsedQuota       *float64   `json:"used_quota,omitempty"`
-	QuotaUnit       string     `json:"quota_unit,omitempty"`
-	Unlimited       bool       `json:"unlimited"`
-	KeyHint         string     `json:"key_hint,omitempty"`
-	Endpoint        string     `json:"endpoint"`
-	Protocol        string     `json:"protocol,omitempty"`
-	Model           string     `json:"model,omitempty"`
-	App             string     `json:"app,omitempty"`
-	Models          []string   `json:"models,omitempty"`
-	CheckedAt       *time.Time `json:"checked_at,omitempty"`
-	ProbeStatus     string     `json:"probe_status,omitempty"`
-	ProbedModel     string     `json:"probed_model,omitempty"`
-	ProbedAt        *time.Time `json:"probed_at,omitempty"`
-	DirectoryStatus string     `json:"directory_status,omitempty"`
-	MetadataStatus  string     `json:"metadata_status,omitempty"`
-	MetadataAt      *time.Time `json:"metadata_at,omitempty"`
-	AvailableSecret bool       `json:"available_secret"`
+	ID                 string         `json:"id"`
+	AccountID          string         `json:"account_id,omitempty"`
+	SiteID             string         `json:"site_id,omitempty"`
+	RemoteID           string         `json:"remote_id,omitempty"`
+	Name               string         `json:"name"`
+	GroupID            string         `json:"group_id,omitempty"`
+	Status             string         `json:"status"`
+	Enabled            bool           `json:"enabled"`
+	ExpiresAt          *time.Time     `json:"expires_at,omitempty"`
+	Quota              *float64       `json:"quota,omitempty"`
+	UsedQuota          *float64       `json:"used_quota,omitempty"`
+	QuotaUnit          string         `json:"quota_unit,omitempty"`
+	Unlimited          bool           `json:"unlimited"`
+	KeyHint            string         `json:"key_hint,omitempty"`
+	Endpoint           string         `json:"endpoint"`
+	Protocol           string         `json:"protocol,omitempty"`
+	Model              string         `json:"model,omitempty"`
+	App                string         `json:"app,omitempty"`
+	Models             []string       `json:"models,omitempty"`
+	CheckedAt          *time.Time     `json:"checked_at,omitempty"`
+	DirectorySyncedAt  *time.Time     `json:"directory_synced_at,omitempty"`
+	DirectoryLatencyMS *int64         `json:"directory_latency_ms,omitempty"`
+	ProbeSchedule      *ProbeSchedule `json:"probe_schedule,omitempty"`
+	ProbeStartedAt     *time.Time     `json:"probe_started_at,omitempty"`
+	ProbeLatencyMS     *int64         `json:"probe_latency_ms,omitempty"`
+	ProbedProtocol     string         `json:"probed_protocol,omitempty"`
+	ProbeSource        string         `json:"probe_source,omitempty"`
+	ProbeStatus        string         `json:"probe_status,omitempty"`
+	ProbedModel        string         `json:"probed_model,omitempty"`
+	ProbedAt           *time.Time     `json:"probed_at,omitempty"`
+	DirectoryStatus    string         `json:"directory_status,omitempty"`
+	MetadataStatus     string         `json:"metadata_status,omitempty"`
+	MetadataAt         *time.Time     `json:"metadata_at,omitempty"`
+	StoredSecret       bool           `json:"stored_secret"`
+	AvailableSecret    bool           `json:"available_secret"`
 }
 
 type keyOperation struct {
@@ -89,6 +103,7 @@ func (s *Server) registerKeys(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/keys/{key_id}", s.detachGatewayKey)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/check", s.checkGatewayKey)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/probe", s.probeGatewayKey)
+	mux.HandleFunc("PUT /api/v1/keys/{key_id}/probe-schedule", s.setProbeSchedule)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/cc-switch", s.publishGatewayKey)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/ccswitch", s.publishGatewayKey)
 	mux.HandleFunc("POST /api/v1/cc-switch/preview", s.previewCCProvider)
@@ -103,8 +118,31 @@ func keyRecord(record Record) (GatewayKey, error) {
 	var key GatewayKey
 	err := json.Unmarshal(record.Data, &key)
 	key.ID = record.ID
-	key.AvailableSecret = len(record.Secret) > 0 || (key.AccountID != "" && key.Status != "not_found")
+	key.StoredSecret = len(record.Secret) > 0
+	key.AvailableSecret = key.StoredSecret || (key.AccountID != "" && key.Status != "not_found")
 	return key, err
+}
+
+// 巡检、测速与用户操作可能同时更新一把密钥。冲突时只重放本地字段合并，不重复请求上游。
+func (s *Server) mergeGatewayKey(ctx context.Context, row Record, change func(*GatewayKey) error) (GatewayKey, error) {
+	for range 3 {
+		current, err := keyRecord(row)
+		if err != nil {
+			return GatewayKey{}, err
+		}
+		if err := change(&current); err != nil {
+			return GatewayKey{}, err
+		}
+		row.Data, row.Secret = jsonData(current), nil
+		if _, err = s.store.Update(ctx, row); !errors.Is(err, ErrConflict) {
+			return current, err
+		}
+		row, err = s.store.Get(ctx, gatewayKeyKind, current.ID)
+		if err != nil {
+			return GatewayKey{}, err
+		}
+	}
+	return GatewayKey{}, ErrConflict
 }
 
 func keyOperationRecord(record Record) (keyOperation, error) {
@@ -246,6 +284,14 @@ func gatewayEndpoint(site Site, account Account, groupID string) string {
 	return base
 }
 
+// 分组或调用地址变化时，原有模型、结果和定时调用授权均不再适用。
+func (key *GatewayKey) resetGatewayChecks() {
+	key.Models, key.CheckedAt, key.DirectorySyncedAt, key.DirectoryLatencyMS = nil, nil, nil, nil
+	key.DirectoryStatus, key.Model, key.Protocol = "", "", ""
+	key.ProbedAt, key.ProbeLatencyMS, key.ProbeSchedule, key.ProbeStartedAt = nil, nil, nil, nil
+	key.ProbeStatus, key.ProbedModel, key.ProbedProtocol, key.ProbeSource = "", "", "", ""
+}
+
 func putRemoteKey(key *GatewayKey, item remote.Key) {
 	key.RemoteID = item.ID
 	key.Name = item.Name
@@ -288,37 +334,36 @@ func (s *Server) saveRemoteKey(ctx context.Context, account Account, site Site, 
 	if err != nil && !creating {
 		return GatewayKey{}, err
 	}
-	key := GatewayKey{AccountID: account.ID, SiteID: site.ID, Endpoint: gatewayEndpoint(site, account, item.GroupID)}
+	endpoint := gatewayEndpoint(site, account, item.GroupID)
+	applyMetadata := func(key *GatewayKey) error {
+		if key.Endpoint != endpoint || key.GroupID != item.GroupID {
+			key.resetGatewayChecks()
+		}
+		key.Endpoint = endpoint
+		putRemoteKey(key, item)
+		if protocol != "" {
+			key.Protocol = protocol
+		} else if key.Protocol == "" {
+			key.Protocol = knownKeyProtocol(account, item.GroupID)
+		}
+		return nil
+	}
+	if !creating && secret == "" {
+		return s.mergeGatewayKey(ctx, record, applyMetadata)
+	}
+	key := GatewayKey{AccountID: account.ID, SiteID: site.ID}
 	if !creating {
 		key, err = keyRecord(record)
 		if err != nil {
 			return GatewayKey{}, err
 		}
-		if key.Endpoint != gatewayEndpoint(site, account, item.GroupID) || key.GroupID != item.GroupID {
-			key.Models = nil
-			key.CheckedAt = nil
-			key.DirectoryStatus = ""
-			key.Model = ""
-			key.Protocol = ""
-			key.ProbedAt = nil
-			key.ProbeStatus = ""
-			key.ProbedModel = ""
-		}
-		key.Endpoint = gatewayEndpoint(site, account, item.GroupID)
 	}
-	putRemoteKey(&key, item)
-	if protocol != "" {
-		key.Protocol = protocol
-	} else if key.Protocol == "" {
-		key.Protocol = knownKeyProtocol(account, item.GroupID)
-	}
-	record.Data = jsonData(key)
-	record.Secret = nil // Store.Update preserves the sealed value when no replacement is supplied.
+	applyMetadata(&key)
 	if secret != "" {
 		record.Secret = []byte(secret)
 		key.KeyHint = maskGatewayKey(secret)
-		record.Data = jsonData(key)
 	}
+	record.Data = jsonData(key)
 	if creating {
 		record.Kind = gatewayKeyKind
 		record.Scope = account.ID
@@ -351,7 +396,7 @@ func (s *Server) syncAccountKeys(ctx context.Context, account Account, client *r
 	}
 	seen := make(map[string]bool, len(items))
 	for _, item := range items {
-		if _, err = s.saveRemoteKey(ctx, account, site, item, "", ""); err != nil && !errors.Is(err, ErrConflict) {
+		if _, err = s.saveRemoteKey(ctx, account, site, item, "", ""); err != nil {
 			return err
 		}
 		seen[item.ID] = true
@@ -364,18 +409,16 @@ func (s *Server) syncAccountKeys(ctx context.Context, account Account, client *r
 		if seen[row.Key] {
 			continue
 		}
-		key, err := keyRecord(row)
+		_, err := s.mergeGatewayKey(ctx, row, func(key *GatewayKey) error {
+			now := time.Now().UTC()
+			key.MetadataAt = &now
+			key.MetadataStatus = "not_found"
+			key.Status = "not_found"
+			key.ProbeSchedule = nil
+			key.Enabled = false
+			return nil
+		})
 		if err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		key.MetadataAt = &now
-		key.MetadataStatus = "not_found"
-		key.Status = "not_found"
-		key.Enabled = false
-		row.Data = jsonData(key)
-		row.Secret = nil
-		if _, err = s.store.Update(ctx, row); err != nil && !errors.Is(err, ErrConflict) {
 			return err
 		}
 	}
