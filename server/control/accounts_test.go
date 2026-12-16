@@ -43,6 +43,8 @@ func TestAccountTOTPReauthorizationAndLastGoodCatalog(t *testing.T) {
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var data any
 		switch r.URL.Path {
+		case "/api/v1/settings/public":
+			data = map[string]any{"turnstile_enabled": false, "backend_mode_enabled": true, "other": "not-public"}
 		case "/api/v1/auth/login":
 			data = map[string]any{"requires_2fa": true, "temp_token": tempToken}
 		case "/api/v1/auth/login/2fa":
@@ -117,6 +119,11 @@ func TestAccountTOTPReauthorizationAndLastGoodCatalog(t *testing.T) {
 		Name: "TOTP fixture", Kind: "sub2api", BaseURL: fixture.URL,
 	})), 201), &site); err != nil {
 		t.Fatal(err)
+	}
+	var requirements map[string]bool
+	raw := invoke("GET", "/api/v1/external-sites/"+site.ID+"/login-requirements", "", 200)
+	if json.Unmarshal(raw, &requirements) != nil || len(requirements) != 2 || requirements["turnstile_enabled"] || !requirements["backend_mode_enabled"] {
+		t.Fatal("登录要求仅应返回外站的验证开关和后台模式")
 	}
 	_, client, err := s.loadSite(context.Background(), site.ID)
 	if err != nil {

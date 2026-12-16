@@ -10,6 +10,7 @@ const labels: Record<string, [string, string]> = {
   stale: ['结果已过期', 'warn'], partial: ['部分成功', 'warn'], expired: ['已过期', 'warn'], '3': ['已过期', 'warn'],
   pending: ['待核对', 'warn'], uncertain: ['待核对', 'warn'], needs_reconcile: ['待核对', 'warn'], needs_reconciliation: ['待核对', 'warn'], needs_review: ['待确认', 'warn'],
   unknown: ['未知', 'neutral'], unchecked: ['未检查', 'neutral'], unsupported: ['暂不支持', 'neutral'],
+  backend_mode: ['外站仅限管理员', 'warn'],
   unauthorized: ['授权失效', 'bad'], authorization: ['授权失效', 'bad'], auth: ['授权失效', 'bad'], auth_required: ['需要授权', 'bad'], forbidden: ['权限不足', 'bad'], permission: ['权限不足', 'bad'],
   failed: ['失败', 'bad'], error: ['异常', 'bad'], timeout: ['连接超时', 'bad'], network: ['网络错误', 'bad'],
   model_unavailable: ['模型不可用', 'bad'], upstream: ['上游异常', 'bad'], remote_rejected: ['远端拒绝', 'bad'],
