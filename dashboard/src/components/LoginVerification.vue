@@ -9,9 +9,9 @@ const turnstile = defineModel<string>({ required: true });
 const backendMode = shallowRef(false);
 const verification = shallowRef<'checking' | 'required' | 'disabled' | 'unknown'>('unknown');
 
-watch(() => props.siteId, async (id, _, onCleanup) => {
+watch(() => props.siteId, async (id, previousId, onCleanup) => {
   backendMode.value = false;
-  turnstile.value = '';
+  if (previousId !== undefined) turnstile.value = '';
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   verification.value = 'checking';

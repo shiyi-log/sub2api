@@ -1,0 +1,21 @@
+import type { RequestSample } from './requestSamples';
+
+export function seconds(ms: number | null) {
+  return ms && ms > 0 ? (ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 3 }) + ' s' : '—';
+}
+
+// 旧账户名称可能直接使用邮箱，遇到这类名称仅显示本地编号。
+function displayName(name: string | undefined, id: string | undefined, fallback: string) {
+  const label = name && !/@|\bsk-/i.test(name) ? name : '';
+  if (!id) return label || `未标注${fallback}`;
+  return label && label !== id ? `${label} (#${id})` : `${fallback} #${id}`;
+}
+export function accountName(row: RequestSample) {
+  return displayName(row.account_name, row.account_id, '上游账户');
+}
+export function groupName(row: RequestSample) {
+  return displayName(row.group_name, row.group_id, '分组');
+}
+export function rate(row: RequestSample) {
+  return row.rate_multiplier === null ? '—' : row.rate_multiplier + '×';
+}

@@ -87,9 +87,10 @@ function saveAccount(): Promise<void> {
     const numberID = form.user_id ? Number(form.user_id) : undefined;
     const data = site.kind === 'sub2api'
       ? { name: form.name, email: !account || form.password ? form.email : undefined, password: form.password || undefined,
-          turnstile_token: form.turnstile_token || undefined }
+          turnstile_token: form.password ? form.turnstile_token || undefined : undefined }
       : { name: form.name, token: form.token || undefined, user_id: numberID };
     const path = account ? '/external-accounts/' + segment(account.id) : '/external-sites/' + segment(site.id) + '/accounts';
+    // 一次性验证令牌提交后可能已被外站消费，重试时需重新验证。
     form.turnstile_token = '';
     const result = await api<AccountCreated>(path, account ? 'PUT' : 'POST', data);
     form.password = '';
