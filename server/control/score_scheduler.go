@@ -1,0 +1,343 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+const schedulerKind = "score_scheduler"
+const schedulerID = "local-score-scheduler"
+
+type scheduleState struct {
+	Next      int                `json:"next"`
+	Enabled   bool               `json:"enabled"`
+	SiteID    string             `json:"site_id,omitempty"`
+	SiteStamp string             `json:"site_stamp,omitempty"`
+	Policy    scorePolicy        `json:"policy"`
+	Targets   []scheduleTarget   `json:"targets"`
+	Decisions []scheduleDecision `json:"decisions"`
+	Checked   *time.Time         `json:"checked,omitempty"`
+	Status    string             `json:"status,omitempty"`
+	Revision  string             `json:"revision"`
+}
+
+func (s *Server) scoreState(ctx context.Context) (Record, scheduleState, error) {
+	var state scheduleState
+	rec, err := s.store.Get(ctx, schedulerKind, schedulerID)
+	if errors.Is(err, ErrNotFound) {
+		return Record{}, state, nil
+	}
+	if err != nil {
+		return rec, state, err
+	}
+	err = json.Unmarshal(rec.Data, &state)
+	return rec, state, err
+}
+
+func (s *Server) schedulerStatus(w http.ResponseWriter, r *http.Request) {
+	_, state, err := s.scoreState(r.Context())
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	reply(w, 200, state)
+}
+
+func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
+	var p scorePolicy
+	if err := decode(r, &p); err != nil {
+		problem(w, err)
+		return
+	}
+	if !p.valid() {
+		problem(w, invalidAdminInput())
+		return
+	}
+	ctx := r.Context()
+	_, current, err := s.scoreState(ctx)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	if current.Enabled {
+		problem(w, issue(409, "scheduler_enabled", "请先关闭现有联动再修改规则"))
+		return
+	}
+	panel, err := s.localPanel(ctx)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	page, err := s.recentScores(ctx)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	if page.Truncated {
+		problem(w, issue(409, "incomplete_scores", "样本未读全，本轮不生成调度建议"))
+		return
+	}
+	accounts, err := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	state := scheduleState{SiteID: panel.site.ID, SiteStamp: siteSignature(panel.site), Policy: p, Revision: current.Revision}
+	samples := p.samples(page)
+	seen := map[int64]bool{}
+	for _, account := range accounts {
+		if account.ID <= 0 || seen[account.ID] {
+			continue
+		}
+		seen[account.ID] = true
+		a := account.public()
+		target := schedulerTarget(a)
+		if len(samples[target.ID]) == 0 {
+			continue
+		}
+		state.Targets = append(state.Targets, target)
+		state.Decisions = append(state.Decisions, p.decide(target, a, samples[target.ID], page.ReadAt))
+	}
+	// 预览只保留调度字段与账户编号，确认时再从服务端取回规则和候选范围。
+	preview, err := s.storePreview(ctx, panel.site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(state)}})
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	reply(w, 200, preview)
+}
+
+func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Enabled   *bool    `json:"enabled"`
+		PreviewID string   `json:"preview_id"`
+		IDs       []string `json:"account_ids"`
+		Revision  string   `json:"revision"`
+	}
+	if err := decode(r, &input); err != nil {
+		problem(w, err)
+		return
+	}
+	if input.Enabled == nil {
+		problem(w, invalidAdminInput())
+		return
+	}
+	ctx := r.Context()
+	var saved scheduleState
+	err := s.store.WithLock(ctx, schedulerKind, func() error {
+		rec, state, err := s.scoreState(ctx)
+		if err != nil {
+			return err
+		}
+		if state.Revision != input.Revision {
+			return stalePreview()
+		}
+		if *input.Enabled {
+			if state.Enabled || len(input.IDs) == 0 || len(input.IDs) > 50 {
+				return invalidAdminInput()
+			}
+			row, preview, err := s.getPreview(ctx, input.PreviewID)
+			if err != nil {
+				return err
+			}
+			var plan scheduleState
+			if preview.Kind != schedulerKind || json.Unmarshal(preview.After, &plan) != nil || !plan.Policy.valid() || plan.Revision != state.Revision || len(plan.Targets) != len(plan.Decisions) {
+				return stalePreview()
+			}
+			panel, err := s.localPanel(ctx)
+			if err != nil {
+				return err
+			}
+			if siteSignature(panel.site) != plan.SiteStamp || panel.site.ID != plan.SiteID {
+				return stalePreview()
+			}
+			wanted := map[string]bool{}
+			for _, id := range input.IDs {
+				wanted[id] = true
+			}
+			state = scheduleState{Enabled: true, SiteID: plan.SiteID, SiteStamp: plan.SiteStamp, Policy: plan.Policy, Status: "等待下一轮检查"}
+			for i, t := range plan.Targets {
+				d := plan.Decisions[i]
+				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
+					state.Targets = append(state.Targets, t)
+					state.Decisions = append(state.Decisions, d)
+				}
+			}
+			if len(state.Targets) != len(input.IDs) {
+				return invalidAdminInput()
+			}
+			if err := s.markPreview(ctx, row, preview, "submitted"); err != nil {
+				return err
+			}
+		} else {
+			state.Enabled = false
+			state.Status = "已关闭，保留当前调度值"
+		}
+		state.Revision = randomID(12)
+		rec.Data = jsonData(state)
+		if rec.ID == "" {
+			rec.ID, rec.Kind = schedulerID, schedulerKind
+			_, err = s.store.Insert(ctx, rec)
+		} else {
+			_, err = s.store.Update(ctx, rec)
+		}
+		if err == nil {
+			saved = state
+		}
+		return err
+	})
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	s.audit(ctx, "score.scheduler.switch", saved.SiteID, saved.Policy.Model, strconv.FormatBool(saved.Enabled))
+	reply(w, 200, saved)
+}
+
+func (s *Server) runScoreScheduler(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
+	defer cancel()
+	_, initial, err := s.scoreState(ctx)
+	if err != nil || !initial.Enabled {
+		return
+	}
+	// 拉取用量期间不持锁。关闭开关或切换规则会使这一轮采样失效。
+	page, readErr := s.recentScores(ctx)
+	if readErr == nil && page.Truncated {
+		readErr = issue(409, "incomplete_scores", "样本未读全，暂停本轮调度")
+	}
+	samples := initial.Policy.samples(page)
+	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
+	var cycle time.Time
+	for offset := range initial.Targets {
+		i := (initial.Next + offset) % len(initial.Targets)
+		stop := false
+		err = s.store.WithLock(ctx, schedulerKind, func() error {
+			rec, state, err := s.scoreState(ctx)
+			if err != nil || !state.Enabled || state.Revision != initial.Revision {
+				stop = true
+				return err
+			}
+			if offset == 0 {
+				if state.Checked != nil && page.ReadAt.Sub(*state.Checked) < 45*time.Second && readErr == nil {
+					stop = true
+					return nil
+				}
+				now := time.Now().UTC()
+				cycle = now
+				state.Checked = &now
+				state.Decisions = nil
+			} else if state.Checked == nil || !state.Checked.Equal(cycle) {
+				stop = true
+				return nil
+			}
+			state.Status = "检查中"
+			switch {
+			case readErr != nil:
+				state.Status, stop = asIssue(readErr).Message, true
+			case !state.Policy.valid() || i < 0 || i >= len(state.Targets):
+				state.Status, stop = "调度策略无效，请关闭后重新预览", true
+			default:
+				panel, err := s.localPanel(ctx)
+				if err != nil {
+					state.Status, stop = asIssue(err).Message, true
+				} else if state.SiteStamp != siteSignature(panel.site) || state.SiteID != panel.site.ID {
+					state.Status, stop = "站点已变化，联动已关闭", true
+					state.Enabled = false
+					state.Revision = randomID(12)
+				} else {
+					if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 10*time.Second {
+						state.Status, stop = "本轮时间不足，下轮从未检查账户继续", true
+						break
+					}
+					target := &state.Targets[i]
+					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
+					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], *state.Checked)
+					cancel()
+					state.Decisions = append(state.Decisions, result)
+					state.Next = (i + 1) % len(state.Targets)
+					if offset+1 == len(state.Targets) {
+						state.Status = "检查完成"
+					}
+				}
+			}
+			rec.Data = jsonData(state)
+			_, err = s.store.Update(ctx, rec)
+			return err
+		})
+		if err != nil || stop {
+			break
+		}
+	}
+	if err != nil && parent.Err() == nil {
+		slog.Warn("评分调度检查未完成", "code", asIssue(err).Code)
+	}
+}
+
+func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p scorePolicy, t *scheduleTarget, rows []scoreSample, now time.Time) scheduleDecision {
+	d := scheduleDecision{ID: t.ID, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
+	if t.NeedsReview {
+		d.Reason = "写入待核对，请关闭后重新预览"
+		return d
+	}
+	if len(rows) < 5 {
+		d.Samples, d.Score = p.evaluate(rows)
+		d.Reason = "有效样本不足 5 次"
+		return d
+	}
+	err := s.store.WithLock(ctx, "remote-bindings", func() error {
+		if _, err := numericID(t.ID); err != nil {
+			return err
+		}
+		// 与人工调度共用锁、写入接口和回读检查，绝不变更可调度开关。
+		path := subAccountsPath + "/" + t.ID
+		native, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, path)
+		if err != nil {
+			return err
+		}
+		current := native.public()
+		d = p.decide(*t, current, rows, now)
+		if d.Reason != "" {
+			return nil
+		}
+		input := adminInput{Kind: "scheduler", ResourceID: t.ID, Priority: &d.Priority}
+		if p.AdjustLoad && loadValue(d.NextLoad) != loadValue(d.Load) {
+			input.LoadFactor = d.NextLoad
+		}
+		stage, err := stageAdmin(ctx, panel.site, panel.client, panel.auth, input)
+		if err != nil {
+			return err
+		}
+		if stage.stamp != adminSignature(current) {
+			return stalePreview()
+		}
+		status := "needs_review"
+		defer func() {
+			s.audit(ctx, "score.scheduler.apply", panel.site.ID, fmt.Sprintf("#%s · %d 分 · 优先级 %d → %d", t.ID, *d.Score, d.Before, d.Priority), status)
+		}()
+		if err := stage.apply(); err != nil {
+			t.NeedsReview = remoteWriteIsUncertain(err)
+			return err
+		}
+		if _, err := stage.check(); err != nil {
+			t.NeedsReview = true
+			return err
+		}
+		status = "succeeded"
+		t.Priority, t.Load, t.LastChange, t.LastScore = d.Priority, d.NextLoad, &now, d.Score
+		d.Reason = "已应用"
+		return nil
+	})
+	if t.NeedsReview {
+		d.Reason = "写入待核对，请关闭后重新预览"
+	} else if err != nil {
+		d.Reason = asIssue(err).Message
+	}
+	return d
+}

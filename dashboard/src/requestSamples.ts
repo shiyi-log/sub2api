@@ -1,16 +1,15 @@
 export const unitLabels = { balance: '余额', subscription: '订阅', unknown: '计费类型未知' };
-export type RequestSample = {
+export type SampleIdentity = {
   id: string;
   model: string;
   account_id?: string;
   account_name?: string;
   group_id: string;
   group_name?: string;
-  duration_ms: number | null;
-  first_token_ms: number | null;
   rate_multiplier: number | null;
   unit: keyof typeof unitLabels;
 };
+export type RequestSample = SampleIdentity & { duration_ms: number | null; first_token_ms: number | null };
 export type SamplePage<Row> = { snapshot: string; read_at: string; items: Row[]; page: number; page_size: number; total: number };
 export type PageLoader<Row> = (query: URLSearchParams, signal: AbortSignal) => Promise<SamplePage<Row>>;
 export type Statement<Row> = { rows: Row[]; total?: number; error?: string };
@@ -26,7 +25,7 @@ export function sampleQuery(start: string, end: string, page: number, snapshot?:
 }
 
 // 后续页沿用第一页的快照，按本地用量记录 ID 去重。
-export async function readStatement<Row extends RequestSample>(
+export async function readStatement<Row extends { id: string }>(
   load: (page: number, snapshot?: string) => Promise<SamplePage<Row>>,
   progress: (loaded: number, total: number) => void,
 ): Promise<Statement<Row>> {
@@ -66,7 +65,7 @@ export async function readStatement<Row extends RequestSample>(
 }
 
 // 上游账户同名时仍按 ID 区分。缺少 ID 的历史记录才按名称归类。
-export function groupSamples<Row extends RequestSample>(rows: Row[], scope: 'account' | 'group' = 'group') {
+export function groupSamples<Row extends SampleIdentity>(rows: Row[], scope: 'account' | 'group' = 'group') {
   const groups = new Map<string, Row[]>();
   for (const row of rows) {
     const account = row.account_id ? ['id', row.account_id] : ['name', row.account_name || ''];

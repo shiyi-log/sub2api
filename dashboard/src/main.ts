@@ -12,6 +12,7 @@ export const routes = [
   { path: '/owned-sites', name: 'owned-sites', component: () => import('./views/UpstreamsView.vue') },
   { path: '/groups', name: 'groups', component: () => import('./views/GroupsView.vue') },
   { path: '/keys', name: 'keys', component: () => import('./views/KeysView.vue') },
+  { path: '/consumption-summary', name: 'consumption-summary', component: () => import('./views/ConsumptionSummaryView.vue') },
   { path: '/billing', name: 'billing', component: () => import('./views/BillingView.vue') },
   { path: '/scores', name: 'scores', component: () => import('./views/ScoresView.vue') },
   { path: '/upstreams', redirect: { name: 'owned-sites' } },

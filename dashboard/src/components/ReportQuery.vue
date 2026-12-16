@@ -1,23 +1,18 @@
-<script setup lang="ts" generic="Row extends RequestSample">
-import { computed, onMounted, onUnmounted, shallowRef, watch } from 'vue';
+<script setup lang="ts" generic="Row extends SampleIdentity">
+import { onMounted, onUnmounted, shallowRef, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { RefreshCw } from '@vben-core/icons';
 import { Button, Card } from '@vben-core/shadcn-ui';
-import { beijingDate, readStatement, sampleQuery, type PageLoader, type RequestSample, type Statement } from '../requestSamples';
+import { beijingDate, readStatement, sampleQuery, type PageLoader, type SampleIdentity, type Statement } from '../requestSamples';
 import { useWork } from '../workflow';
 import Feedback from './Feedback.vue';
 
 const props = defineProps<{ load: PageLoader<Row> }>();
-defineSlots<{ default(props: { statement: Statement<Row> }): unknown }>();
+defineSlots<{ default(props: { statement: Statement<Row>; start: string; end: string }): unknown }>();
 const route = useRoute();
 const { busy, error, run } = useWork();
 const start = shallowRef(typeof route.query.start === 'string' ? route.query.start : beijingDate());
 const end = shallowRef(typeof route.query.end === 'string' ? route.query.end : start.value);
-const billing = computed(() => route.name === 'billing');
-const otherPage = computed(() => ({
-  name: billing.value ? 'scores' : 'billing',
-  query: { start: start.value, end: end.value },
-}));
 const progress = shallowRef('');
 const statement = shallowRef<Statement<Row>>();
 const readAt = shallowRef('');
@@ -85,21 +80,22 @@ onUnmounted(() => active.value?.abort());
               <RefreshCw :size="15" />{{ statement ? '重新查询' : '查询' }}
             </Button>
             <Button as-child variant="outline">
-              <RouterLink :to="otherPage">{{ billing ? '查看响应评分' : '查看本地账单' }}</RouterLink>
+              <RouterLink v-if="route.name === 'billing'" :to="{ name: 'consumption-summary', query: { start, end } }">查看消费汇总</RouterLink>
+              <RouterLink v-else :to="{ name: 'billing', query: { start, end } }">查看本地账单</RouterLink>
             </Button>
           </template>
         </div>
       </form>
-      <p v-if="busy" class="hint" role="status">{{ progress || '正在读取本地 Sub2API 明细…' }}</p>
+      <p v-if="busy" class="hint" role="status">{{ progress || '正在读取本地消费记录…' }}</p>
       <Feedback :error="error || statement?.error" />
       <p v-if="statement && readAt" class="hint" role="status">
         北京时间 {{ readAt }} · 已读取 {{ statement.rows.length }}<template v-if="statement.error && statement.total !== undefined"> / {{ statement.total }}</template> 条
-        <template v-if="statement.error">{{ billing ? '，仅显示已读小计。' : '，未读全时暂停评分。' }}</template>
+        <template v-if="statement.error">，{{ route.name === 'billing' ? '仅显示已读明细' : '仅显示已读小计' }}。</template>
       </p>
       <p v-if="statement && !statement.error && !statement.rows.length" class="empty">所选日期内没有消费记录。</p>
       <p v-else-if="!busy && !statement && !error" class="hint">条件已修改，请点击「查询」。</p>
     </Card>
-    <slot v-if="statement?.rows.length" :statement="statement" />
+    <slot v-if="statement?.rows.length" :statement="statement" :start="start" :end="end" />
   </div>
 </template>
 

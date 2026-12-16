@@ -1,6 +1,7 @@
 package control
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -20,6 +21,7 @@ func (s *Server) SetLocalBillingURL(raw string) {
 
 func (s *Server) registerBilling(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/local/billing", s.localBilling)
+	mux.HandleFunc("GET /api/v1/local/consumption-summary", s.consumptionSummary)
 }
 
 func billingQuery(values url.Values, now time.Time) (remote.BillingQuery, error) {
@@ -68,31 +70,11 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 	if err != nil {
 		return billingPage{}, err
 	}
-	if s.localBillingURL == "" {
-		return billingPage{}, issue(503, "local_billing_unconfigured", "请在管理台配置 MANAGER_LOCAL_SUB2API_URL，指定本机 Sub2API 面板地址。")
-	}
-	client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: s.localBillingURL, AllowPrivate: s.allowPrivate, LocalOnly: true})
-	if err != nil {
-		return billingPage{}, issue(503, "local_billing_address", "请检查本机 Sub2API 面板地址和内网地址许可。")
-	}
-	rec, err := s.store.GetByKey(ctx, "site", "", remote.KindSub2API+":"+client.BaseURL())
-	if errors.Is(err, ErrNotFound) {
-		return billingPage{}, issue(409, "local_site_missing", "请在「自有站点」登记配置的本机 Sub2API 面板地址。")
-	}
+	panel, err := s.localPanel(ctx)
 	if err != nil {
 		return billingPage{}, err
 	}
-	site, err := siteDTO(rec)
-	if err != nil {
-		return billingPage{}, err
-	}
-	if !site.Owned || site.Kind != remote.KindSub2API || site.BaseURL != client.BaseURL() {
-		return billingPage{}, issue(409, "local_site_required", "账单来源必须是已登记的本机自有 Sub2API。")
-	}
-	auth, err := s.adminAuth(ctx, site.ID)
-	if err != nil {
-		return billingPage{}, err
-	}
+	site, client, auth := panel.site, panel.client, panel.auth
 	// 实时查询不落库。翻页标识绑定本地站点、日期和每页条数，新增记录由界面按用量 ID 去重。
 	hash := sha256.Sum256(jsonData([]any{site.ID, q.Start, q.End, q.PageSize}))
 	snapshot := hex.EncodeToString(hash[:])
@@ -108,4 +90,39 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 		return billingPage{}, err
 	}
 	return billingPage{BillingPage: data, Snapshot: snapshot, ReadAt: now}, nil
+}
+
+type localPanel struct {
+	site   Site
+	client *remote.Client
+	auth   remote.Auth
+}
+
+func (s *Server) localPanel(ctx context.Context) (localPanel, error) {
+	if s.localBillingURL == "" {
+		return localPanel{}, issue(503, "local_billing_unconfigured", "请在管理台配置 MANAGER_LOCAL_SUB2API_URL，指定本机 Sub2API 面板地址。")
+	}
+	client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: s.localBillingURL, AllowPrivate: s.allowPrivate, LocalOnly: true})
+	if err != nil {
+		return localPanel{}, issue(503, "local_billing_address", "请检查本机 Sub2API 面板地址和内网地址许可。")
+	}
+	rec, err := s.store.GetByKey(ctx, "site", "", remote.KindSub2API+":"+client.BaseURL())
+	if errors.Is(err, ErrNotFound) {
+		return localPanel{}, issue(409, "local_site_missing", "请在「自有站点」登记配置的本机 Sub2API 面板地址。")
+	}
+	if err != nil {
+		return localPanel{}, err
+	}
+	site, err := siteDTO(rec)
+	if err != nil {
+		return localPanel{}, err
+	}
+	if !site.Owned || site.Kind != remote.KindSub2API || site.BaseURL != client.BaseURL() {
+		return localPanel{}, issue(409, "local_site_required", "账单来源必须是已登记的本机自有 Sub2API。")
+	}
+	auth, err := s.adminAuth(ctx, site.ID)
+	if err != nil {
+		return localPanel{}, err
+	}
+	return localPanel{site, client, auth}, nil
 }
