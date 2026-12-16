@@ -109,7 +109,7 @@ function label(row: LiveSample) {
               </td>
               <td class="nonwrap">
                 <strong v-if="group.stats.score !== null" class="total">{{ group.stats.score }}</strong>
-                <span v-else class="hint">{{ group.priced === 0 ? '缺少价格' : !group.stats.samples ? '缺少耗时' : '样本不足' }}</span>
+                <span v-else class="hint">{{ group.priced === 0 ? '缺少价格' : !group.stats.samples ? '缺少耗时' : '耗时和价格未配对' }}</span>
               </td>
               <td class="metric">
                 {{ group.speedScore ?? '—' }}
@@ -119,7 +119,9 @@ function label(row: LiveSample) {
                 {{ group.priceScore ?? '—' }}
                 <div v-if="group.priceScore !== null" class="meter price"><i :style="{ width: group.priceScore + '%' }"></i></div>
               </td>
-              <td class="nonwrap">{{ seconds(group.stats.median) }} / {{ seconds(group.stats.p95) }}</td>
+              <td class="nonwrap">{{ seconds(group.stats.median) }} / {{ seconds(group.stats.p95) }}
+                <span v-if="metric === 'first_token_ms' && group.rows.some(row => row.duration_fallback)" class="subtext">含非流式总耗时</span>
+              </td>
               <td class="nonwrap">{{ ratio(group.ratio) }}</td>
               <td class="nonwrap">{{ group.paired }} / {{ group.rows.length }}</td>
               <td class="nonwrap">{{ clock.format(new Date(group.first.created_at)) }}</td>
@@ -142,7 +144,7 @@ function label(row: LiveSample) {
         <Button variant="outline" size="sm" :disabled="page >= pages" @click="page++">下一页</Button>
       </div>
       <footer class="hint">
-        <p>两项都达到目标时综合分为 50。越快、越便宜，得分越高。至少 {{ minimumSamples }} 次调用同时有耗时和价格才计算综合分。</p>
+        <p>有 {{ minimumSamples }} 条账单同时包含有效耗时和上游相对价即可评分。非流式调用缺少首 Token 耗时时使用总耗时。两项都达到目标时综合分为 50。越快、越便宜，得分越高。</p>
         <details>
           <summary>查看计分方式和价格来源</summary>
           <p>每次调用按 100 ÷（1 + 实际值 ÷ 目标值）分别打分。从最新一条往前，每 {{ halfLife }} 次权重减半。两项加权平均后按上方比例合成。中位耗时和 P95 不加权。</p>

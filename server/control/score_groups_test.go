@@ -44,6 +44,29 @@ func TestLocalScoreGroups(t *testing.T) {
 		t.Fatalf("未配置本机来源时应拒绝读取，状态为 %d", w.Code)
 	}
 	const admin = "test-groups-admin"
+	t.Run("单页正好一百个分组", func(t *testing.T) {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Get("page") != "1" {
+				t.Error("整页完整时不应请求下一页")
+				w.WriteHeader(400)
+				return
+			}
+			groups := make([]nativeGroup, 100)
+			for i := range groups {
+				groups[i].ID = int64(i + 1)
+			}
+			reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"page": 1, "page_size": 100, "total": 100, "items": groups}})
+		}))
+		defer target.Close()
+		client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: target.URL, LocalOnly: true, AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups, err := readScoreGroups(ctx, localPanel{client: client, auth: remote.Auth{Token: admin, AdminKey: true}})
+		if err != nil || len(groups) != 100 || groups[99].ID != "100" {
+			t.Fatal("完整目录被截断", len(groups), err)
+		}
+	})
 	for _, tc := range []struct {
 		name         string
 		page1, page2 string

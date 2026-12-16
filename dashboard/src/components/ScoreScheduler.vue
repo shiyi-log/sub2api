@@ -4,7 +4,7 @@ import { Button, Card, Switch } from '@vben-core/shadcn-ui';
 import { api } from '../api';
 import { localTime } from '../domain';
 import { accountName } from '../reportDisplay';
-import type { LiveSample, Metric } from '../scoring';
+import { minimumSamples, type LiveSample, type Metric } from '../scoring';
 import { useWork } from '../workflow';
 import Feedback from './Feedback.vue';
 import PanelDialog from './PanelDialog.vue';
@@ -47,7 +47,7 @@ const options = computed(() => {
   const plan = preview.value?.after;
   const bases = new Map(plan?.targets?.map(t => [t.id, t.base_load]));
   return (plan?.decisions ?? []).map(item => {
-    const eligible = item.score != null && (!item.reason || item.reason === '无需调整');
+    const eligible = item.samples >= minimumSamples && item.score != null && (!item.reason || item.reason === '无需调整');
     const hasLoad = item.next_load != null && item.next_load > 0;
     return {
       ...item, selectable: eligible && hasLoad, loadText: loadChange(item, bases.get(item.id)),
@@ -162,7 +162,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
           <li v-for="band in priorityBands" :key="band.priority">{{ band.min }}～{{ band.max }} 分 → {{ band.priority }}</li>
         </ul>
       </details>
-      <p class="hint">至少 5 次有效调用才参与调度，暂停的账户保持暂停。每次调整后冷却 5 分钟。冷却结束后，跨档即调整，同档分差小于 5 分时保持不变。</p>
+      <p class="hint">最近一小时内，该账户和模型有 {{ minimumSamples }} 条有效账单即可参与调度，包括已入账的补测。暂停的账户保持暂停。每次调整后冷却 5 分钟，冷却结束后跨档即调整，同档分差小于 5 分时保持不变。</p>
       <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，未设置时取并发数，最低为 1。调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">

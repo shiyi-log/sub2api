@@ -30,6 +30,7 @@ type BillingPage struct {
 
 // 只返回对账和统计所需的字段。金额保留十进制原值，不将额度换算成现金。
 type BillingItem struct {
+	Stream           *bool     `json:"-"`
 	UpstreamRatio    *float64  `json:"-"`
 	AccountID        string    `json:"account_id,omitempty"`
 	AccountName      string    `json:"account_name,omitempty"`
@@ -135,6 +136,7 @@ func upstreamRatio(total, stats, multiplier *float64) *float64 {
 
 func subBill(raw json.RawMessage) (BillingItem, error) {
 	var row struct {
+		Stream    *bool `json:"stream"`
 		AccountID int64 `json:"account_id"`
 		UserID    int64 `json:"user_id"`
 		APIKeyID  int64 `json:"api_key_id"`
@@ -181,6 +183,7 @@ func subBill(raw json.RawMessage) (BillingItem, error) {
 		}
 	}
 	item := BillingItem{
+		Stream:        row.Stream,
 		UpstreamRatio: upstreamRatio(row.TotalCost, row.AccountStatsCost, row.AccountMultiplier),
 		ID:            strconv.FormatInt(row.ID, 10), CreatedAt: row.CreatedAt, Model: row.Model, ResponseModel: row.ResponseModel,
 		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheReadTokens: row.CacheReadTokens,
