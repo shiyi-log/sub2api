@@ -7,9 +7,11 @@ import AdminPage from '../components/AdminPage.vue';
 import Feedback from '../components/Feedback.vue';
 import ScoreResults from '../components/ScoreResults.vue';
 import { api } from '../api';
-import { recentSamples, type LivePage } from '../scoring';
+import { recentSamples, type LivePage, type ScoreGroup } from '../scoring';
 
 const result = shallowRef<LivePage>();
+const directory = shallowRef<ScoreGroup[]>();
+const directoryFailure = shallowRef('');
 const failure = shallowRef('');
 const busy = shallowRef(false);
 const tick = shallowRef(0);
@@ -20,12 +22,7 @@ let received = 0;
 let active: AbortController | undefined;
 let timer: number | undefined;
 
-async function refresh() {
-  if (busy.value || document.hidden) return;
-  busy.value = true;
-  const request = new AbortController();
-  active = request;
-  const timeout = window.setTimeout(() => request.abort(), 25_000);
+async function loadSamples(request: AbortController) {
   try {
     const page = await api<LivePage>('/local/score-samples?recent=1', 'GET', undefined, request.signal);
     if (active !== request) return;
@@ -38,6 +35,34 @@ async function refresh() {
     if (active !== request) return;
     failure.value = request.signal.aborted ? '读取超时' : error instanceof Error ? error.message : '读取失败';
     result.value = undefined;
+  }
+}
+
+async function loadDirectory(request: AbortController) {
+  try {
+    const groups = await api<ScoreGroup[]>('/local/score-groups', 'GET', undefined, request.signal);
+    if (active !== request) return;
+    if (!Array.isArray(groups) || groups.some(group => typeof group?.id !== 'string' || !group.id || typeof group.name !== 'string')) {
+      throw new Error('分组目录格式异常。');
+    }
+    directory.value = groups;
+    directoryFailure.value = '';
+  } catch (error) {
+    if (active !== request) return;
+    directory.value = undefined;
+    const detail = request.signal.aborted ? '读取超时' : error instanceof Error ? error.message : '读取失败';
+    directoryFailure.value = `暂时只显示有调用记录的分组。分组目录读取失败（${detail}）`;
+  }
+}
+
+async function refresh() {
+  if (busy.value || document.hidden) return;
+  busy.value = true;
+  const request = new AbortController();
+  active = request;
+  const timeout = window.setTimeout(() => request.abort(), 25_000);
+  try {
+    await Promise.all([loadSamples(request), loadDirectory(request)]);
   } finally {
     window.clearTimeout(timeout);
     if (active === request) {
@@ -90,7 +115,7 @@ onUnmounted(() => {
     </div>
     <Feedback :error="failure" />
     <p v-if="result?.truncated" class="hint">已达到本轮读取上限或分页不完整，仅展示已读取的最新样本，部分线路可能缺失。</p>
-    <ScoreResults :rows="rows" :ready="!!result" />
+    <ScoreResults :rows="rows" :ready="!!result" :directory="directory" :directory-failure="directoryFailure" />
   </AdminPage>
 </template>
 

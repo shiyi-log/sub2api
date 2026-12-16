@@ -112,7 +112,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a := account.public()
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
-		if a.LoadFactor == nil && a.Status == "active" && a.Schedulable && len(rows) >= 5 {
+		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable && len(rows) >= 5 {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
@@ -192,7 +192,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
 				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+					if d.Priority != scorePriority(*d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)

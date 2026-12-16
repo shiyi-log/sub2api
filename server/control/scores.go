@@ -12,6 +12,7 @@ import (
 
 func (s *Server) registerScores(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/local/score-samples", s.localScoreSamples)
+	mux.HandleFunc("GET /api/v1/local/score-groups", s.localScoreGroups)
 	mux.HandleFunc("GET /api/v1/local/score-scheduler", s.schedulerStatus)
 	mux.HandleFunc("POST /api/v1/local/score-scheduler/preview", s.schedulerPreview)
 	mux.HandleFunc("PUT /api/v1/local/score-scheduler", s.schedulerSwitch)

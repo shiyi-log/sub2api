@@ -84,6 +84,11 @@ func (p scorePolicy) evaluate(rows []scoreSample) (int, *int) {
 	return paired, &value
 }
 
+// 每 5 分一档，95～100 分共用最高档。数值越小越优先。
+func scorePriority(score int) int {
+	return (19 - min(19, max(0, score)/5)) * 500
+}
+
 func schedulerIdentity(a managedAccount) string {
 	ids := slices.Clone(a.GroupIDs)
 	slices.Sort(ids)
@@ -120,6 +125,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "账户或分组已变化"
 	case a.Status != "active" || !a.Schedulable:
 		d.Reason = "已暂停或不可调度"
+	case a.PriorityMissing:
+		d.Reason = "无法核对优先级"
 	case currentLoad == nil:
 		d.Reason = "无法核对负载因子或默认并发数"
 	case !p.AdjustLoad || loadValue(target.BaseLoad) <= 0:
@@ -131,10 +138,10 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "有效样本不足 5 次"
 	case target.LastChange != nil && now.Sub(*target.LastChange) < 5*time.Minute:
 		d.Reason = "冷却中"
-	case target.LastScore != nil && math.Abs(float64(*d.Score-*target.LastScore)) < 5:
+	case target.LastScore != nil && a.Priority == scorePriority(*d.Score) && math.Abs(float64(*d.Score-*target.LastScore)) < 5:
 		d.Reason = "分差小于 5"
 	default:
-		d.Priority = 101 - *d.Score
+		d.Priority = scorePriority(*d.Score)
 		// 每次都按开启时的基准缩放，避免把上轮结果再次放大或缩小。
 		next := int(min(10000, max(1, math.Round(float64(*target.BaseLoad)*float64(50+*d.Score)/100))))
 		d.NextLoad = &next

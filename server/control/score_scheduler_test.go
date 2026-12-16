@@ -18,6 +18,53 @@ import (
 	"sub2api-manager/server/remote"
 )
 
+func TestScorePriorityBands(t *testing.T) {
+	for band := 0; band < 20; band++ {
+		low, high := 95-5*band, 99-5*band
+		if band == 0 {
+			high = 100
+		}
+		for score := low; score <= high; score++ {
+			if got := scorePriority(score); got != 500*band {
+				t.Fatalf("%d 分优先级为 %d，期望 %d", score, got, 500*band)
+			}
+		}
+	}
+}
+
+func TestScorePriorityTransition(t *testing.T) {
+	now := time.Now().UTC()
+	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 1, Speed: 50, AdjustLoad: true}
+	ms, price := int64(100), 0.05
+	rows := make([]scoreSample, 5)
+	for i := range rows {
+		rows[i] = scoreSample{FirstTokenMS: &ms, UpstreamRatio: &price}
+	}
+	load, base, last := 144, 100, 94
+	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 500, LoadFactor: &load, CanReadLoad: true}
+	target := schedulerTarget(a)
+	target.BaseLoad, target.LastChange, target.LastScore = &base, &now, &last
+	if got := p.decide(target, a, rows, now.Add(4*time.Minute)); got.Reason != "冷却中" {
+		t.Fatalf("跨档仍须冷却 %+v", got)
+	}
+	later := now.Add(5 * time.Minute)
+	d := p.decide(target, a, rows, later)
+	if d.Reason != "" || *d.Score != 95 || d.Priority != 0 || loadValue(d.NextLoad) != 145 {
+		t.Fatalf("94 到 95 分应跨档并同步调整负载 %+v", d)
+	}
+	// 旧规则上次得分相同也要切换到新档位，基准不变。
+	a.Priority, target.Priority, last = 6, 6, 95
+	if got := p.decide(target, a, rows, later); got.Reason != "" || got.Priority != 0 || loadValue(got.NextLoad) != 145 {
+		t.Fatalf("旧优先级未切换到新档位 %+v", got)
+	}
+	a.Priority, target.Priority = 0, 0
+	a.LoadFactor, target.Load = d.NextLoad, d.NextLoad
+	ms, price = 128, 0.064
+	if got := p.decide(target, a, rows, later); got.Reason != "" || *got.Score != 94 || got.Priority != 500 || loadValue(got.NextLoad) != 144 {
+		t.Fatalf("95 到 94 分未降档 %+v", got)
+	}
+}
+
 func TestScoreDecision(t *testing.T) {
 	now := time.Now().UTC()
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80, AdjustLoad: true}
@@ -32,22 +79,24 @@ func TestScoreDecision(t *testing.T) {
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 1000, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
 	d := p.decide(target, a, rows, now)
-	if d.Samples != 20 || *d.Score != 68 || d.Priority != 33 || *d.NextLoad != 118 || d.Reason != "" {
+	if d.Samples != 20 || *d.Score != 68 || d.Priority != 3000 || *d.NextLoad != 118 || d.Reason != "" {
 		t.Fatal(d)
 	}
 	p.Speed = 20
-	if next := p.decide(target, a, rows, now); *next.Score != 32 || next.Priority != 69 || *next.NextLoad != 82 {
+	if next := p.decide(target, a, rows, now); *next.Score != 32 || next.Priority != 6500 || *next.NextLoad != 82 {
 		t.Fatal(next)
 	}
 	target.LastChange = &now
 	if p.decide(target, a, rows, now).Reason != "冷却中" {
 		t.Fatal("未冷却")
 	}
-	last := 36
+	last := 34
+	a.Priority, target.Priority = 6500, 6500
 	target.LastScore = &last
 	if p.decide(target, a, rows, now.Add(6*time.Minute)).Reason != "分差小于 5" {
 		t.Fatal("未过滤小幅波动")
 	}
+	a.Priority = 1000
 	target = schedulerTarget(a)
 	a.Priority = 77
 	if p.decide(target, a, rows, now).Reason == "" {
@@ -89,7 +138,8 @@ func TestScoreLoadBaseline(t *testing.T) {
 		{`{"concurrency":50}`, 0, 0},
 		{`{"load_factor":"bad","concurrency":50}`, 0, 0},
 	} {
-		var native nativeAccount
+		priority := 50
+		native := nativeAccount{Priority: &priority}
 		if err := json.Unmarshal([]byte(tc.account), &native); err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +149,7 @@ func TestScoreLoadBaseline(t *testing.T) {
 		d := p.decide(target, a, rows, now)
 		if loadValue(target.BaseLoad) != tc.base || loadValue(d.NextLoad) != tc.next ||
 			(tc.base == 0 && (d.Reason == "" || d.Priority != 50)) ||
-			(tc.base > 0 && (d.Reason != "" || d.Priority != 33)) {
+			(tc.base > 0 && (d.Reason != "" || d.Priority != 3000)) {
 			t.Fatalf("负载基准错误 %s: %+v", tc.account, d)
 		}
 	}
@@ -116,7 +166,7 @@ func TestScoreLoadBaseline(t *testing.T) {
 	target.Priority, target.Load, target.LastChange, target.LastScore = a.Priority, a.LoadFactor, &now, first.Score
 	p.Speed = 20
 	later := now.Add(6 * time.Minute)
-	if d := p.decide(target, a, rows, later); d.Priority != 69 || loadValue(d.NextLoad) != 82 || d.Reason != "" {
+	if d := p.decide(target, a, rows, later); d.Priority != 6500 || loadValue(d.NextLoad) != 82 || d.Reason != "" {
 		t.Fatalf("第二轮未按初始并发数缩放 %+v", d)
 	}
 	manual := 123
@@ -157,7 +207,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var writes, reads, priority, load atomic.Int32
 	priority.Store(50)
 	load.Store(100)
-	var paused, uncertain, multi, hold, ignoreLoad atomic.Bool
+	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority atomic.Bool
 	entered, resume := make(chan struct{}), make(chan struct{})
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-Key") != "test-local" {
@@ -198,13 +248,20 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"items": accounts, "total": len(accounts)}
 		case "GET /api/v1/admin/accounts/7":
+			if omitPriority.Load() && priority.Load() == 0 {
+				delete(a, "priority")
+			}
 			data = a
 		case "GET /api/v1/admin/accounts/8":
 			data = b
 		case "PUT /api/v1/admin/accounts/7":
 			writes.Add(1)
 			var fields map[string]int32
-			if json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 2 || fields["priority"] != 33 || fields["load_factor"] != 118 {
+			wantPriority, wantLoad := int32(3000), int32(118)
+			if zeroPriority.Load() {
+				wantPriority, wantLoad = 0, 150
+			}
+			if json.NewDecoder(r.Body).Decode(&fields) != nil || len(fields) != 2 || fields["priority"] != wantPriority || fields["load_factor"] != wantLoad {
 				t.Error("调度修改超出范围")
 			}
 			if uncertain.Load() {
@@ -269,6 +326,15 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	input := map[string]any{"enabled": true, "preview_id": preview.ID, "account_ids": []string{"8"}, "revision": state.Revision}
 	call("PUT", "", input, 400, nil)
 	input["account_ids"] = []string{"7"}
+	// 升级前预览的优先级由旧公式计算，不能确认成新版档位。
+	plan.Decisions[0].Priority = 33
+	old, err := s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["preview_id"] = old.ID
+	call("PUT", "", input, 409, nil)
+	input["preview_id"] = preview.ID
 	panelForExclusion, err := s.localPanel(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -305,18 +371,18 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	s.runScoreScheduler(ctx)
 	call("GET", "", nil, 200, &state)
 	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil ||
-		state.Targets[0].Priority != 33 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
+		state.Targets[0].Priority != 3000 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
 		t.Fatalf("检查结果不符 %+v", state)
 	}
 	var audit string
 	if err := db.QueryRowContext(ctx, "SELECT data->>'resource' FROM manager_records WHERE kind='audit' AND scope=$1 AND data->>'action'='score.scheduler.apply'", state.SiteID).Scan(&audit); err != nil ||
-		!strings.Contains(audit, "优先级 50 → 33 · 负载因子 100 → 118") {
+		!strings.Contains(audit, "优先级 50 → 3000 · 负载因子 100 → 118") {
 		t.Fatal("操作记录缺少双字段变化", err, audit)
 	}
 	call("PUT", "", map[string]any{"enabled": false, "revision": state.Revision}, 200, &state)
 	before := reads.Load()
 	s.runScoreScheduler(ctx)
-	if state.Enabled || before != reads.Load() || writes.Load() != 1 || priority.Load() != 33 {
+	if state.Enabled || before != reads.Load() || writes.Load() != 1 || priority.Load() != 3000 {
 		t.Fatal("关闭后仍自动调整或覆盖现状")
 	}
 
@@ -387,7 +453,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	}
 	load.Store(100)
 	target = schedulerTarget(fixtureAccount)
-	target.Priority = 33
+	target.Priority = 3000
 	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已应用" || writes.Load() != 4 {
 		t.Fatal("优先级不变时未成对更新", result)
 	}
@@ -399,6 +465,23 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
 	if !target.NeedsReview || target.LastChange != nil || writes.Load() != 5 {
 		t.Fatal("仅优先级写入成功时未暂停重试")
+	}
+	// 最高档要求明确回读到 0，缺失字段不能当作写入成功。
+	ignoreLoad.Store(false)
+	zeroPriority.Store(true)
+	fast, free := int64(1), 0.0
+	for i := range rows {
+		rows[i].FirstTokenMS, rows[i].UpstreamRatio = &fast, &free
+	}
+	for _, missing := range []bool{false, true} {
+		omitPriority.Store(missing)
+		priority.Store(50)
+		load.Store(100)
+		target = schedulerTarget(fixtureAccount)
+		d := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
+		if target.NeedsReview != missing || (d.Reason == "已应用") == missing || priority.Load() != 0 || load.Load() != 150 {
+			t.Fatalf("最高档回读异常，缺少优先级 %v，结果 %+v", missing, d)
+		}
 	}
 	rec, _, err := s.scoreState(ctx)
 	if err != nil {
