@@ -15,9 +15,10 @@ import (
 )
 
 type Server struct {
-	store        *Store
-	auth         *Auth
-	allowPrivate []netip.Prefix
+	store           *Store
+	auth            *Auth
+	allowPrivate    []netip.Prefix
+	localBillingURL string
 }
 
 func New(store *Store, auth *Auth, allowPrivate []netip.Prefix) *Server {
@@ -40,6 +41,8 @@ func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
 	s.registerSites(api)
 	s.registerAccounts(api)
+	s.registerBilling(api)
+	s.registerScores(api)
 	s.registerAdmin(api)
 	s.registerKeys(api)
 	s.registerPrices(api)

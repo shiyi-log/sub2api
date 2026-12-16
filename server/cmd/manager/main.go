@@ -88,6 +88,7 @@ func run(ctx context.Context) error {
 	}
 
 	app := control.New(store, auth, allowed)
+	app.SetLocalBillingURL(os.Getenv("MANAGER_LOCAL_SUB2API_URL"))
 	api := app.Handler()
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api)
