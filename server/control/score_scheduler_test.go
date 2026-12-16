@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -67,6 +68,73 @@ func TestScoreDecision(t *testing.T) {
 	}
 }
 
+func TestScoreLoadBaseline(t *testing.T) {
+	now := time.Now().UTC()
+	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80, AdjustLoad: true}
+	ms, price := int64(500), 0.4
+	rows := make([]scoreSample, 5)
+	for i := range rows {
+		rows[i] = scoreSample{FirstTokenMS: &ms, UpstreamRatio: &price}
+	}
+	for _, tc := range []struct {
+		account    string
+		base, next int
+	}{
+		{`{"load_factor":null,"concurrency":50}`, 50, 59},
+		{`{"updated_at":"2026-12-16T00:00:00Z","concurrency":50}`, 50, 59},
+		{`{"load_factor":null,"concurrency":0}`, 1, 1},
+		{`{"load_factor":10000,"concurrency":50}`, 10000, 10000},
+		{`{"load_factor":100,"concurrency":50}`, 100, 118},
+		{`{"load_factor":null}`, 0, 0},
+		{`{"concurrency":50}`, 0, 0},
+		{`{"load_factor":"bad","concurrency":50}`, 0, 0},
+	} {
+		var native nativeAccount
+		if err := json.Unmarshal([]byte(tc.account), &native); err != nil {
+			t.Fatal(err)
+		}
+		a := native.public()
+		a.ID, a.Priority, a.Schedulable, a.Status = 7, 50, true, "active"
+		target := schedulerTarget(a)
+		d := p.decide(target, a, rows, now)
+		if loadValue(target.BaseLoad) != tc.base || loadValue(d.NextLoad) != tc.next ||
+			(tc.base == 0 && (d.Reason == "" || d.Priority != 50)) ||
+			(tc.base > 0 && (d.Reason != "" || d.Priority != 33)) {
+			t.Fatalf("负载基准错误 %s: %+v", tc.account, d)
+		}
+	}
+	concurrency := 100
+	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 50, CanReadLoad: true, Concurrency: &concurrency}
+	target := schedulerTarget(a)
+	concurrency = 90
+	if p.decide(target, a, rows, now).Reason != "已手动调整，请重新预览" {
+		t.Fatal("并发基准已变，仍按旧默认值调整")
+	}
+	concurrency = 100
+	first := p.decide(target, a, rows, now)
+	a.Priority, a.LoadFactor = first.Priority, first.NextLoad
+	target.Priority, target.Load, target.LastChange, target.LastScore = a.Priority, a.LoadFactor, &now, first.Score
+	p.Speed = 20
+	later := now.Add(6 * time.Minute)
+	if d := p.decide(target, a, rows, later); d.Priority != 69 || loadValue(d.NextLoad) != 82 || d.Reason != "" {
+		t.Fatalf("第二轮未按初始并发数缩放 %+v", d)
+	}
+	manual := 123
+	a.LoadFactor = &manual
+	if p.decide(target, a, rows, later).Reason != "已手动调整，请重新预览" {
+		t.Fatal("覆盖人工设置的负载因子")
+	}
+	a.LoadFactor = first.NextLoad
+	p.AdjustLoad = false
+	if p.valid() || p.decide(target, a, rows, later).Reason == "" {
+		t.Fatal("仅调优先级的旧规则仍允许写入")
+	}
+	p.AdjustLoad, target.BaseLoad = true, nil
+	if p.decide(target, a, rows, later).Reason == "" {
+		t.Fatal("旧规则无基准仍允许写入")
+	}
+}
+
 func TestScoreSchedulerSwitch(t *testing.T) {
 	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -89,7 +157,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var writes, reads, priority, load atomic.Int32
 	priority.Store(50)
 	load.Store(100)
-	var paused, uncertain, multi, hold atomic.Bool
+	var paused, uncertain, multi, hold, ignoreLoad atomic.Bool
 	entered, resume := make(chan struct{}), make(chan struct{})
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-Key") != "test-local" {
@@ -98,6 +166,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			return
 		}
 		a := map[string]any{"id": 7, "priority": priority.Load(), "load_factor": load.Load(), "status": "active", "schedulable": !paused.Load(), "platform": "openai", "type": "apikey", "group_ids": []int{1}}
+		b := map[string]any{"id": 8, "priority": 50, "load_factor": nil, "concurrency": 50, "status": "active", "schedulable": true, "platform": "openai", "type": "apikey", "group_ids": []int{1}}
 		var data any
 		switch r.Method + " " + r.URL.Path {
 		case "GET /api/v1/admin/usage":
@@ -121,13 +190,17 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
+			// 模拟受限管理接口：列表遗漏显式负载，账户详情才有准确值。
+			a["load_factor"], a["concurrency"] = nil, 42
 			accounts := []any{a}
 			if multi.Load() {
-				accounts = append(accounts, map[string]any{"id": 8, "priority": 50, "status": "active", "schedulable": true, "platform": "openai", "type": "apikey", "group_ids": []int{1}})
+				accounts = append(accounts, b)
 			}
 			data = map[string]any{"items": accounts, "total": len(accounts)}
 		case "GET /api/v1/admin/accounts/7":
 			data = a
+		case "GET /api/v1/admin/accounts/8":
+			data = b
 		case "PUT /api/v1/admin/accounts/7":
 			writes.Add(1)
 			var fields map[string]int32
@@ -139,7 +212,9 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 				return
 			}
 			priority.Store(fields["priority"])
-			load.Store(fields["load_factor"])
+			if !ignoreLoad.Load() {
+				load.Store(fields["load_factor"])
+			}
 			data = a
 		default:
 			t.Error("不应访问其他接口")
@@ -180,7 +255,14 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	}
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80, AdjustLoad: true}
 	var preview adminPreviewData
-	call("POST", "/preview", p, 200, &preview)
+	legacy := p
+	legacy.AdjustLoad = false
+	call("POST", "/preview", legacy, 200, &preview)
+	var plan scheduleState
+	if json.Unmarshal(preview.After, &plan) != nil || !plan.Policy.AdjustLoad || len(plan.Targets) != 1 ||
+		loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
+		t.Fatal("旧客户端的预览未按账户详情同时调整两项")
+	}
 	if writes.Load() != 0 {
 		t.Fatal("预览执行了写入")
 	}
@@ -222,8 +304,14 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	s.runScoreScheduler(ctx)
 	s.runScoreScheduler(ctx)
 	call("GET", "", nil, 200, &state)
-	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil {
+	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil ||
+		state.Targets[0].Priority != 33 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
 		t.Fatalf("检查结果不符 %+v", state)
+	}
+	var audit string
+	if err := db.QueryRowContext(ctx, "SELECT data->>'resource' FROM manager_records WHERE kind='audit' AND scope=$1 AND data->>'action'='score.scheduler.apply'", state.SiteID).Scan(&audit); err != nil ||
+		!strings.Contains(audit, "优先级 50 → 33 · 负载因子 100 → 118") {
+		t.Fatal("操作记录缺少双字段变化", err, audit)
 	}
 	call("PUT", "", map[string]any{"enabled": false, "revision": state.Revision}, 200, &state)
 	before := reads.Load()
@@ -245,7 +333,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	rows := p.samples(samples)["7"]
 	priority.Store(50)
 	load.Store(100)
-	fixtureAccount := managedAccount{ID: 7, Priority: 50, LoadFactor: new(int), GroupIDs: []string{"1"}, Type: "apikey", Platform: "openai"}
+	fixtureAccount := managedAccount{ID: 7, Priority: 50, LoadFactor: new(int), CanReadLoad: true, GroupIDs: []string{"1"}, Type: "apikey", Platform: "openai"}
 	*fixtureAccount.LoadFactor = 100
 	target := schedulerTarget(fixtureAccount)
 	paused.Store(true)
@@ -265,7 +353,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	call("POST", "/preview", p, 200, &preview)
 	input["revision"], input["account_ids"], input["preview_id"] = state.Revision, []string{"7", "8"}, preview.ID
 	call("PUT", "", input, 200, &state)
-	if !state.Enabled || len(state.Targets) != 2 {
+	if !state.Enabled || len(state.Targets) != 2 || loadValue(state.Targets[1].BaseLoad) != 50 || loadValue(state.Decisions[1].NextLoad) != 59 {
 		t.Fatal("多账户预览未生效")
 	}
 	hold.Store(true)
@@ -288,6 +376,29 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	}
 	if writes.Load() != 2 || state.Enabled {
 		t.Fatal("关停后仍写入")
+	}
+	// 仅优先级变化也必须携带相同的负载因子，反向亦然。
+	target = schedulerTarget(fixtureAccount)
+	unchanged := 118
+	load.Store(118)
+	target.Load = &unchanged
+	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已应用" || writes.Load() != 3 {
+		t.Fatal("负载不变时未成对更新", result)
+	}
+	load.Store(100)
+	target = schedulerTarget(fixtureAccount)
+	target.Priority = 33
+	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已应用" || writes.Load() != 4 {
+		t.Fatal("优先级不变时未成对更新", result)
+	}
+	load.Store(100)
+	priority.Store(50)
+	ignoreLoad.Store(true)
+	target = schedulerTarget(fixtureAccount)
+	s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
+	s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
+	if !target.NeedsReview || target.LastChange != nil || writes.Load() != 5 {
+		t.Fatal("仅优先级写入成功时未暂停重试")
 	}
 	rec, _, err := s.scoreState(ctx)
 	if err != nil {

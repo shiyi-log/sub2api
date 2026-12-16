@@ -18,7 +18,7 @@ type scorePolicy struct {
 }
 
 func (p scorePolicy) valid() bool {
-	return p.Model != "" && len(p.Model) <= 256 && strings.TrimSpace(p.Model) == p.Model &&
+	return p.AdjustLoad && p.Model != "" && len(p.Model) <= 256 && strings.TrimSpace(p.Model) == p.Model &&
 		(p.Metric == "duration_ms" || p.Metric == "first_token_ms") &&
 		p.Target >= 0.5 && p.Target <= 60 && p.Price >= 0.01 && p.Price <= 5 && p.Speed >= 10 && p.Speed <= 90
 }
@@ -90,13 +90,29 @@ func schedulerIdentity(a managedAccount) string {
 	return adminSignature([]any{a.ID, a.Type, a.Platform, ids})
 }
 
+// 与网关 EffectiveLoadFactor 一致。缺少并发字段时无法核实默认值，不能猜测为 1。
+func schedulerLoad(a managedAccount) *int {
+	if !a.CanReadLoad {
+		return nil
+	}
+	if loadValue(a.LoadFactor) > 0 {
+		return a.LoadFactor
+	}
+	if a.Concurrency == nil {
+		return nil
+	}
+	base := max(1, *a.Concurrency)
+	return &base
+}
+
 func schedulerTarget(a managedAccount) scheduleTarget {
-	return scheduleTarget{ID: strconv.FormatInt(a.ID, 10), Identity: schedulerIdentity(a), Priority: a.Priority, Load: a.LoadFactor, BaseLoad: a.LoadFactor}
+	return scheduleTarget{ID: strconv.FormatInt(a.ID, 10), Identity: schedulerIdentity(a), Priority: a.Priority, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {
 	d := scheduleDecision{ID: target.ID, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
 	d.Samples, d.Score = p.evaluate(rows)
+	currentLoad := schedulerLoad(a)
 	switch {
 	case target.NeedsReview:
 		d.Reason = "写入待核对，请关闭后重新预览"
@@ -104,7 +120,12 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "账户或分组已变化"
 	case a.Status != "active" || !a.Schedulable:
 		d.Reason = "已暂停或不可调度"
-	case a.Priority != target.Priority || p.AdjustLoad && loadValue(a.LoadFactor) != loadValue(target.Load):
+	case currentLoad == nil:
+		d.Reason = "无法核对负载因子或默认并发数"
+	case !p.AdjustLoad || loadValue(target.BaseLoad) <= 0:
+		d.Reason = "缺少负载因子基准，请关闭后重新预览"
+	case a.Priority != target.Priority || loadValue(a.LoadFactor) != loadValue(target.Load) ||
+		(loadValue(target.Load) <= 0 && *currentLoad != *target.BaseLoad):
 		d.Reason = "已手动调整，请重新预览"
 	case d.Score == nil:
 		d.Reason = "有效样本不足 5 次"
@@ -114,12 +135,10 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "分差小于 5"
 	default:
 		d.Priority = 101 - *d.Score
-		// 只缩放显式设置的负载，始终相对开启时的值计算，保留沿用并发数的账户。
-		if base := target.BaseLoad; p.AdjustLoad && a.CanReadLoad && base != nil && *base > 0 && *base <= 10000 {
-			next := min(10000, max(1, int(math.Round(float64(*base)*float64(50+*d.Score)/100))))
-			d.NextLoad = &next
-		}
-		if d.Priority == d.Before && loadValue(d.NextLoad) == loadValue(d.Load) {
+		// 每次都按开启时的基准缩放，避免把上轮结果再次放大或缩小。
+		next := int(min(10000, max(1, math.Round(float64(*target.BaseLoad)*float64(50+*d.Score)/100))))
+		d.NextLoad = &next
+		if d.Priority == d.Before && next == loadValue(d.Load) {
 			d.Reason = "无需调整"
 		}
 	}
