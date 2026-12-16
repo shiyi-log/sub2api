@@ -60,3 +60,18 @@ export function recommendIdleKeys(keys: IdleKey[], model: string) {
   }
   return [...groups.values()];
 }
+
+// 旧任务只允许使用服务端确认的同型号后继，不能自动改测列表首项。
+export function probeDefault(existing: boolean, resolved: string | undefined, choices: string[]) {
+  if (!existing) return choices[0] ?? '';
+  return resolved && choices.includes(resolved) ? resolved : '';
+}
+
+export async function afterScheduleSave(saved: string, refresh: () => Promise<void>) {
+  try {
+    await refresh();
+    return saved;
+  } catch {
+    return saved + '模型目录刷新失败，请刷新列表核对。';
+  }
+}

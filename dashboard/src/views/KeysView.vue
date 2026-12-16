@@ -9,7 +9,7 @@ import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import IdleProbeBatch from '../components/IdleProbeBatch.vue';
-import { eligibleIdleKey } from '../idleProbes';
+import { afterScheduleSave, eligibleIdleKey } from '../idleProbes';
 import ProbeScheduleForm, { intervalLabel, type ProbeSchedule, type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
 import StatusTag from '../components/StatusTag.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
@@ -413,10 +413,16 @@ async function saveSchedule(input: ProbeScheduleInput) {
   const key = editingKey.value;
   if (!key) return;
   await perform(async () => {
-    replaceKey(await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', input));
-    applyCatalog(await api<ProbeCatalog>('/model-updates'));
+    const saved = await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', input);
+    replaceKey(saved);
     closeDialog();
-  }, input.enabled ? input.idle_only ? '已保存空闲补测设置。' : '已保存定时测速设置。' : '已关闭定时测速。');
+    resolved.value = { ...resolved.value, [key.id]: saved.probe_schedule?.model ?? '' };
+    const message = input.enabled ? input.idle_only ? '已保存空闲补测设置。' : '已保存定时测速设置。' : '已关闭定时测速。';
+    notice.value = message;
+    notice.value = await afterScheduleSave(message, async () => {
+      applyCatalog(await api<ProbeCatalog>('/model-updates'));
+    });
+  });
 }
 
 function selectExportApp(): void {
@@ -686,7 +692,7 @@ watch(siteFilter, () => {
         v-else-if="dialog === 'schedule' && editingKey"
         :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
         :default-protocol="editingKey.probed_protocol || connection.protocol"
-        :default-model="resolved[editingKey.id] || connection.model"
+        :resolved-model="resolved[editingKey.id]"
         :models="probeChoices" :busy="busy" :blocked-reason="scheduleBlock(editingKey)"
         @save="saveSchedule"
       />
