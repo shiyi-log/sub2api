@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { Download, Plus, RotateCw } from '@vben-core/icons';
-import { computed, onMounted, reactive, shallowRef, watch } from 'vue';
+import { useIntervalFn } from '@vueuse/core';
+import { computed, onMounted, onUnmounted, reactive, shallowRef, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { api, segment } from '../api';
 import Feedback from '../components/Feedback.vue';
 import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
+import ProbeScheduleForm, { intervalLabel, type ProbeSchedule, type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
 import StatusTag from '../components/StatusTag.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
 import { useWork } from '../workflow';
@@ -32,6 +34,14 @@ type GatewayKey = {
   app?: string;
   models?: string[];
   checked_at?: string;
+  directory_synced_at?: string;
+  directory_latency_ms?: number;
+  probe_latency_ms?: number;
+  probe_source?: 'manual' | 'scheduled';
+  probed_protocol?: string;
+  probe_started_at?: string;
+  probe_schedule?: ProbeSchedule;
+  stored_secret: boolean;
   probe_status?: string;
   probed_model?: string;
   probed_at?: string;
@@ -59,7 +69,7 @@ type KeyMutation = {
   quota?: number;
   unlimited?: boolean;
 };
-type DialogMode = 'create' | 'edit' | 'check' | 'probe' | 'import' | 'export' | 'models' | 'remove';
+type DialogMode = 'create' | 'edit' | 'check' | 'probe' | 'schedule' | 'import' | 'export' | 'models' | 'remove';
 
 const route = useRoute();
 const router = useRouter();
@@ -82,6 +92,7 @@ function perform(task: () => Promise<void>, message = ''): Promise<void> {
 const sites = shallowRef<Site[]>([]);
 const accounts = shallowRef<Account[]>([]);
 const keys = shallowRef<GatewayKey[]>([]);
+const refreshFailed = shallowRef(false);
 const operations = shallowRef<KeyOperation[]>([]);
 const accountFilter = shallowRef('');
 const nameFilter = shallowRef('');
@@ -155,7 +166,7 @@ const exportProtocols = computed(() => protocols.filter((item) => {
 }));
 const dialogTitle = computed(() => ({
   create: '创建 API Key', edit: '编辑 API Key', check: '检查密钥与模型目录',
-  probe: '验证模型调用', import: '从 CC Switch 导入', export: '导入到 CC Switch', models: '模型目录', remove: '移除导入密钥',
+  schedule: '定时测速', probe: '验证模型调用', import: '从 CC Switch 导入', export: '导入到 CC Switch', models: '模型目录', remove: '移除导入密钥',
 }[dialog.value ?? 'create']));
 
 watch(() => [ccImport.link, ccImport.site_id], () => { ccPreview.value = undefined; }, { flush: 'sync' });
@@ -201,7 +212,36 @@ async function loadLists(): Promise<void> {
   accounts.value = accountRows ?? [];
   keys.value = keyRows ?? [];
   operations.value = operationRows ?? [];
+  refreshFailed.value = false;
 }
+
+// 只读取管理台缓存。打开弹窗或手动写入时取消在途请求，避免旧列表覆盖刚保存的配置。
+let refreshRequest: AbortController | undefined;
+function cancelRefresh(): void {
+  refreshRequest?.abort();
+}
+watch([busy, dialog], cancelRefresh, { flush: 'sync' });
+onUnmounted(cancelRefresh);
+useIntervalFn(async () => {
+  if (document.hidden || busy.value || dialog.value || refreshRequest) return;
+  const controller = new AbortController();
+  refreshRequest = controller;
+  try {
+    const [rows, siteRows] = await Promise.all([
+      api<GatewayKey[]>(keyListPath, 'GET', undefined, controller.signal),
+      api<Site[]>(externalRoot || '/sites', 'GET', undefined, controller.signal),
+    ]);
+    if (!controller.signal.aborted) {
+      keys.value = rows ?? [];
+      sites.value = siteRows ?? [];
+      refreshFailed.value = false;
+    }
+  } catch {
+    if (!controller.signal.aborted) refreshFailed.value = true;
+  } finally {
+    refreshRequest = undefined;
+  }
+}, 60_000);
 
 async function syncAccount(): Promise<void> {
   const accountId = accountFilter.value;
@@ -324,7 +364,7 @@ async function saveKey(): Promise<void> {
   });
 }
 
-function openConnection(mode: 'check' | 'probe' | 'export' | 'models', key: GatewayKey): void {
+function openConnection(mode: 'check' | 'probe' | 'schedule' | 'export' | 'models', key: GatewayKey): void {
   error.value = '';
   editingKey.value = key;
   const group = accountMap.value.get(key.account_id ?? '')?.groups?.find((item) => item.id === key.group_id);
@@ -335,6 +375,23 @@ function openConnection(mode: 'check' | 'probe' | 'export' | 'models', key: Gate
     selectExportApp();
   }
   dialog.value = mode;
+}
+
+function scheduleBlock(key: GatewayKey): string {
+  if (!key.enabled || key.status === 'not_found') return '密钥未启用，已暂停测速。';
+  if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return '密钥已过期，已暂停测速。';
+  if (key.site_id && !siteMap.value.get(key.site_id)?.poll) return '所属站点未开启巡检，已暂停测速。';
+  if (!key.stored_secret) return '请先点击「检查」，将调用凭证加密保存在本机。';
+  return '';
+}
+
+async function saveSchedule(input: ProbeScheduleInput) {
+  const key = editingKey.value;
+  if (!key) return;
+  await perform(async () => {
+    replaceKey(await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', input));
+    closeDialog();
+  }, input.enabled ? '已保存定时测速设置。' : '已关闭定时测速。');
 }
 
 function selectExportApp(): void {
@@ -499,7 +556,11 @@ watch(siteFilter, () => {
     </Card>
 
     <Card class="table-card">
-      <div class="section-heading"><h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2></div>
+      <div class="section-heading">
+        <h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2>
+        <span v-if="refreshFailed" class="status-warn" role="status">刷新失败，当前显示上次读取的结果。</span>
+        <span v-else class="hint">每 15 分钟同步模型目录，页面每分钟刷新结果</span>
+      </div>
       <p v-if="filteredKeys.length === 0" class="empty">
         {{ busy ? '正在载入…' : accountChoices.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '可从 CC Switch 导入供应商，或在外部接入页绑定站点账号。' }}
       </p>
@@ -522,15 +583,31 @@ watch(siteFilter, () => {
               </td>
               <td class="compact">
                 <StatusTag :value="row.directory_status" />
+                <span v-if="row.directory_latency_ms != null" class="subtext">{{ row.directory_status === 'ok' ? '目录耗时' : '失败耗时' }} {{ row.directory_latency_ms }} ms</span>
                 <span v-if="row.checked_at" class="subtext">{{ localTime(row.checked_at) }}</span>
-                <VbenButton v-if="row.models?.length" variant="outline" size="sm" class="key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.models.length }} 个模型</VbenButton>
+                <span v-if="!row.enabled || (row.site_id && !siteMap.get(row.site_id)?.poll)" class="subtext">自动同步已暂停</span>
+                <span v-else-if="!row.stored_secret" class="subtext">请先检查密钥</span>
+                <VbenButton v-if="row.models?.length" variant="outline" size="sm" class="key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.directory_status === 'ok' ? '' : '上次同步 · ' }}{{ row.models.length }} 个模型</VbenButton>
+                <span v-else-if="row.directory_status === 'ok'" class="subtext">0 个模型</span>
               </td>
-              <td class="compact"><StatusTag :value="row.probe_status" /><span v-if="row.probed_model" class="subtext mono">{{ row.probed_model }}</span><span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span></td>
+              <td class="compact">
+                <StatusTag :value="row.probe_status" />
+                <span v-if="row.probe_source" class="subtext">
+                  {{ row.probe_source === 'scheduled' ? '定时' : '手动' }}
+                  <template v-if="row.probe_latency_ms != null"> · {{ row.probe_status === 'ok' ? '响应' : '失败耗时' }} {{ row.probe_latency_ms }} ms</template>
+                </span>
+                <span v-if="row.probed_model" class="subtext mono" :title="row.probed_protocol">{{ row.probed_model }}</span>
+                <span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span>
+                <span v-if="row.probe_schedule" class="subtext" :title="scheduleBlock(row)">
+                  {{ scheduleBlock(row) ? '测速已暂停' : '每 ' + intervalLabel(row.probe_schedule.interval_minutes) }} · {{ row.probe_schedule.model }}
+                </span>
+              </td>
               <td class="action-cell">
                 <div class="button-group key-row-actions">
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('probe', row)">验证调用</VbenButton>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="openConnection('schedule', row)">定时测速</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</VbenButton>
                   <VbenButton v-if="!row.account_id" type="button" variant="destructive" size="sm" :disabled="busy" @click="openRemove(row)">移除</VbenButton>
                 </div>
@@ -571,6 +648,15 @@ watch(siteFilter, () => {
         </template>
         <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ dialog === 'create' ? '创建密钥' : '保存更改' }}</VbenButton></div>
       </form>
+
+      <ProbeScheduleForm
+        v-else-if="dialog === 'schedule' && editingKey"
+        :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
+        :default-protocol="editingKey.probed_protocol || connection.protocol"
+        :default-model="editingKey.probed_model || connection.model"
+        :models="modelChoices" :busy="busy" :blocked-reason="scheduleBlock(editingKey)"
+        @save="saveSchedule"
+      />
 
       <form v-else-if="dialog === 'check' || dialog === 'probe'" class="form-stack" @submit.prevent="runConnection">
         <p v-if="dialog === 'probe'" class="hint">发送一次最小模型请求，可能消耗站点额度。</p>
@@ -621,7 +707,8 @@ watch(siteFilter, () => {
       </form>
 
       <div v-else-if="dialog === 'models' && editingKey">
-        <p class="hint">最近检查 {{ localTime(editingKey.checked_at) }}</p>
+        <p v-if="editingKey.directory_status !== 'ok'" class="feedback status-warn">最近检查失败，以下是上次成功同步的模型。</p>
+        <p v-if="editingKey.directory_synced_at || editingKey.directory_status === 'ok'" class="hint">同步时间 {{ localTime(editingKey.directory_synced_at || editingKey.checked_at) }}</p>
         <div class="group-tags key-model-directory">
           <span v-for="model in editingKey.models" :key="model" class="tag mono">{{ model }}</span>
         </div>

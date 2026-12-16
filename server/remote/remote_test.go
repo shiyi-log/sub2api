@@ -276,6 +276,41 @@ func TestGatewayModelsAndProbe(t *testing.T) {
 	}
 }
 
+func TestGatewayProbeMapsNetworkTimeouts(t *testing.T) {
+	client := testClient(t, KindGateway, false, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxy/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var request struct {
+			Model string `json:"model"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.Model == "gateway-timeout" {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		<-r.Context().Done()
+	})
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+	}{
+		{name: "request_deadline", wait: 100 * time.Millisecond},
+		{name: "gateway-timeout", wait: time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), tc.wait)
+			defer cancel()
+			err := client.Probe(ctx, "inference-key", "openai_chat", tc.name)
+			checkKind(t, err, "timeout")
+		})
+	}
+}
+
 func TestPriceDataKeepsAuthenticatedRatesSeparate(t *testing.T) {
 	for _, tc := range []struct {
 		kind  string

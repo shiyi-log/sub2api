@@ -15,7 +15,7 @@ export function setSession(session: Session | undefined): void {
   csrfToken = session?.csrf_token ?? '';
 }
 
-export async function api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {
+export async function api<T>(path: string, method = 'GET', data?: unknown, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (data !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -27,6 +27,7 @@ export async function api<T>(path: string, method = 'GET', data?: unknown): Prom
     method,
     headers,
     credentials: 'same-origin',
+    signal,
     cache: 'no-store',
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });

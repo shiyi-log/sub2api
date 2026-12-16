@@ -358,6 +358,9 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 	}
 	resp, err := c.http.Do(request)
 	if err != nil {
+		if c.kind == KindGateway && isTimeout(err) {
+			return nil, 0, &Error{Kind: "timeout"}
+		}
 		var controlled *Error
 		if errors.As(err, &controlled) {
 			return nil, 0, controlled
@@ -366,6 +369,9 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if c.kind == KindGateway && (isTimeout(err) || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout) {
+		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "timeout"}
+	}
 	if err != nil || len(respBody) > maxResponseBytes {
 		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "malformed"}
 	}
@@ -376,6 +382,11 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "malformed"}
 	}
 	return respBody, resp.StatusCode, nil
+}
+
+func isTimeout(err error) bool {
+	var timed net.Error
+	return errors.As(err, &timed) && timed.Timeout()
 }
 
 type envelope struct {
