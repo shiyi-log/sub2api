@@ -271,3 +271,71 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestScorePageCompleteness(t *testing.T) {
+	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("需要隔离的 PostgreSQL 测试库")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	store, err := NewStore(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		total      int
+		last       []int
+		incomplete bool
+		count      int
+	}{
+		{"首页重复", 4, nil, true, 1},
+		{"末页重复", 4, []int{4, 3}, true, 2},
+		{"末页短缺", 4, []int{2}, true, 2},
+		{"末页部分重复", 4, []int{3, 2}, true, 3},
+		{"正常末页", 3, []int{2}, false, 3},
+		{"正常截止", 4, []int{2, 1}, false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC()
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ids := []int{4, 3}
+				if tc.name == "首页重复" {
+					ids = []int{4, 4}
+				}
+				if r.URL.Query().Get("page") == "2" {
+					ids = tc.last
+				}
+				items := []any{}
+				for _, id := range ids {
+					ts := now.Add(-time.Second)
+					if id == 1 {
+						ts = now.Add(-time.Hour - time.Second)
+					}
+					items = append(items, map[string]any{"id": id, "actual_cost": 1, "created_at": ts})
+				}
+				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": items, "total": tc.total, "page_size": 2}})
+			}))
+			defer fixture.Close()
+			s := New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+			s.SetLocalBillingURL(fixture.URL)
+			rec, err := store.Insert(ctx, Record{Kind: "site", Key: "sub2api:" + fixture.URL, Data: jsonData(Site{Kind: "sub2api", Owned: true, BaseURL: fixture.URL}), Secret: jsonData(remote.Auth{Token: "test", AdminKey: true})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Delete(ctx, rec.Kind, rec.ID, rec.Version)
+			got, err := s.recentScores(ctx)
+			if err != nil || got.Truncated != tc.incomplete || len(got.Items) != tc.count {
+				t.Fatalf("记录数 %d，截断 %t，错误 %v", len(got.Items), got.Truncated, err)
+			}
+		})
+	}
+}

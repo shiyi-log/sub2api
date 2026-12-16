@@ -15,6 +15,7 @@ const schedulerKind = "score_scheduler"
 const schedulerID = "local-score-scheduler"
 
 type scheduleState struct {
+	Next      int                `json:"next"`
 	Enabled   bool               `json:"enabled"`
 	SiteID    string             `json:"site_id,omitempty"`
 	SiteStamp string             `json:"site_stamp,omitempty"`
@@ -214,7 +215,8 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	samples := initial.Policy.samples(page)
 	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
 	var cycle time.Time
-	for i := range initial.Targets {
+	for offset := range initial.Targets {
+		i := (initial.Next + offset) % len(initial.Targets)
 		stop := false
 		err = s.store.WithLock(ctx, schedulerKind, func() error {
 			rec, state, err := s.scoreState(ctx)
@@ -222,7 +224,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 				stop = true
 				return err
 			}
-			if i == 0 {
+			if offset == 0 {
 				if state.Checked != nil && page.ReadAt.Sub(*state.Checked) < 45*time.Second && readErr == nil {
 					stop = true
 					return nil
@@ -239,7 +241,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 			switch {
 			case readErr != nil:
 				state.Status, stop = asIssue(readErr).Message, true
-			case !state.Policy.valid() || i >= len(state.Targets):
+			case !state.Policy.valid() || i < 0 || i >= len(state.Targets):
 				state.Status, stop = "调度策略无效，请关闭后重新预览", true
 			default:
 				panel, err := s.localPanel(ctx)
@@ -250,12 +252,17 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 					state.Enabled = false
 					state.Revision = randomID(12)
 				} else {
+					if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 10*time.Second {
+						state.Status, stop = "本轮时间不足，下轮从未检查账户继续", true
+						break
+					}
 					target := &state.Targets[i]
 					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
 					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], *state.Checked)
 					cancel()
 					state.Decisions = append(state.Decisions, result)
-					if i+1 == len(state.Targets) {
+					state.Next = (i + 1) % len(state.Targets)
+					if offset+1 == len(state.Targets) {
 						state.Status = "检查完成"
 					}
 				}
