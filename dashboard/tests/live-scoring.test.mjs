@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { recentSamples, scoreRoutes } from '../src/scoring.ts';
+import { groupCoverage, recentSamples, scoreRoutes } from '../src/scoring.ts';
 
 const now = Date.parse('2026-12-16T00:05:00+08:00');
 function row(i, fields = {}) {
@@ -56,4 +56,48 @@ test('区分缺价和零价，成对样本不足时不展示综合分', () => {
   assert.equal(score(batch({upstream_ratio:0}))[0].priceScore,100);
   assert.equal(score([...batch({},4),row(5,{first_token_ms:0}),row(6,{upstream_ratio:null})])[0].stats.score,null);
   assert.equal(scoreRoutes(batch(), 'duration_ms', 10, 0.1, 50)[0].stats.score,50);
+});
+
+const directory = [
+  { id: '1', name: '同名', status: 'active', platform: 'openai' },
+  { id: '9007199254740992', name: '同名', status: 'active', platform: 'openai' },
+  { id: '9007199254740993', name: '停用组', status: 'inactive', platform: 'openai' },
+];
+
+test('全部分组动态参与，空记录、同名、停用和超大编号均按原始编号补齐', () => {
+  const routes = score([]);
+  const coverage = groupCoverage(routes, [...directory, directory[1]]);
+  assert.deepEqual(coverage.pending, directory);
+  assert.equal(coverage.total, 3);
+  assert.equal(coverage.scored, 0);
+  assert.equal(routes.length, 0);
+  assert.equal(groupCoverage(routes, directory.slice(1)).total, 2);
+});
+
+test('同组不同账户、模型和计费方式保留独立排名，按组只计一次，筛选后补齐未出现的组', () => {
+  const rows = [...batch(), ...batch({account_id:'2'}).map((r,i) => ({...r,id:String(10+i)})),
+    row(40, {unit:'subscription'}), row(41, {model:'other'}), row(42, {group_id:directory[1].id,model:'other'})];
+  const routes = score(rows);
+  const all = groupCoverage(routes,directory);
+  assert.equal(routes.length, 5);
+  assert.equal(all.scored, 1);
+  assert.equal(all.total, 3);
+  assert.deepEqual(all.pending, [directory[2]]);
+  const filtered = groupCoverage(score(rows.filter(r=>r.model==='m')),directory);
+  assert.deepEqual(filtered.pending, directory.slice(1));
+  assert.equal(filtered.scored, 1);
+});
+
+test('历史分组保留评分，未标注调用仅保留排名，目录读取失败也不移除真实样本', () => {
+  const routes = score([...batch({group_id:'88'}),row(14,{group_id:''})]);
+  const before = structuredClone(routes);
+  const all = groupCoverage(routes, directory);
+  assert.equal(all.scored, 1);
+  assert.equal(all.total, 4);
+  assert.deepEqual(all.pending, directory);
+  const fallback = groupCoverage(routes);
+  assert.equal(fallback.scored, 1);
+  assert.equal(fallback.total, 1);
+  assert.deepEqual(fallback.pending, []);
+  assert.deepEqual(routes,before);
 });

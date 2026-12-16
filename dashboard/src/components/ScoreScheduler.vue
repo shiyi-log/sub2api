@@ -26,6 +26,10 @@ type Preview = { id: string; expires_at: string; after: State };
 
 const props = defineProps<{ rows: LiveSample[]; policy: Omit<Policy, 'adjust_load'> }>();
 const endpoint = '/local/score-scheduler';
+const priorityBands = Array.from({ length: 20 }, (_, index) => {
+  const min = 95 - index * 5;
+  return { min, max: index === 0 ? 100 : min + 4, priority: index * 500 };
+});
 const { busy, error, run } = useWork();
 const state = shallowRef<State>();
 const preview = shallowRef<Preview>();
@@ -152,8 +156,14 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
     <div class="form-stack">
       <p>{{ describe(preview.after.policy) }}</p>
       <p class="hint">确认后每分钟重新评分，同时调整所选本机账户的优先级和负载因子。两项设置对账户的所有模型和分组生效。</p>
-      <p class="hint">优先级 = 101 − 综合分，数值越小越优先。至少 5 次有效调用，调整后冷却 5 分钟，分差不足 5 分保持不变。不会启用暂停的账户。</p>
-      <p class="hint">负载因子 = 开启时的基准值 ×（50 + 综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，未设置时取并发数，最低为 1。调度不改变并发上限。</p>
+      <details class="hint">
+        <summary>优先级分 20 档，每档相差 500，数值越小越优先。查看全部档位</summary>
+        <ul class="bands">
+          <li v-for="band in priorityBands" :key="band.priority">{{ band.min }}～{{ band.max }} 分 → {{ band.priority }}</li>
+        </ul>
+      </details>
+      <p class="hint">至少 5 次有效调用才参与调度，暂停的账户保持暂停。每次调整后冷却 5 分钟。冷却结束后，跨档即调整，同档分差小于 5 分时保持不变。</p>
+      <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，未设置时取并发数，最低为 1。调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
           <thead><tr><th>参与账户</th><th>有效样本</th><th>综合分</th><th>优先级</th><th>负载因子</th><th>状态</th></tr></thead>
@@ -181,4 +191,6 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
 h2 { font-size: 16px; font-weight: 650; }
 .history { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; font-size: 13px; line-height: 2; }
 .checkrow { display: inline-flex; gap: 7px; align-items: center; }
+summary { cursor: pointer; color: var(--action); }
+.bands { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 12px; margin-top: 8px; font-variant-numeric: tabular-nums; }
 </style>

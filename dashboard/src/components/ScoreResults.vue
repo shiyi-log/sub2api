@@ -2,12 +2,12 @@
 import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
-import { halfLife, minimumSamples, scoreRoutes, type LiveSample, type Metric } from '../scoring';
+import { groupCoverage, halfLife, minimumSamples, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, groupName, seconds } from '../reportDisplay';
 
-const props = defineProps<{ rows: LiveSample[]; ready: boolean }>();
+const props = defineProps<{ rows: LiveSample[]; ready: boolean; directory?: ScoreGroup[]; directoryFailure: string }>();
 const model = shallowRef('');
 const scope = shallowRef<'group' | 'account'>('group');
 const metric = shallowRef<Metric>('first_token_ms');
@@ -20,8 +20,16 @@ const models = computed(() => [...new Set(props.rows.map(row => row.model))].sor
 const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
 const groups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
 const ranked = computed(() => groups.value.filter(group => group.stats.score !== null).length);
-const pages = computed(() => Math.max(1, Math.ceil(groups.value.length / pageSize)));
-const visible = computed(() => groups.value.slice((page.value - 1) * pageSize, page.value * pageSize));
+const coverage = computed(() => scope.value === 'group' && props.ready
+  ? groupCoverage(groups.value, props.directory) : undefined);
+const pending = computed(() => coverage.value?.pending ?? []);
+const pages = computed(() => Math.max(1, Math.ceil((groups.value.length + pending.value.length) / pageSize)));
+const offset = computed(() => (page.value - 1) * pageSize);
+const visible = computed(() => groups.value.slice(offset.value, offset.value + pageSize));
+const visiblePending = computed(() => {
+  const start = Math.max(0, offset.value - groups.value.length);
+  return pending.value.slice(start, start + pageSize - visible.value.length);
+});
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
 
 watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
@@ -30,6 +38,10 @@ watch(metric, value => { target.value = value === 'duration_ms' ? 10 : 2; });
 
 function ratio(value: number | null) {
   return value === null ? '缺少价格' : Number(value.toPrecision(4)) + '×';
+}
+function label(row: LiveSample) {
+  const name = coverage.value?.configured.get(row.group_id)?.name;
+  return groupName({ group_id: row.group_id, group_name: name || row.group_name });
 }
 </script>
 
@@ -64,15 +76,23 @@ function ratio(value: number | null) {
     <Card class="table-card">
       <header class="section-heading">
         <div>
-          <h2>实时排名 <span class="tag">{{ ranked }} / {{ groups.length }} 项可评分</span></h2>
-          <p class="hint">同一模型内按综合分排序，分数越高越好</p>
+          <h2>实时排名
+            <span v-if="coverage && directory" class="tag">{{ coverage.scored }} / {{ coverage.total }} 个分组可评分</span>
+            <span v-else class="tag">{{ ranked }} / {{ groups.length }} 项可评分</span>
+          </h2>
+          <p v-if="scope === 'group'" class="hint">
+            {{ groups.length }} 个排名项<template v-if="pending.length"> · {{ pending.length }} 个分组暂无匹配调用</template>。
+            同一分组按模型、上游账户和计费方式分别排名。
+          </p>
+          <p v-else class="hint">同一模型内按综合分排序，分数越高越好</p>
+          <p v-if="scope === 'group' && !directory" role="status" class="hint">{{ directoryFailure || '正在读取分组目录…' }}</p>
         </div>
         <div class="tabs">
           <button type="button" :aria-pressed="scope === 'group'" @click="scope = 'group'">按分组</button>
           <button type="button" :aria-pressed="scope === 'account'" @click="scope = 'account'">按账户</button>
         </div>
       </header>
-      <div v-if="visible.length" class="table-scroll">
+      <div v-if="visible.length || visiblePending.length" class="table-scroll">
         <table class="data-table">
           <thead><tr>
             <th>模型 / 上游账户</th><th v-if="scope === 'group'">分组 / 计费</th>
@@ -82,7 +102,11 @@ function ratio(value: number | null) {
           <tbody>
             <tr v-for="group in visible" :key="group.key">
               <td class="wide-cell"><strong>{{ group.first.model }}</strong><span class="subtext">{{ accountName(group.first) }}</span></td>
-              <td v-if="scope === 'group'" class="small-break">{{ groupName(group.first) }}<span class="subtext">{{ unitLabels[group.first.unit] }}</span></td>
+              <td v-if="scope === 'group'" class="small-break">{{ label(group.first) }}
+                <span class="subtext">{{ unitLabels[group.first.unit] }}
+                  <template v-if="directory && group.first.group_id && !coverage?.configured.has(group.first.group_id)"> · 不在当前目录</template>
+                </span>
+              </td>
               <td class="nonwrap">
                 <strong v-if="group.stats.score !== null" class="total">{{ group.stats.score }}</strong>
                 <span v-else class="hint">{{ group.priced === 0 ? '缺少价格' : !group.stats.samples ? '缺少耗时' : '样本不足' }}</span>
@@ -99,6 +123,14 @@ function ratio(value: number | null) {
               <td class="nonwrap">{{ ratio(group.ratio) }}</td>
               <td class="nonwrap">{{ group.paired }} / {{ group.rows.length }}</td>
               <td class="nonwrap">{{ clock.format(new Date(group.first.created_at)) }}</td>
+            </tr>
+            <tr v-for="group in visiblePending" :key="'pending-' + group.id">
+              <td>—</td>
+              <td class="small-break">{{ groupName({ group_id: group.id, group_name: group.name }) }}
+                <span class="subtext">{{ group.platform }}<template v-if="group.status === 'inactive' || group.status === 'disabled'"> · 已停用</template></span>
+              </td>
+              <td class="nonwrap"><span class="tag">待评分</span></td>
+              <td colspan="6">本轮未读到{{ model ? '该模型的' : '' }}匹配调用</td>
             </tr>
           </tbody>
         </table>
