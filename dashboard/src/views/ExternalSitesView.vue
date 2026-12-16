@@ -5,6 +5,7 @@ import { RouterLink } from 'vue-router';
 import { api, segment } from '../api';
 import { type Site, type SiteKind, type Account, localTime, siteKinds } from '../domain';
 import { useWork } from '../workflow';
+import LoginVerification from '../components/LoginVerification.vue';
 import Feedback from '../components/Feedback.vue';
 import { Card, Input, Switch, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
@@ -89,9 +90,9 @@ function saveAccount(): Promise<void> {
           turnstile_token: form.turnstile_token || undefined }
       : { name: form.name, token: form.token || undefined, user_id: numberID };
     const path = account ? '/external-accounts/' + segment(account.id) : '/external-sites/' + segment(site.id) + '/accounts';
+    form.turnstile_token = '';
     const result = await api<AccountCreated>(path, account ? 'PUT' : 'POST', data);
     form.password = '';
-    form.turnstile_token = '';
     if ('requires_2fa' in result) {
       challenge.value = result.challenge_id;
       dialog.value = 'totp';
@@ -267,7 +268,8 @@ onMounted(() => void run(load));
         <template v-if="hasSub2API">
           <label>登录邮箱<Input v-model.trim="form.email" type="email" autocomplete="off" :required="!selectedAccount || !!form.password" /></label>
           <label>外站密码<Input v-model="form.password" type="password" autocomplete="new-password" :required="!selectedAccount" :placeholder="selectedAccount ? '填写密码以重新授权' : ''" /></label>
-          <label v-if="!selectedAccount || form.password">Turnstile 验证令牌（选填）<Input v-model.trim="form.turnstile_token" type="password" autocomplete="off" /></label>
+          <LoginVerification v-if="selectedSite && (!selectedAccount || form.password)"
+            v-model="form.turnstile_token" :site-id="selectedSite.id" />
         </template>
         <template v-if="!hasSub2API">
           <label>{{ selectedSite?.legacy ? '系统访问令牌' : '个人访问令牌' }}

@@ -89,6 +89,18 @@ func asIssue(err error) *apiIssue {
 		return &apiIssue{504, "timeout", "操作超时"}
 	case errors.As(err, &upstream):
 		switch upstream.Kind {
+		case "timeout":
+			return &apiIssue{504, "timeout", "远端站点响应超时，请稍后重试"}
+		case "backend_mode":
+			return &apiIssue{403, upstream.Kind, "外站已启用后台模式，普通用户暂时无法登录或同步账号，请联系站点管理员。"}
+		case "turnstile_required":
+			return &apiIssue{422, upstream.Kind, "该站点要求 Turnstile 人机验证，尚未向外站提交密码。"}
+		case "turnstile_failed":
+			return &apiIssue{422, upstream.Kind, "外站未通过 Turnstile 验证，请重新完成人机验证。"}
+		case "turnstile_unavailable":
+			return &apiIssue{502, upstream.Kind, "外站人机验证配置异常，请联系站点管理员。"}
+		case "invalid_credential":
+			return &apiIssue{422, upstream.Kind, "外站未接受登录凭证，请核对邮箱和密码。"}
 		case "authorization", "auth":
 			return &apiIssue{409, "authorization", "站点授权失效，请重新绑定凭证"}
 		case "permission":
