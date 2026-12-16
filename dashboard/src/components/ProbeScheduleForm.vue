@@ -17,13 +17,14 @@ export function intervalLabel(minutes: number): string {
 <script setup lang="ts">
 import { computed, reactive, watch } from 'vue';
 import { Switch, VbenButton } from '@vben-core/shadcn-ui';
+import { probeDefault } from '../idleProbes';
 import { localTime, protocols } from '../domain';
 
 const props = defineProps<{
   schedule?: ProbeSchedule;
   startedAt?: string;
   defaultProtocol: string;
-  defaultModel: string;
+  resolvedModel?: string;
   models: string[];
   blockedReason: string;
   busy: boolean;
@@ -32,8 +33,8 @@ const emit = defineEmits<{ save: [input: ProbeScheduleInput] }>();
 
 const draft = reactive({
   protocol: props.schedule?.protocol ?? props.defaultProtocol,
-  model: props.schedule && props.models.includes(props.schedule.model) ? props.schedule.model : props.schedule && !props.schedule.follow_latest ? '' : props.defaultModel,
-  follow_latest: props.schedule?.follow_latest ?? true,
+  model: probeDefault(!!props.schedule, props.resolvedModel, props.models),
+  follow_latest: props.schedule ? !!props.schedule.follow_latest : true,
   idle_only: props.schedule ? !!props.schedule.idle_only : true,
   interval_minutes: props.schedule?.interval_minutes ?? 120,
 });

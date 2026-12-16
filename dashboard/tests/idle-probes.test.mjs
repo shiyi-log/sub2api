@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { idleCandidates, eligibleIdleKey, recommendIdleKeys } from '../src/idleProbes.ts';
+import { afterScheduleSave, probeDefault, idleCandidates, eligibleIdleKey, recommendIdleKeys } from '../src/idleProbes.ts';
 
 const sample = (id, fields = {}) => ({
   id, site: 'demo', group: 'A', model: 'm', status: 'ok', result: 'ok',
@@ -32,4 +32,19 @@ test('按站点、账号和分组预选一把，不选未分组密钥或已配�
   assert.deepEqual(recommendIdleKeys(keys.filter(k => eligibleIdleKey(k,now)), 'm'), ['1','3','5']);
   assert.equal(eligibleIdleKey(key, now+86400001),false);
   assert.equal(eligibleIdleKey({...key, enabled:false},now),false);
+});
+
+test('新增任务可预选首项，旧任务无同型号后继时须手动重选', () => {
+  const choices = ['gpt-6.3-astra', 'gpt-6.3-sol'];
+  assert.equal(probeDefault(false, undefined, choices), choices[0]);
+  assert.equal(probeDefault(true, '', choices), '');
+  assert.equal(probeDefault(true, 'gpt-6.2-sol', choices), '');
+  assert.equal(probeDefault(true, choices[1], choices), choices[1]);
+});
+
+test('任务保存成功后，目录刷新异常单独提示', async () => {
+  const saved = '已保存空闲补测设置。';
+  assert.equal(await afterScheduleSave(saved, async () => {}), saved);
+  const message = await afterScheduleSave(saved, async () => { throw new Error('离线'); });
+  assert.equal(message, saved + '模型目录刷新失败，请刷新列表核对。');
 });
