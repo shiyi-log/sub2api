@@ -65,5 +65,6 @@ jobs:
           cache: pnpm
           cache-dependency-path: dashboard/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - run: node --test tests/*.test.mjs
       - run: pnpm typecheck
       - run: pnpm build
