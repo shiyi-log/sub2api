@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"sub2api-manager/server/remote"
 )
 
 func TestManagementWorkflow(t *testing.T) {
@@ -82,10 +84,64 @@ func TestManagementWorkflow(t *testing.T) {
 		return result
 	}
 	call("GET", "/api/v1/sites", nil, 401)
+	call("GET", "/api/v1/local/billing", nil, 401)
+	call("GET", "/api/v1/local/score-samples", nil, 401)
 	login := call("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": "testing-password"}, 200)
 	csrf, _ = login["csrf_token"].(string)
 	if csrf == "" {
 		t.Fatal("login did not return CSRF token")
+	}
+	// 固定账单来源，只允许本机自有站点。其他站点同样可用于正常账号管理。
+	const bills = "/api/v1/local/billing"
+	const samples = "/api/v1/local/score-samples"
+	const dates = "?start_date=2024-01-01&end_date=2024-01-01&page_size=1"
+	call("GET", bills, nil, 503)
+	var reads atomic.Int32
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/v1/admin/usage" || r.Header.Get("X-API-Key") != "test-local-admin" {
+			t.Error("本地账单请求路径或授权错误")
+			w.WriteHeader(403)
+			return
+		}
+		reads.Add(1)
+		n := r.URL.Query().Get("page")
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{map[string]any{
+			"id": map[string]int{"1": 8, "2": 7}[n], "account_id": 30, "group_id": 1, "user_id": 90, "api_key_id": 42, "model": "local-model", "duration_ms": 310, "actual_cost": 0.1,
+			"created_at": "2024-01-01T13:00:00+08:00", "request_id": fixture.key, "ip_address": fixture.token,
+		}}, "total": 2, "page_size": 1}})
+	}))
+	defer local.Close()
+	manager.SetLocalBillingURL(local.URL)
+	call("GET", bills, nil, 409)
+	localSite := Site{Kind: "sub2api", Name: "local", BaseURL: local.URL}
+	source, err := store.Insert(ctx, Record{Kind: "site", Key: "sub2api:" + local.URL, Data: jsonData(localSite), Secret: jsonData(remote.Auth{AdminKey: true, Token: "test-local-admin"})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	call("GET", bills, nil, 409)
+	if reads.Load() != 0 {
+		t.Fatal("不能向外部站点请求账单")
+	}
+	localSite.Owned = true
+	source.Data, source.Secret = jsonData(localSite), nil
+	if _, err := store.Update(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	call("GET", bills+"?page_size=0", nil, 400)
+	first := call("GET", bills+dates, nil, 200)
+	firstRow := first["items"].([]any)[0].(map[string]any)
+	if firstRow["cost"] != "0.1" || firstRow["account_id"] != "30" || firstRow["user_id"] != "90" || firstRow["api_key_id"] != "42" {
+		t.Fatal("本机用量明细不完整")
+	}
+	call("GET", bills+dates+"&page=2", nil, 409)
+	call("GET", bills+dates+"&page=2&snapshot=wrong", nil, 409)
+	next := call("GET", bills+dates+"&page=2&snapshot="+first["snapshot"].(string), nil, 200)
+	if next["items"].([]any)[0].(map[string]any)["id"] != "7" {
+		t.Fatal("账单翻页失败")
+	}
+	sample := call("GET", samples+dates, nil, 200)["items"].([]any)[0].(map[string]any)
+	if reads.Load() != 3 || sample["duration_ms"] != float64(310) || sample["account_id"] != "30" || sample["user_id"] != nil || sample["cost"] != nil || sample["api_key_id"] != nil {
+		t.Fatal("本地评分样本内容不符")
 	}
 	for _, kind := range []string{"sub2api", "newapi"} {
 		t.Run(kind, func(t *testing.T) {
@@ -95,8 +151,15 @@ func TestManagementWorkflow(t *testing.T) {
 				"name": "fixture user", "email": "user@example.test", "password": "fixture-password", "token": fixture.token,
 			}, 201)
 			accountID := account["id"].(string)
+			old := "/api/v1/external-accounts/" + accountID
+			call("GET", old+"/billing", nil, 404)
+			call("GET", old+"/score-samples", nil, 404)
+			call("POST", old+"/billing/refresh", nil, 404)
 			if got := call("POST", "/api/v1/accounts/"+accountID+"/sync", nil, 200); got["check_status"] != "ok" {
 				t.Fatalf("sync did not succeed: %+v", got)
+			}
+			if fixture.bills.Load() != 0 {
+				t.Fatal("外部账号不得触发账单请求")
 			}
 			group := "default"
 			if kind == "sub2api" {
@@ -243,8 +306,8 @@ func TestManagementWorkflow(t *testing.T) {
 }
 
 type relayFixture struct {
-	server *httptest.Server
-	probes atomic.Int32
+	server        *httptest.Server
+	bills, probes atomic.Int32
 
 	directoryFailure atomic.Bool
 	probeRelease     atomic.Pointer[chan struct{}]
@@ -280,6 +343,10 @@ func newRelayFixture(t *testing.T) *relayFixture {
 				return
 			}
 			encode(profile)
+		case "/api/v1/usage", "/api/log/self", "/api/v1/admin/usage":
+			f.bills.Add(1)
+			t.Error("错误地访问了外站用量接口")
+			w.WriteHeader(403)
 		case "/api/v1/groups/available":
 			encode([]any{map[string]any{"id": 1, "name": "default", "platform": "openai", "status": "active", "rate_multiplier": 1}})
 		case "/api/v1/groups/rates":
