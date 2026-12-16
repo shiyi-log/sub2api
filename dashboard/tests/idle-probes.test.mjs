@@ -1,9 +1,10 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { afterScheduleSave, probeDefault, idleCandidates, eligibleIdleKey, recommendIdleKeys } from '../src/idleProbes.ts';
+import { afterScheduleSave, probeDefault, idleCandidates, eligibleIdleKey, probeBillQuery, recommendIdleKeys } from '../src/idleProbes.ts';
 
 const sample = (id, fields = {}) => ({
   id, site: 'demo', group: 'A', model: 'm', status: 'ok', result: 'ok',
+  probe_bill_id: '101', probe_bill_at: '2026-12-16T16:00:00Z',
   interval: 120, ratio: 0.1, latency: 10000, ...fields,
 });
 
@@ -23,7 +24,7 @@ test('缺价、过期、失败或暂停不得获得参考分，明确的零价�
 
 test('按站点、账号和分组预选一把，不选未分组密钥或已配置任务', () => {
   const now = Date.now();
-  const key = { enabled: true, stored_secret: true, directory_status: 'ok', status: 'active',
+  const key = { enabled: true, stored_secret: true, probe_route_ready: true, directory_status: 'ok', status: 'active',
     protocol: 'openai_chat', directory_synced_at: new Date(now).toISOString(), models: ['m'],
     account_id: '1', site_id: 'a', group_id: '7' };
   const keys = [{...key,id:'1'}, {...key,id:'2'}, {...key,id:'3',account_id:'2'},
@@ -32,6 +33,24 @@ test('按站点、账号和分组预选一把，不选未分组密钥或已配�
   assert.deepEqual(recommendIdleKeys(keys.filter(k => eligibleIdleKey(k,now)), 'm'), ['1','3','5']);
   assert.equal(eligibleIdleKey(key, now+86400001),false);
   assert.equal(eligibleIdleKey({...key, enabled:false},now),false);
+  assert.equal(eligibleIdleKey({...key, probe_route_ready:false},now),false);
+  assert.equal(eligibleIdleKey({...key, probe_route_ready:undefined},now),false);
+});
+
+test('按账单的北京时间定位补测，跨日时保留完整大整数编号', () => {
+  const record = '9007199254740993';
+  assert.deepEqual(probeBillQuery(sample('ok', {probe_bill_id:record, at:'2026-12-16T15:59:59Z'})),
+    {start:'2026-12-17', end:'2026-12-17', record, probe:'1'});
+  assert.equal(probeBillQuery(sample('bad', {probe_bill_id:'0'})), undefined);
+  assert.equal(probeBillQuery(sample('bad', {probe_bill_at:'invalid'})), undefined);
+});
+
+test('历史直连记录、待核账、路由异常和账单不符均不得获得补测参考分', () => {
+  const rows = [sample('legacy', {probe_bill_id:undefined}), sample('missing', {probe_bill_at:undefined})];
+  for (const status of ['route_unavailable','billing_pending','billing_mismatch','billing_unavailable']) {
+    rows.push(sample(status, {status}), sample(status + '-result', {result:status}));
+  }
+  assert.equal(idleCandidates(rows, 'm', 10, 0.1, 50).every(row => row.score === null), true);
 });
 
 test('新增任务可预选首项，旧任务无同型号后继时须手动重选', () => {

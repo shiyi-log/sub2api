@@ -27,6 +27,8 @@ export async function api<T>(path: string, method = 'GET', data?: unknown, signa
     method,
     headers,
     credentials: 'same-origin',
+    mode: 'same-origin',
+    redirect: 'error',
     signal,
     cache: 'no-store',
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),

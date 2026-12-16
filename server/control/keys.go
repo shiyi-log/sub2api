@@ -24,46 +24,57 @@ type ProbeSchedule struct {
 	Model           string `json:"model"`
 }
 
+type probeReceipt struct {
+	ProbeBillID    string     `json:"probe_bill_id,omitempty"`
+	ProbeBillAt    *time.Time `json:"probe_bill_at,omitempty"`
+	ProbeBillCost  string     `json:"probe_bill_cost,omitempty"`
+	ProbeAccountID string     `json:"probe_account_id,omitempty"`
+}
+
 type GatewayKey struct {
-	UsageChangedAt     *time.Time     `json:"usage_changed_at,omitempty"`
-	IdleCheckedAt      *time.Time     `json:"idle_checked_at,omitempty"`
-	IdleStatus         string         `json:"idle_status,omitempty"`
-	IdleNextAt         *time.Time     `json:"idle_next_at,omitempty"`
-	ID                 string         `json:"id"`
-	AccountID          string         `json:"account_id,omitempty"`
-	SiteID             string         `json:"site_id,omitempty"`
-	RemoteID           string         `json:"remote_id,omitempty"`
-	Name               string         `json:"name"`
-	GroupID            string         `json:"group_id,omitempty"`
-	Status             string         `json:"status"`
-	Enabled            bool           `json:"enabled"`
-	ExpiresAt          *time.Time     `json:"expires_at,omitempty"`
-	Quota              *float64       `json:"quota,omitempty"`
-	UsedQuota          *float64       `json:"used_quota,omitempty"`
-	QuotaUnit          string         `json:"quota_unit,omitempty"`
-	Unlimited          bool           `json:"unlimited"`
-	KeyHint            string         `json:"key_hint,omitempty"`
-	Endpoint           string         `json:"endpoint"`
-	Protocol           string         `json:"protocol,omitempty"`
-	Model              string         `json:"model,omitempty"`
-	App                string         `json:"app,omitempty"`
-	Models             []string       `json:"models,omitempty"`
-	CheckedAt          *time.Time     `json:"checked_at,omitempty"`
-	DirectorySyncedAt  *time.Time     `json:"directory_synced_at,omitempty"`
-	DirectoryLatencyMS *int64         `json:"directory_latency_ms,omitempty"`
-	ProbeSchedule      *ProbeSchedule `json:"probe_schedule,omitempty"`
-	ProbeStartedAt     *time.Time     `json:"probe_started_at,omitempty"`
-	ProbeLatencyMS     *int64         `json:"probe_latency_ms,omitempty"`
-	ProbedProtocol     string         `json:"probed_protocol,omitempty"`
-	ProbeSource        string         `json:"probe_source,omitempty"`
-	ProbeStatus        string         `json:"probe_status,omitempty"`
-	ProbedModel        string         `json:"probed_model,omitempty"`
-	ProbedAt           *time.Time     `json:"probed_at,omitempty"`
-	DirectoryStatus    string         `json:"directory_status,omitempty"`
-	MetadataStatus     string         `json:"metadata_status,omitempty"`
-	MetadataAt         *time.Time     `json:"metadata_at,omitempty"`
-	StoredSecret       bool           `json:"stored_secret"`
-	AvailableSecret    bool           `json:"available_secret"`
+	probeReceipt
+	ProbeAttemptID       string         `json:"probe_attempt_id,omitempty"`
+	ProbeRouteConfigured bool           `json:"probe_route_configured,omitempty"`
+	ProbeRouteReady      bool           `json:"probe_route_ready,omitempty"`
+	UsageChangedAt       *time.Time     `json:"usage_changed_at,omitempty"`
+	IdleCheckedAt        *time.Time     `json:"idle_checked_at,omitempty"`
+	IdleStatus           string         `json:"idle_status,omitempty"`
+	IdleNextAt           *time.Time     `json:"idle_next_at,omitempty"`
+	ID                   string         `json:"id"`
+	AccountID            string         `json:"account_id,omitempty"`
+	SiteID               string         `json:"site_id,omitempty"`
+	RemoteID             string         `json:"remote_id,omitempty"`
+	Name                 string         `json:"name"`
+	GroupID              string         `json:"group_id,omitempty"`
+	Status               string         `json:"status"`
+	Enabled              bool           `json:"enabled"`
+	ExpiresAt            *time.Time     `json:"expires_at,omitempty"`
+	Quota                *float64       `json:"quota,omitempty"`
+	UsedQuota            *float64       `json:"used_quota,omitempty"`
+	QuotaUnit            string         `json:"quota_unit,omitempty"`
+	Unlimited            bool           `json:"unlimited"`
+	KeyHint              string         `json:"key_hint,omitempty"`
+	Endpoint             string         `json:"endpoint"`
+	Protocol             string         `json:"protocol,omitempty"`
+	Model                string         `json:"model,omitempty"`
+	App                  string         `json:"app,omitempty"`
+	Models               []string       `json:"models,omitempty"`
+	CheckedAt            *time.Time     `json:"checked_at,omitempty"`
+	DirectorySyncedAt    *time.Time     `json:"directory_synced_at,omitempty"`
+	DirectoryLatencyMS   *int64         `json:"directory_latency_ms,omitempty"`
+	ProbeSchedule        *ProbeSchedule `json:"probe_schedule,omitempty"`
+	ProbeStartedAt       *time.Time     `json:"probe_started_at,omitempty"`
+	ProbeLatencyMS       *int64         `json:"probe_latency_ms,omitempty"`
+	ProbedProtocol       string         `json:"probed_protocol,omitempty"`
+	ProbeSource          string         `json:"probe_source,omitempty"`
+	ProbeStatus          string         `json:"probe_status,omitempty"`
+	ProbedModel          string         `json:"probed_model,omitempty"`
+	ProbedAt             *time.Time     `json:"probed_at,omitempty"`
+	DirectoryStatus      string         `json:"directory_status,omitempty"`
+	MetadataStatus       string         `json:"metadata_status,omitempty"`
+	MetadataAt           *time.Time     `json:"metadata_at,omitempty"`
+	StoredSecret         bool           `json:"stored_secret"`
+	AvailableSecret      bool           `json:"available_secret"`
 }
 
 type keyOperation struct {
@@ -113,6 +124,8 @@ func (s *Server) registerKeys(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/check", s.checkGatewayKey)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/probe", s.probeGatewayKey)
 	mux.HandleFunc("PUT /api/v1/keys/{key_id}/probe-schedule", s.setProbeSchedule)
+	mux.HandleFunc("PUT /api/v1/keys/{key_id}/probe-route", s.configureProbeRoute)
+	mux.HandleFunc("DELETE /api/v1/keys/{key_id}/probe-route", s.configureProbeRoute)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/cc-switch", s.publishGatewayKey)
 	mux.HandleFunc("POST /api/v1/keys/{key_id}/ccswitch", s.publishGatewayKey)
 	mux.HandleFunc("POST /api/v1/cc-switch/preview", s.previewCCProvider)
@@ -250,6 +263,10 @@ func (s *Server) listGatewayKeys(w http.ResponseWriter, r *http.Request) {
 		}
 		keys = rows
 	}
+	if err := s.markProbeRoutes(ctx, keys); err != nil {
+		problem(w, err)
+		return
+	}
 	reply(w, http.StatusOK, keys)
 }
 
@@ -267,6 +284,10 @@ func (s *Server) listAccountKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	keys, err := s.keysFor(ctx, accountID)
 	if err != nil {
+		problem(w, err)
+		return
+	}
+	if err := s.markProbeRoutes(ctx, keys); err != nil {
 		problem(w, err)
 		return
 	}
@@ -295,6 +316,7 @@ func gatewayEndpoint(site Site, account Account, groupID string) string {
 
 // 分组或调用地址变化时，原有模型、结果和定时调用授权均不再适用。
 func (key *GatewayKey) resetGatewayChecks() {
+	key.probeReceipt, key.ProbeAttemptID = probeReceipt{}, ""
 	key.UsageChangedAt, key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, nil, ""
 	key.Models, key.CheckedAt, key.DirectorySyncedAt, key.DirectoryLatencyMS = nil, nil, nil, nil
 	key.DirectoryStatus, key.Model, key.Protocol = "", "", ""

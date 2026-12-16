@@ -9,13 +9,18 @@ import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import IdleProbeBatch from '../components/IdleProbeBatch.vue';
-import { afterScheduleSave, eligibleIdleKey } from '../idleProbes';
+import { afterScheduleSave, eligibleIdleKey, idleLabels, type ProbeBill } from '../idleProbes';
 import ProbeScheduleForm, { intervalLabel, type ProbeSchedule, type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
+import ProbeRouteForm from '../components/ProbeRouteForm.vue';
+import ProbeOutcome from '../components/ProbeOutcome.vue';
+import { manualProbeBlocked } from '../probeRoute';
 import StatusTag from '../components/StatusTag.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
 import { useWork } from '../workflow';
 
-type GatewayKey = {
+type GatewayKey = ProbeBill & {
+  probe_route_ready?: boolean;
+  probe_route_configured?: boolean;
   id: string;
   account_id?: string;
   site_id?: string;
@@ -102,6 +107,8 @@ const accountFilter = shallowRef('');
 const nameFilter = shallowRef('');
 const dialog = shallowRef<DialogMode>();
 const editingKey = shallowRef<GatewayKey>();
+const savingRoute = shallowRef(false);
+const routeNotice = shallowRef('');
 type ProbeCatalog = { choices: Record<string, string[]>; resolved: Record<string, string> };
 const resolved = shallowRef<Record<string, string>>({});
 function applyCatalog(catalog: ProbeCatalog) {
@@ -280,13 +287,19 @@ async function syncAccount(): Promise<void> {
 }
 
 function replaceKey(row: GatewayKey): void {
-  const existed = keys.value.some(({ id }) => id === row.id);
-  keys.value = existed ? keys.value.map((key) => key.id === row.id ? row : key) : [row, ...keys.value];
+  const previous = keys.value.find(({ id }) => id === row.id);
+  // 路由标记由列表接口提供。仅在绑定信息没有变化时沿用它。
+  if (previous && row.probe_route_ready == null && previous.group_id === row.group_id &&
+    previous.site_id === row.site_id && previous.account_id === row.account_id && previous.endpoint === row.endpoint) {
+    row = { ...row, probe_route_ready: previous.probe_route_ready, probe_route_configured: previous.probe_route_configured };
+  }
+  keys.value = previous ? keys.value.map((key) => key.id === row.id ? row : key) : [row, ...keys.value];
 }
 
 function closeDialog(): void {
   dialog.value = undefined;
   editingKey.value = undefined;
+  routeNotice.value = '';
   desktopURL.value = '';
   ccImport.link = '';
   ccImport.site_id = '';
@@ -406,12 +419,27 @@ function scheduleBlock(key: GatewayKey): string {
   if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return '密钥已过期，已暂停测速。';
   if (key.site_id && !siteMap.value.get(key.site_id)?.poll) return '所属站点未开启巡检，已暂停测速。';
   if (!key.stored_secret) return '请先点击「检查」，将调用凭证加密保存在本机。';
+  if (!key.probe_route_ready) return '请先展开上方的「本机补测专用路由」，核对绑定并保存路由。';
   return '';
+}
+
+async function routeUpdated(configured: boolean) {
+  const key = editingKey.value;
+  if (!key) return;
+  editingKey.value = { ...key, probe_route_ready: configured, probe_route_configured: configured };
+  replaceKey(editingKey.value);
+  routeNotice.value = configured ? '已保存路由，可继续设置定时测速。' : '管理台路由已移除，原站密钥仍保留。';
+  await perform(async () => {
+    keys.value = await api<GatewayKey[]>(keyListPath) ?? [];
+    const refreshed = keys.value.find(item => item.id === key.id);
+    if (refreshed) editingKey.value = refreshed;
+    else closeDialog();
+  });
 }
 
 async function saveSchedule(input: ProbeScheduleInput) {
   const key = editingKey.value;
-  if (!key) return;
+  if (!key || savingRoute.value) return;
   await perform(async () => {
     const saved = await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', input);
     replaceKey(saved);
@@ -437,7 +465,7 @@ function selectExportApp(): void {
 async function runConnection(): Promise<void> {
   const key = editingKey.value;
   const mode = dialog.value;
-  if (!key || (mode !== 'check' && mode !== 'probe')) {
+  if (!key || (mode !== 'check' && mode !== 'probe') || (mode === 'probe' && manualProbeBlocked(key))) {
     return;
   }
   await perform(async () => {
@@ -626,10 +654,10 @@ watch(siteFilter, () => {
                 <span v-else-if="row.directory_status === 'ok'" class="subtext">0 个模型</span>
               </td>
               <td class="compact">
-                <StatusTag :value="row.probe_status" />
+                <ProbeOutcome :bill="row" :result="row.probe_status" :manual="row.probe_source === 'manual'" />
                 <span v-if="row.probe_source" class="subtext">
-                  {{ row.probe_source === 'idle' ? '空闲补测' : row.probe_source === 'scheduled' ? '定时' : '手动' }}
-                  <template v-if="row.probe_latency_ms != null"> · {{ row.probe_status === 'ok' ? '响应' : '失败耗时' }} {{ row.probe_latency_ms }} ms</template>
+                  {{ row.probe_source === 'idle' ? '空闲补测' : row.probe_source === 'scheduled' ? '定时补测' : '手动直连' }}
+                  <template v-if="row.probe_latency_ms != null"> · 耗时 {{ row.probe_latency_ms }} ms</template>
                 </span>
                 <span v-if="row.probed_model" class="subtext mono" :title="row.probed_protocol">{{ row.probed_model }}</span>
                 <span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span>
@@ -637,15 +665,15 @@ watch(siteFilter, () => {
                   {{ scheduleBlock(row) || !resolved[row.id] ? '测速已暂停' : (row.probe_schedule.idle_only ? '空闲补测 · ' : '每 ') + intervalLabel(row.probe_schedule.interval_minutes) }} · {{ resolved[row.id] || row.probe_schedule.model }}
                 </span>
                 <span v-if="row.probe_schedule?.idle_only && resolved[row.id] && !scheduleBlock(row)" class="subtext">
-                  {{ row.idle_status === 'active' ? '近期有调用' : row.idle_status === 'paused' ? '绑定账户暂停' : row.idle_status === 'unavailable' ? '状态待核对' : '空闲检查' }}
-                  · 下次检查 {{ localTime(row.idle_next_at) }}
+                  {{ idleLabels[row.idle_status ?? ''] || '空闲检查' }}
+                  <template v-if="!manualProbeBlocked(row)"> · 下次检查 {{ localTime(row.idle_next_at) }}</template>
                 </span>
               </td>
               <td class="action-cell">
                 <div class="button-group key-row-actions">
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</VbenButton>
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('probe', row)">验证调用</VbenButton>
+                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret || manualProbeBlocked(row)" @click="openConnection('probe', row)">验证调用</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="openConnection('schedule', row)">定时测速</VbenButton>
                   <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</VbenButton>
                   <VbenButton v-if="!row.account_id" type="button" variant="destructive" size="sm" :disabled="busy" @click="openRemove(row)">移除</VbenButton>
@@ -657,7 +685,7 @@ watch(siteFilter, () => {
       </div>
     </Card>
 
-    <PanelDialog v-if="dialog" :title="dialogTitle" :busy="busy" @close="closeDialog">
+    <PanelDialog v-if="dialog" :title="dialogTitle" :busy="busy || savingRoute" @close="closeDialog">
       <Feedback :error="error" />
       <form v-if="dialog === 'create' || dialog === 'edit'" class="form-stack" @submit.prevent="saveKey">
         <label v-if="dialog === 'create'">账号
@@ -688,17 +716,25 @@ watch(siteFilter, () => {
         <div class="form-actions"><VbenButton type="submit" :disabled="busy">{{ dialog === 'create' ? '创建密钥' : '保存更改' }}</VbenButton></div>
       </form>
 
-      <ProbeScheduleForm
-        v-else-if="dialog === 'schedule' && editingKey"
-        :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
-        :default-protocol="editingKey.probed_protocol || connection.protocol"
-        :resolved-model="resolved[editingKey.id]"
-        :models="probeChoices" :busy="busy" :blocked-reason="scheduleBlock(editingKey)"
-        @save="saveSchedule"
-      />
+      <template v-else-if="dialog === 'schedule' && editingKey">
+        <p class="hint route-context">{{ displaySite(editingKey) }} · {{ displayGroup(editingKey) }} · {{ editingKey.name }}</p>
+        <ProbeRouteForm
+          :key-id="editingKey.id" :configured="!!(editingKey.probe_route_configured || editingKey.probe_route_ready)"
+          :ready="!!editingKey.probe_route_ready" :scheduled="!!editingKey.probe_schedule"
+          :busy="busy" v-model:saving="savingRoute" @updated="routeUpdated"
+        />
+        <Feedback :notice="routeNotice" />
+        <ProbeScheduleForm
+          :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
+          :default-protocol="editingKey.probed_protocol || connection.protocol"
+          :resolved-model="resolved[editingKey.id]"
+          :models="probeChoices" :busy="busy || savingRoute" :blocked-reason="scheduleBlock(editingKey)"
+          @save="saveSchedule"
+        />
+      </template>
 
       <form v-else-if="dialog === 'check' || dialog === 'probe'" class="form-stack" @submit.prevent="runConnection">
-        <p v-if="dialog === 'probe'" class="hint">发送一次最小模型请求，可能消耗站点额度。</p>
+        <p v-if="dialog === 'probe'" class="hint">手动验证会直连这把密钥的调用地址，可能消耗额度。如需本地补测账单，请使用「定时测速」。</p>
         <p v-else class="hint">检查远端密钥状态并读取模型列表。</p>
         <label>调用协议<select v-model="connection.protocol"><option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
         <label v-if="dialog === 'probe'">模型 ID
@@ -707,7 +743,11 @@ watch(siteFilter, () => {
             <option v-for="model in probeChoices" :key="model">{{ model }}</option>
           </select>
         </label>
-        <div class="form-actions"><VbenButton type="submit" :disabled="busy || (dialog === 'probe' && !probeChoices.includes(connection.model))">{{ dialog === 'probe' ? '验证调用' : '检查密钥' }}</VbenButton></div>
+        <div class="form-actions">
+          <VbenButton type="submit" :disabled="busy || !editingKey || (dialog === 'probe' && (!probeChoices.includes(connection.model) || manualProbeBlocked(editingKey)))">
+            {{ dialog === 'probe' ? '验证调用' : '检查密钥' }}
+          </VbenButton>
+        </div>
       </form>
 
       <form v-else-if="dialog === 'import'" class="form-stack" @submit.prevent="importProvider">
@@ -759,6 +799,7 @@ watch(siteFilter, () => {
 </template>
 
 <style scoped>
+.route-context { overflow-wrap: anywhere; }
 .key-filter { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .key-count { display: inline-block; font-weight: 450; margin: 0 0 0 5px; }
 .key-models { margin-top: 4px; }
