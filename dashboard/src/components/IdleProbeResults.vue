@@ -37,7 +37,7 @@ onUnmounted(() => {
     <header class="section-heading">
       <div>
         <h2>空闲密钥补测 <span class="tag">{{ candidates.length }} 把</span></h2>
-        <p class="hint">同模型按参考分排序。补测不参与上方正式评分和自动调度。</p>
+        <p class="hint">同模型按参考分排序。补测计入本地账单后，与普通调用按相同规则参与评分和调度。参考分本身不会触发调度。</p>
       </div>
       <div class="button-group">
         <Button size="sm" variant="outline" :disabled="busy" @click="run(refresh)">刷新结果</Button>

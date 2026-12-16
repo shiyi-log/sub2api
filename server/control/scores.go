@@ -20,18 +20,19 @@ func (s *Server) registerScores(mux *http.ServeMux) {
 
 // 仅传递评分所需的相对价格，不返回原始金额、用户和密钥编号。
 type scoreSample struct {
-	CreatedAt      time.Time `json:"created_at"`
-	UpstreamRatio  *float64  `json:"upstream_ratio"`
-	AccountID      string    `json:"account_id,omitempty"`
-	AccountName    string    `json:"account_name,omitempty"`
-	GroupName      string    `json:"group_name,omitempty"`
-	ID             string    `json:"id"`
-	Model          string    `json:"model"`
-	GroupID        string    `json:"group_id"`
-	RateMultiplier *float64  `json:"rate_multiplier"`
-	Unit           string    `json:"unit"`
-	DurationMS     *int64    `json:"duration_ms"`
-	FirstTokenMS   *int64    `json:"first_token_ms"`
+	DurationFallback bool      `json:"duration_fallback,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpstreamRatio    *float64  `json:"upstream_ratio"`
+	AccountID        string    `json:"account_id,omitempty"`
+	AccountName      string    `json:"account_name,omitempty"`
+	GroupName        string    `json:"group_name,omitempty"`
+	ID               string    `json:"id"`
+	Model            string    `json:"model"`
+	GroupID          string    `json:"group_id"`
+	RateMultiplier   *float64  `json:"rate_multiplier"`
+	Unit             string    `json:"unit"`
+	DurationMS       *int64    `json:"duration_ms"`
+	FirstTokenMS     *int64    `json:"first_token_ms"`
 }
 
 type scoreSamplePage struct {
@@ -69,8 +70,11 @@ func (s *Server) localScoreSamples(w http.ResponseWriter, r *http.Request) {
 }
 
 func scoreRow(row remote.BillingItem) scoreSample {
+	// 非流式调用可能只有总耗时。单独标记回退，不改写原始首 Token 数据。
+	fallback := row.Stream != nil && !*row.Stream && (row.FirstTokenMS == nil || *row.FirstTokenMS <= 0) && row.DurationMS != nil && *row.DurationMS > 0
 	return scoreSample{
-		CreatedAt: row.CreatedAt, UpstreamRatio: row.UpstreamRatio,
+		DurationFallback: fallback,
+		CreatedAt:        row.CreatedAt, UpstreamRatio: row.UpstreamRatio,
 		AccountID: row.AccountID, AccountName: row.AccountName, GroupName: row.GroupName,
 		ID: row.ID, Model: row.Model, GroupID: row.GroupID, RateMultiplier: row.RateMultiplier,
 		Unit: row.Unit, DurationMS: row.DurationMS, FirstTokenMS: row.FirstTokenMS,

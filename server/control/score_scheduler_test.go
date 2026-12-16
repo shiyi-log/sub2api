@@ -18,6 +18,29 @@ import (
 	"sub2api-manager/server/remote"
 )
 
+func TestNonStreamingScoreTiming(t *testing.T) {
+	ms, price, stream := int64(500), 0.4, false
+	bill := remote.BillingItem{DurationMS: &ms, UpstreamRatio: &price, Stream: &stream}
+	p := scorePolicy{Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80}
+	d := scoreRow(bill)
+	if n, score := p.evaluate([]scoreSample{d}); n != 1 || *score != 68 || d.FirstTokenMS != nil || !d.DurationFallback {
+		t.Fatal("非流式调用应标记总耗时回退并保留原始首 Token")
+	}
+	stream = true
+	for _, flag := range []*bool{&stream, nil} {
+		bill.Stream = flag
+		if _, score := p.evaluate([]scoreSample{scoreRow(bill)}); score != nil {
+			t.Fatal("流式或未知类型不应将总耗时视为首 Token")
+		}
+	}
+	token := int64(100)
+	stream = false
+	bill.Stream, bill.FirstTokenMS = &stream, &token
+	if scoreRow(bill).DurationFallback {
+		t.Fatal("首 Token 有效时不得回退")
+	}
+}
+
 func TestScorePriorityBands(t *testing.T) {
 	for band := 0; band < 20; band++ {
 		low, high := 95-5*band, 99-5*band
@@ -108,8 +131,13 @@ func TestScoreDecision(t *testing.T) {
 		t.Fatal("未跳过暂停账户")
 	}
 	a.Schedulable = true
-	if p.decide(target, a, rows[:4], now).Score != nil {
-		t.Fatal("使用不足五条的样本")
+	if d := p.decide(target, a, rows[:1], now); d.Score == nil || d.Samples != 1 || d.Reason != "" {
+		t.Fatal("单条有效账单应参与调度", d)
+	}
+	for _, incomplete := range [][]scoreSample{nil, {{FirstTokenMS: &speed}}, {{UpstreamRatio: &price}}, {{FirstTokenMS: &speed}, {UpstreamRatio: &price}}} {
+		if d := p.decide(target, a, incomplete, now); d.Score != nil || d.Reason == "" {
+			t.Fatal("没有成对样本不应参与调度", d)
+		}
 	}
 	a.GroupIDs = []string{"2"}
 	if p.decide(target, a, rows, now).Reason == "" {
@@ -229,14 +257,10 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 					return
 				}
 			}
-			items := []any{}
-			for i := 1; i <= 10; i++ {
-				items = append(items, map[string]any{"id": i, "model": "m", "account_id": 7, "created_at": time.Now().Add(-time.Second), "total_cost": 1, "account_rate_multiplier": 0.4, "actual_cost": 1, "first_token_ms": 500})
-			}
+			// 单笔已出账的非流式调用，只有完整响应耗时，预览和实际执行均应生效。
+			items := []any{map[string]any{"id": 1, "model": "m", "account_id": 7, "created_at": time.Now().Add(-time.Second), "total_cost": 1, "account_rate_multiplier": 0.4, "actual_cost": 1, "stream": false, "duration_ms": 500}}
 			if multi.Load() {
-				for i := 11; i <= 20; i++ {
-					items = append(items, map[string]any{"id": i, "model": "m", "account_id": 8, "created_at": time.Now().Add(-time.Second), "total_cost": 1, "account_rate_multiplier": 0.4, "actual_cost": 1, "first_token_ms": 500})
-				}
+				items = append(items, map[string]any{"id": 2, "model": "m", "account_id": 8, "created_at": time.Now().Add(-time.Second), "total_cost": 1, "account_rate_multiplier": 0.4, "actual_cost": 1, "first_token_ms": 500})
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
@@ -317,7 +341,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	call("POST", "/preview", legacy, 200, &preview)
 	var plan scheduleState
 	if json.Unmarshal(preview.After, &plan) != nil || !plan.Policy.AdjustLoad || len(plan.Targets) != 1 ||
-		loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
+		plan.Decisions[0].Samples != 1 || plan.Decisions[0].Priority != 3000 || loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
 		t.Fatal("旧客户端的预览未按账户详情同时调整两项")
 	}
 	if writes.Load() != 0 {
@@ -471,7 +495,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	zeroPriority.Store(true)
 	fast, free := int64(1), 0.0
 	for i := range rows {
-		rows[i].FirstTokenMS, rows[i].UpstreamRatio = &fast, &free
+		rows[i].FirstTokenMS, rows[i].UpstreamRatio, rows[i].DurationFallback = &fast, &free, false
 	}
 	for _, missing := range []bool{false, true} {
 		omitPriority.Store(missing)

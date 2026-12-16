@@ -112,7 +112,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a := account.public()
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
-		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable && len(rows) >= 5 {
+		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
@@ -339,9 +339,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		d.Reason = "写入待核对，请关闭后重新预览"
 		return d
 	}
-	if len(rows) < 5 {
-		d.Samples, d.Score = p.evaluate(rows)
-		d.Reason = "有效样本不足 5 次"
+	if len(rows) == 0 {
+		d.Reason = "最近一小时没有匹配账单"
 		return d
 	}
 	err := s.store.WithLock(ctx, "remote-bindings", func() error {
@@ -372,9 +371,9 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		defer func() {
 			beforeLoad := strconv.Itoa(loadValue(d.Load))
 			if loadValue(d.Load) <= 0 {
-				beforeLoad = fmt.Sprintf("默认（%d）", *t.BaseLoad)
+				beforeLoad = fmt.Sprintf("默认（%d）", loadValue(t.BaseLoad))
 			}
-			s.audit(ctx, "score.scheduler.apply", panel.site.ID, fmt.Sprintf("#%s · %d 分 · 优先级 %d → %d · 负载因子 %s → %d", t.ID, *d.Score, d.Before, d.Priority, beforeLoad, *d.NextLoad), status)
+			s.audit(ctx, "score.scheduler.apply", panel.site.ID, fmt.Sprintf("#%s · %d 分 · 优先级 %d → %d · 负载因子 %s → %d", t.ID, *d.Score, d.Before, d.Priority, beforeLoad, loadValue(d.NextLoad)), status)
 		}()
 		if err := stage.apply(); err != nil {
 			t.NeedsReview = remoteWriteIsUncertain(err)

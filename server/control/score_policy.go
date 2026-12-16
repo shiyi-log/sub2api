@@ -60,7 +60,7 @@ func (p scorePolicy) evaluate(rows []scoreSample) (int, *int) {
 	paired := 0
 	for i, row := range rows[:min(20, len(rows))] {
 		ms := row.FirstTokenMS
-		if p.Metric == "duration_ms" {
+		if p.Metric == "duration_ms" || row.DurationFallback {
 			ms = row.DurationMS
 		}
 		weight := math.Exp2(-float64(i) / 5)
@@ -77,7 +77,7 @@ func (p scorePolicy) evaluate(rows []scoreSample) (int, *int) {
 			paired++
 		}
 	}
-	if paired < 5 {
+	if paired == 0 {
 		return paired, nil
 	}
 	value := int(math.Round((math.Round(speed/sw)*float64(p.Speed) + math.Round(price/pw)*float64(100-p.Speed)) / 100))
@@ -135,7 +135,7 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		(loadValue(target.Load) <= 0 && *currentLoad != *target.BaseLoad):
 		d.Reason = "已手动调整，请重新预览"
 	case d.Score == nil:
-		d.Reason = "有效样本不足 5 次"
+		d.Reason = "没有同时具备有效耗时和价格的账单"
 	case target.LastChange != nil && now.Sub(*target.LastChange) < 5*time.Minute:
 		d.Reason = "冷却中"
 	case target.LastScore != nil && a.Priority == scorePriority(*d.Score) && math.Abs(float64(*d.Score-*target.LastScore)) < 5:

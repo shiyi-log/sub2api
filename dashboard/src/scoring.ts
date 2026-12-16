@@ -1,7 +1,7 @@
 import type { RequestSample } from './requestSamples';
 
 export type Metric = 'duration_ms' | 'first_token_ms';
-export const minimumSamples = 5;
+export const minimumSamples = 1;
 
 export function experience(rows: RequestSample[], metric: Metric, targetSeconds: number, complete: boolean) {
   const times = rows.map(row => row[metric]).filter((v): v is number => v !== null && Number.isFinite(v) && v > 0).sort((a, b) => a - b);
@@ -30,7 +30,7 @@ export function sortGroups<T extends { first: RequestSample; rows: RequestSample
     || b.rows.length - a.rows.length);
 }
 
-export type LiveSample = RequestSample & { created_at: string; upstream_ratio: number | null };
+export type LiveSample = RequestSample & { duration_fallback?: boolean; created_at: string; upstream_ratio: number | null };
 export type LivePage = { items: LiveSample[]; read_at: string; truncated: boolean };
 export type ScoreGroup = { id: string; name: string; status: string; platform: string };
 export const sampleLimit = 20;
@@ -65,8 +65,12 @@ export function scoreRoutes(items: LiveSample[], metric: Metric, targetSeconds: 
   const groups = [...buckets].map(([key, rows]) => {
     const first = rows[0]!;
     let speed = 0, speedMass = 0, price = 0, priceMass = 0, ratio = 0, paired = 0, priced = 0;
-    const stats = experience(rows, metric, targetSeconds, false);
-    for (const [index, row] of rows.entries()) {
+    // 保留原始首 Token，只有服务端确认的非流式账单才用完整耗时代替。
+    const timedRows = metric === 'first_token_ms'
+      ? rows.map(row => row.duration_fallback ? { ...row, first_token_ms: row.duration_ms } : row)
+      : rows;
+    const stats = experience(timedRows, metric, targetSeconds, false);
+    for (const [index, row] of timedRows.entries()) {
       const ms = row[metric];
       const cost = row.upstream_ratio;
       const weight = 2 ** (-index / halfLife);

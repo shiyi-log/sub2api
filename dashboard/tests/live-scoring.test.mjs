@@ -48,13 +48,37 @@ test('速度优先和价格优先得到不同的排名，同名不同模型、�
   assert.equal(score(mixed,50,'account').length,2);
 });
 
-test('区分缺价和零价，成对样本不足时不展示综合分', () => {
+test('单条账单即可参与账户和分组评分，已入账补测按普通账单计分', () => {
+  for (const scope of ['group', 'account']) {
+    for (const bill of [row(1), row(1, { probe_source: 'idle' })]) {
+      const [route] = score([bill], 50, scope);
+      assert.equal(route.paired, 1);
+      assert.equal(route.stats.score, 50);
+    }
+  }
+  assert.equal(scoreRoutes([row(1, {first_token_ms:null})], 'duration_ms', 10, 0.1, 50)[0].stats.score, 50);
+  const probe = row(1, {first_token_ms:null, duration_ms:2000, duration_fallback:true});
+  const [route] = score([probe]);
+  assert.equal(route.stats.score,50);
+  assert.equal(route.stats.median,2000);
+  assert.equal(route.paired,1);
+  assert.equal(route.first.first_token_ms,null);
+  assert.equal(score([row(1,{first_token_ms:null})])[0].stats.score,null);
+  assert.deepEqual(score([{id:'probe',model:'m',account_id:'1',latency:100,ratio:0.1,score:95}]), []);
+});
+
+test('单条账单区分缺价和零价，不拼接不同账单的耗时与价格', () => {
   const missing = score(batch({upstream_ratio:null}))[0];
   assert.equal(missing.stats.score,null);
   assert.equal(missing.priceScore,null);
   assert.equal(missing.speedScore,50);
   assert.equal(score(batch({upstream_ratio:0}))[0].priceScore,100);
-  assert.equal(score([...batch({},4),row(5,{first_token_ms:0}),row(6,{upstream_ratio:null})])[0].stats.score,null);
+  assert.equal(score([row(1,{upstream_ratio:0})])[0].stats.score,75);
+  assert.equal(score([row(1,{upstream_ratio:null})])[0].stats.score,null);
+  assert.equal(score([row(1,{first_token_ms:0})])[0].stats.score,null);
+  const incomplete = [row(5,{first_token_ms:0}),row(6,{upstream_ratio:null})];
+  assert.equal(score(incomplete)[0].stats.score,null);
+  assert.equal(score([...incomplete,row(7)])[0].stats.score,50);
   assert.equal(scoreRoutes(batch(), 'duration_ms', 10, 0.1, 50)[0].stats.score,50);
 });
 
@@ -80,7 +104,7 @@ test('同组不同账户、模型和计费方式保留独立排名，按组只�
   const routes = score(rows);
   const all = groupCoverage(routes,directory);
   assert.equal(routes.length, 5);
-  assert.equal(all.scored, 1);
+  assert.equal(all.scored, 2);
   assert.equal(all.total, 3);
   assert.deepEqual(all.pending, [directory[2]]);
   const filtered = groupCoverage(score(rows.filter(r=>r.model==='m')),directory);
