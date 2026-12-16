@@ -44,6 +44,21 @@
 
 「模型调用」显示最近一次请求从发出到完整响应或失败的耗时、状态、模型、触发方式和时间。管理台不保存推理内容。
 
+## 本地账单与响应评分
+
+两页直接读取本机 Sub2API 的用量明细。打开页面、调整日期后查询或切换页面时，管理台使用该自有站点已有的管理凭证，只读访问 `GET /api/v1/admin/usage`。不会查询外站账单，也不读取旧外站账单缓存。原有外站密钥管理和模型目录巡检独立运行。
+
+在「自有站点」登记本机 Sub2API 并绑定具有读取用量明细权限的管理凭证。将 `MANAGER_LOCAL_SUB2API_URL` 设为与该站点一致的面板地址，将本机地址加入 `MANAGER_ALLOW_PRIVATE_CIDRS`。使用 Docker 时填写管理台容器可以访问的内网地址。未配置、站点不匹配、地址未放行或原站不可用时，页面显示错误，不回退到其他站点。
+
+| 页面 | 管理台只读接口 | 返回内容 |
+| --- | --- | --- |
+| 本地账单 | `GET /api/v1/local/billing` | 上游账户、分组、用户和密钥编号、模型、用量、耗时和实际扣费 |
+| 响应评分 | `GET /api/v1/local/score-samples` | 分组及评分所需的用量记录编号、账户、模型、倍率、计费类型和耗时 |
+
+- 按北京时间查询，默认今天。起止日期均包含在内，最长 31 天。支持 `start_date`、`end_date`、`page` 和 `page_size`，每页最多 500 条。后续页带上首页的 `snapshot` 以核对站点和查询条件。数据实时读取，页面以首页总数为目标，按用量记录 ID 去重。单次最多 2 万条或 200 页，未读全时仅显示已读小计并暂停评分，可缩短日期范围后重查。
+- 账单按本地上游账户汇总 `actual_cost`，分别展示余额、订阅和未知计费类型的扣费。金额反映本机 Sub2API 记账口径，不能直接推算外站采购成本。
+- 体验分默认用请求总耗时，目标为 10 秒。也可切换为首 Token 耗时，默认目标为 2 秒。目标时间内的请求计 1 分，超过目标且不超过目标 4 倍计 0.5 分，其他计 0 分。对有效耗时取平均再乘以 100 并四舍五入，缺失或非正耗时不计入样本，少于 5 条有效样本不评分。分组按账号、请求模型、分组、历史倍率和计费类型拆分。只覆盖已出账的请求，不能由此推断请求成功率。
+
 ## 备份与恢复
 
 备份前妥善保管部署时的 `MANAGER_ENCRYPTION_KEY`，恢复远程凭证需要同一把密钥。
@@ -61,7 +76,7 @@ docker compose up -d manager
 
 ## 本地验收
 
-`cd server && go test ./... && go vet ./...` 运行后端检查。提供隔离的 PostgreSQL 测试库并设置 `MANAGER_TEST_DATABASE_URL` 可运行数据库集成测试。界面运行 `cd dashboard && pnpm typecheck && pnpm build`。真实站点上线验收使用你可操作的测试实例和对应授权。
+`cd server && go test ./... && go vet ./...` 运行后端检查。提供隔离的 PostgreSQL 测试库并设置 `MANAGER_TEST_DATABASE_URL` 可运行数据库集成测试。界面运行 `cd dashboard && node --test tests/*.test.mjs && pnpm typecheck && pnpm build`。真实站点上线验收使用你可操作的测试实例和对应授权。
 
 上游契约参考 [Sub2API 管理员密钥权限](sub2api/docs/admin-api-keys.md)、[New API 新版路由](https://github.com/QuantumNous/new-api/blob/v1.0.0-rc.52/router/api-router.go)、[New API 旧版路由](https://github.com/QuantumNous/new-api/blob/v0.12.0/router/api-router.go) 和 [CC Switch 导入指南](https://github.com/farion1231/cc-switch/blob/main/docs/guides/deeplink-site-integration-guide-en.md)。
 

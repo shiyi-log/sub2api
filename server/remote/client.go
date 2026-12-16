@@ -27,6 +27,7 @@ const (
 )
 
 type Config struct {
+	LocalOnly    bool
 	Kind         string
 	BaseURL      string
 	GatewayURL   string
@@ -84,7 +85,8 @@ func New(cfg Config) (*Client, error) {
 	}
 	allowed := append([]netip.Prefix(nil), cfg.AllowPrivate...)
 	gate := &networkPolicy{
-		prefixes: allowed,
+		localOnly: cfg.LocalOnly,
+		prefixes:  allowed,
 		hostPorts: map[string]bool{
 			dialAddress(base):    base.Scheme == "https",
 			dialAddress(gateway): gateway.Scheme == "https",
@@ -167,6 +169,7 @@ func dialAddress(u *url.URL) string {
 }
 
 type networkPolicy struct {
+	localOnly bool
 	prefixes  []netip.Prefix
 	hostPorts map[string]bool
 }
@@ -198,7 +201,7 @@ func (p *networkPolicy) usable(addr netip.Addr, https bool) bool {
 		}
 		return false
 	}
-	if !https || !addr.IsGlobalUnicast() {
+	if p.localOnly || !https || !addr.IsGlobalUnicast() {
 		return false
 	}
 	for _, block := range specialRanges {
