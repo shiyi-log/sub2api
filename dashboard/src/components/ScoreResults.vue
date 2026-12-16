@@ -1,144 +1,146 @@
 <script setup lang="ts">
-import { computed, nextTick, shallowRef, watch } from 'vue';
+import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
-import { groupSamples, unitLabels, type RequestSample, type Statement } from '../requestSamples';
-import { experience, minimumSamples, sortGroups, type Metric } from '../scoring';
-import { accountName, groupName, rate, seconds } from '../reportDisplay';
+import { unitLabels } from '../requestSamples';
+import { halfLife, minimumSamples, scoreRoutes, type LiveSample, type Metric } from '../scoring';
+import ScoreScheduler from './ScoreScheduler.vue';
+import { accountName, groupName, seconds } from '../reportDisplay';
 
-const props = defineProps<{ statement: Statement<RequestSample> }>();
+const props = defineProps<{ rows: LiveSample[]; ready: boolean }>();
 const model = shallowRef('');
-const metric = shallowRef<Metric>('duration_ms');
-const target = shallowRef(10);
-const groupPage = shallowRef(1);
-const groupHeading = shallowRef<HTMLElement>();
-const models = computed(() => [...new Set(props.statement.rows.map(row => row.model).filter(Boolean))].sort());
-const count = new Intl.NumberFormat('zh-CN');
-const filtered = computed(() => props.statement.rows.filter(row => !model.value || row.model === model.value));
-const accounts = computed(() => [...groupSamples(filtered.value, 'account')].map(([key, rows]) => ({
-  key, label: accountName(rows[0]!), rows, stats: experience(rows, metric.value, target.value, !props.statement.error),
-})));
-const buckets = computed(() => [...groupSamples(filtered.value)].map(([key, rows]) => ({
-  key, label: accountName(rows[0]!), name: groupName(rows[0]!), first: rows[0]!, rows,
-})));
-const groups = computed(() => sortGroups(buckets.value.map(group => ({
-  ...group, stats: experience(group.rows, metric.value, target.value, !props.statement.error),
-}))));
+const scope = shallowRef<'group' | 'account'>('group');
+const metric = shallowRef<Metric>('first_token_ms');
+const target = shallowRef(2);
+const priceTarget = shallowRef(0.1);
+const speedWeight = shallowRef(50);
+const page = shallowRef(1);
+const pageSize = 12;
+const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
+const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
+const groups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
+const ranked = computed(() => groups.value.filter(group => group.stats.score !== null).length);
+const pages = computed(() => Math.max(1, Math.ceil(groups.value.length / pageSize)));
+const visible = computed(() => groups.value.slice((page.value - 1) * pageSize, page.value * pageSize));
+const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
 
-const groupSize = 10;
-const groupPages = computed(() => Math.ceil(groups.value.length / groupSize));
-watch([model, metric, target], () => { groupPage.value = 1; });
+watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
+watch(pages, value => { page.value = Math.min(value, page.value); });
 watch(metric, value => { target.value = value === 'duration_ms' ? 10 : 2; });
 
-async function turnPage(number: number) {
-  groupPage.value = number;
-  await nextTick();
-  groupHeading.value?.focus({ preventScroll: true });
-  groupHeading.value?.scrollIntoView({ block: 'start' });
+function ratio(value: number | null) {
+  return value === null ? '缺少价格' : Number(value.toPrecision(4)) + '×';
 }
 </script>
 
 <template>
   <div class="score-results">
-    <Card class="table-card">
-      <header class="section-heading">
-        <h2>响应体验</h2>
-        <div class="toolbar">
-          <label class="field">请求模型
-            <select v-model="model"><option value="">全部模型</option><option v-for="name in models" :key="name">{{ name }}</option></select>
-          </label>
-          <label class="field">评分依据
-            <select v-model="metric"><option value="duration_ms">总耗时</option><option value="first_token_ms">首 Token 耗时</option></select>
-          </label>
-          <label class="field">目标
-            <select v-model="target"><option v-for="n in [1, 2, 3, 5, 10, 15, 20, 30, 60]" :key="n" :value="n">{{ n }} 秒</option></select>
-          </label>
-        </div>
-      </header>
-      <div class="summaries">
-        <section v-for="account in accounts" :key="account.key">
-          <div class="account-line">
-            <h3>{{ account.label }}</h3>
-            <span class="tag">{{ count.format(account.rows.length) }} 条</span>
-          </div>
-          <div class="metrics">
-            <div>
-              <div class="score-line">
-                <strong>{{ account.stats.score ?? '—' }}</strong><span>/ 100</span>
-              </div>
-              <p class="hint">{{ account.stats.samples }} / {{ account.rows.length }} 条有耗时<span v-if="account.stats.samples < minimumSamples"> · 样本不足</span></p>
-            </div>
-            <div>
-              <span class="hint">中位耗时 / P95</span>
-              <b>{{ seconds(account.stats.median) }} / {{ seconds(account.stats.p95) }}</b>
-            </div>
-          </div>
-        </section>
-      </div>
-      <div class="explanation hint">
-        {{ target }} 秒内计 1 分，超过 {{ target }} 秒且不超过 {{ target * 4 }} 秒计半分，超出计 0 分。取平均后换算为百分制。少于 {{ minimumSamples }} 条有效耗时不评分。
-        仅统计已出账的请求，无法据此推算可用率。
+    <Card class="section-card">
+      <div class="filters">
+        <label class="field">请求模型
+          <select v-model="model">
+            <option value="">全部模型</option>
+            <option v-if="model && !models.includes(model)" :value="model">{{ model }}（暂无新记录）</option>
+            <option v-for="name in models" :key="name">{{ name }}</option>
+          </select>
+        </label>
+        <label class="field">速度依据
+          <select v-model="metric"><option value="first_token_ms">首 Token 耗时</option><option value="duration_ms">总耗时</option></select>
+        </label>
+        <label class="field">目标耗时
+          <select v-model="target"><option v-for="n in [0.5, 1, 2, 3, 5, 10, 15, 20, 30, 60]" :key="n" :value="n">{{ n }} 秒</option></select>
+        </label>
+        <label class="field">目标价格
+          <select v-model="priceTarget"><option v-for="n in [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5]" :key="n" :value="n">{{ n }}× 标准价</option></select>
+        </label>
+        <label class="weight">
+          <span><b>速度 {{ speedWeight }}%</b><b>价格 {{ 100 - speedWeight }}%</b></span>
+          <input v-model.number="speedWeight" type="range" aria-label="速度权重" min="10" max="90" step="5" />
+        </label>
       </div>
     </Card>
 
-    <Card v-if="groups.length" class="table-card">
+    <ScoreScheduler :rows="rows" :policy="{ model, metric, target, price: priceTarget, speed: speedWeight }" />
+    <Card class="table-card">
       <header class="section-heading">
-        <h2 ref="groupHeading" tabindex="-1">分组评分 <span class="tag">{{ groups.length }}</span></h2>
-        <span class="hint">常用模型优先，同模型按体验分排序，历史倍率分开统计</span>
+        <div>
+          <h2>实时排名 <span class="tag">{{ ranked }} / {{ groups.length }} 项可评分</span></h2>
+          <p class="hint">同一模型内按综合分排序，分数越高越好</p>
+        </div>
+        <div class="tabs">
+          <button type="button" :aria-pressed="scope === 'group'" @click="scope = 'group'">按分组</button>
+          <button type="button" :aria-pressed="scope === 'account'" @click="scope = 'account'">按账户</button>
+        </div>
       </header>
-      <div class="table-scroll">
+      <div v-if="visible.length" class="table-scroll">
         <table class="data-table">
           <thead><tr>
-            <th scope="col">请求模型</th><th scope="col">上游账户与分组</th><th scope="col">倍率</th><th scope="col">计费类型</th>
-            <th scope="col">体验分</th><th scope="col">有效 / 总数</th><th scope="col">达标 / 较慢 / 很慢</th>
-            <th scope="col">中位 / P95</th>
+            <th>模型 / 上游账户</th><th v-if="scope === 'group'">分组 / 计费</th>
+            <th>综合分</th><th>速度分</th><th>价格分</th>
+            <th>中位耗时 / P95</th><th>上游相对价</th><th>有效 / 最近</th><th>最新调用</th>
           </tr></thead>
           <tbody>
-            <tr v-for="group in groups.slice((groupPage - 1) * groupSize, groupPage * groupSize)" :key="group.key">
-              <td class="small-break"><strong>{{ group.first.model || '未标注' }}</strong></td>
-              <td class="wide-cell">{{ group.label }}<span class="subtext">{{ group.name }}</span></td>
-              <td>{{ rate(group.first) }}</td>
-              <td>{{ unitLabels[group.first.unit] }}</td>
-              <td class="compact">
-                <template v-if="group.stats.score !== null">
-                  <b>{{ group.stats.score }}</b><div class="meter"><span :style="{ width: group.stats.score + '%' }"></span></div>
-                </template>
-                <span v-else class="hint">{{ statement.error ? '未读全' : '样本不足' }}</span>
+            <tr v-for="group in visible" :key="group.key">
+              <td class="wide-cell"><strong>{{ group.first.model }}</strong><span class="subtext">{{ accountName(group.first) }}</span></td>
+              <td v-if="scope === 'group'" class="small-break">{{ groupName(group.first) }}<span class="subtext">{{ unitLabels[group.first.unit] }}</span></td>
+              <td class="nonwrap">
+                <strong v-if="group.stats.score !== null" class="total">{{ group.stats.score }}</strong>
+                <span v-else class="hint">{{ group.priced === 0 ? '缺少价格' : !group.stats.samples ? '缺少耗时' : '样本不足' }}</span>
               </td>
-              <td class="nonwrap">{{ group.stats.samples }} / {{ group.rows.length }}</td>
-              <td class="nonwrap">{{ group.stats.fast }} / {{ group.stats.fair }} / {{ group.stats.slow }}</td>
+              <td class="metric">
+                {{ group.speedScore ?? '—' }}
+                <div v-if="group.speedScore !== null" class="meter"><i :style="{ width: group.speedScore + '%' }"></i></div>
+              </td>
+              <td class="metric">
+                {{ group.priceScore ?? '—' }}
+                <div v-if="group.priceScore !== null" class="meter price"><i :style="{ width: group.priceScore + '%' }"></i></div>
+              </td>
               <td class="nonwrap">{{ seconds(group.stats.median) }} / {{ seconds(group.stats.p95) }}</td>
+              <td class="nonwrap">{{ ratio(group.ratio) }}</td>
+              <td class="nonwrap">{{ group.paired }} / {{ group.rows.length }}</td>
+              <td class="nonwrap">{{ clock.format(new Date(group.first.created_at)) }}</td>
             </tr>
           </tbody>
         </table>
       </div>
-      <div v-if="groupPages > 1" class="pager">
-        <Button variant="outline" size="sm" :disabled="groupPage <= 1" @click="turnPage(groupPage - 1)">上一页</Button>
-        {{ groupPage }} / {{ groupPages }}
-        <Button variant="outline" size="sm" :disabled="groupPage >= groupPages" @click="turnPage(groupPage + 1)">下一页</Button>
+      <p v-else class="empty">{{ ready ? '最近一小时没有符合条件的调用，旧记录不会参与排名。' : '等待读取最新调用。' }}</p>
+      <div v-if="pages > 1" class="pager">
+        <Button variant="outline" size="sm" :disabled="page <= 1" @click="page--">上一页</Button>
+        {{ page }} / {{ pages }}
+        <Button variant="outline" size="sm" :disabled="page >= pages" @click="page++">下一页</Button>
       </div>
+      <footer class="hint">
+        <p>两项都达到目标时综合分为 50。越快、越便宜，得分越高。至少 {{ minimumSamples }} 次调用同时有耗时和价格才计算综合分。</p>
+        <details>
+          <summary>查看计分方式和价格来源</summary>
+          <p>每次调用按 100 ÷（1 + 实际值 ÷ 目标值）分别打分。从最新一条往前，每 {{ halfLife }} 次权重减半。两项加权平均后按上方比例合成。中位耗时和 P95 不加权。</p>
+          <p>上游相对价为账户统计费用与标准费用的比值，按新旧加权。采用本机倍率快照，不能据此确认外站实际采购价。缺失数据不补零，仅统计已出账的调用。</p>
+        </details>
+      </footer>
     </Card>
-
   </div>
 </template>
 
 <style scoped>
-.score-results { margin-top: 17px; font-variant-numeric: tabular-nums; }
-.toolbar { gap: 12px; }
-.toolbar .field { display: flex; align-items: center; white-space: nowrap; font-weight: 500; min-width: 0; }
-.toolbar select { width: auto; max-width: 220px; }
-.summaries { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 1px; background: var(--line); }
-.summaries section { padding: 16px 18px; background: white; min-width: 0; }
-.account-line, .metrics, .pager { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
-.account-line h3 { font-weight: 650; overflow-wrap: anywhere; }
-.metrics { margin-top: 14px; }
-.metrics b { line-height: 1.8; }
-.score-line { color: var(--ink-muted); font-size: 12px; }
-.score-line strong { font-size: 32px; color: var(--action); line-height: 1; margin-right: 5px; }
-.explanation, .pager { padding: 12px 16px; border-top: 1px solid var(--line); }
-.explanation { background: #f9fbfc; margin-top: 0; }
-.meter { height: 4px; background: var(--line); border-radius: 3px; margin-top: 4px; }
-.meter span { display: block; height: 100%; border-radius: inherit; background: var(--action); }
-.pager { justify-content: flex-end; font-size: 13px; }
+.score-results { font-variant-numeric: tabular-nums; margin-top: 12px; }
+.filters { display: grid; grid-template-columns: minmax(160px, 1.5fr) repeat(3, minmax(115px, 1fr)) minmax(170px, 1.4fr); gap: 16px; align-items: end; }
+.filters .field, .weight { font-size: 13px; font-weight: 500; min-width: 0; }
+.field select { display: block; margin-top: 7px; }
+.weight span, .pager { display: flex; align-items: center; justify-content: space-between; }
+.weight b:first-child { color: var(--action); }
+.weight b:last-child { color: #4661ba; }
+.weight input { display: block; width: 100%; margin: 7px 0 0; height: 36px; accent-color: var(--action); }
+.tabs { display: flex; padding: 3px; border-radius: 8px; background: #f0f4f8; }
+.tabs button { padding: 6px 12px; border-radius: 6px; font-size: 13px; color: var(--ink-muted); }
+.tabs [aria-pressed="true"] { background: white; color: var(--action); font-weight: 600; box-shadow: 0 1px 3px #16334d1c; }
+.total { color: var(--action); font-size: 24px; }
+.metric { min-width: 90px; font-weight: 600; }
+.meter { height: 5px; background: var(--line); margin-top: 6px; border-radius: 4px; }
+.meter i { display: block; background: var(--action); height: 100%; border-radius: inherit; }
+.price i { background: #5877cf; }
 .wide-cell { overflow-wrap: anywhere; }
-h2[tabindex] { scroll-margin-top: 85px; }
+.pager, footer.hint { margin: 0; padding: 13px 16px; border-top: 1px solid var(--line); }
+.pager { justify-content: flex-end; gap: 14px; }
+summary { cursor: pointer; color: var(--action); margin-top: 4px; }
+details p { margin-top: 6px; }
+@media(max-width: 1100px) { .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } .weight { grid-column: 1/-1; } }
 </style>

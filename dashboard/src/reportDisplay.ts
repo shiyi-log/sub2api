@@ -1,4 +1,4 @@
-import type { RequestSample } from './requestSamples';
+import type { SampleIdentity } from './requestSamples';
 
 export function seconds(ms: number | null) {
   return ms && ms > 0 ? (ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 3 }) + ' s' : '—';
@@ -10,12 +10,12 @@ function displayName(name: string | undefined, id: string | undefined, fallback:
   if (!id) return label || `未标注${fallback}`;
   return label && label !== id ? `${label} (#${id})` : `${fallback} #${id}`;
 }
-export function accountName(row: RequestSample) {
+export function accountName(row: SampleIdentity) {
   return displayName(row.account_name, row.account_id, '上游账户');
 }
-export function groupName(row: RequestSample) {
+export function groupName(row: SampleIdentity) {
   return displayName(row.group_name, row.group_id, '分组');
 }
-export function rate(row: RequestSample) {
+export function rate(row: SampleIdentity) {
   return row.rate_multiplier === null ? '—' : row.rate_multiplier + '×';
 }

@@ -85,6 +85,8 @@ func TestManagementWorkflow(t *testing.T) {
 	}
 	call("GET", "/api/v1/sites", nil, 401)
 	call("GET", "/api/v1/local/billing", nil, 401)
+	const summary = "/api/v1/local/consumption-summary"
+	call("GET", summary, nil, 401)
 	call("GET", "/api/v1/local/score-samples", nil, 401)
 	login := call("POST", "/api/v1/auth/login", map[string]string{"username": "admin", "password": "testing-password"}, 200)
 	csrf, _ = login["csrf_token"].(string)
@@ -119,6 +121,7 @@ func TestManagementWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	call("GET", bills, nil, 409)
+	call("GET", summary, nil, 409)
 	if reads.Load() != 0 {
 		t.Fatal("不能向外部站点请求账单")
 	}
@@ -142,6 +145,21 @@ func TestManagementWorkflow(t *testing.T) {
 	sample := call("GET", samples+dates, nil, 200)["items"].([]any)[0].(map[string]any)
 	if reads.Load() != 3 || sample["duration_ms"] != float64(310) || sample["account_id"] != "30" || sample["user_id"] != nil || sample["cost"] != nil || sample["api_key_id"] != nil {
 		t.Fatal("本地评分样本内容不符")
+	}
+	report := call("GET", summary+dates, nil, 200)
+	entry := report["items"].([]any)[0].(map[string]any)
+	if entry["id"] != "8" || entry["account_id"] != "30" || entry["cost"] != firstRow["cost"] || entry["model"] != firstRow["model"] {
+		t.Fatal("消费汇总与明细不一致")
+	}
+	for _, field := range []string{"user_id", "api_key_id", "created_at", "duration_ms", "input_tokens", "output_tokens", "first_token_ms"} {
+		if _, found := entry[field]; found {
+			t.Fatalf("消费汇总不应包含 %s", field)
+		}
+	}
+	call("GET", summary+dates+"&page=2&snapshot=wrong", nil, 409)
+	more := call("GET", summary+dates+"&page=2&snapshot="+report["snapshot"].(string), nil, 200)
+	if more["items"].([]any)[0].(map[string]any)["id"] != "7" {
+		t.Fatal("消费汇总翻页错误")
 	}
 	for _, kind := range []string{"sub2api", "newapi"} {
 		t.Run(kind, func(t *testing.T) {

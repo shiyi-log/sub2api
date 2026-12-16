@@ -9,7 +9,7 @@ import {
   BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator, DropdownMenu,
   DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Input, VbenButton,
 } from '@vben-core/shadcn-ui';
-import { Activity, ArrowRight, BookOpenText, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, ListOrdered, LogOut, Network, ServerCog } from '@vben-core/icons';
+import { Activity, ArrowRight, BookOpenText, Calculator, ChevronDown, CircleDollarSign, Cloud, KeyRound, Layers, ListOrdered, LogOut, Network, ServerCog } from '@vben-core/icons';
 import { api, RequestError, setSession, type Session } from './api';
 import Feedback from './components/Feedback.vue';
 import { useWork } from './workflow';
@@ -19,6 +19,7 @@ const menus = [
   { path: '/owned-sites', name: '自有站点', icon: Network },
   { path: '/groups', name: '分组与模型', icon: Layers },
   { path: '/keys', name: 'API Key', icon: KeyRound },
+  { path: '/consumption-summary', name: '消费汇总', icon: Calculator },
   { path: '/billing', name: '本地账单', icon: BookOpenText },
   { path: '/scores', name: '响应评分', icon: ListOrdered },
   { path: '/prices', name: '单次请求比价', icon: CircleDollarSign },
@@ -31,7 +32,7 @@ const title = computed(() => isExternalKeys.value ? '上游密钥' : menus.find(
 const activeMenu = computed(() => isExternalKeys.value ? '/external-sites' : route.path);
 const pageKey = computed(() => {
   if (isExternalKeys.value) return 'external-keys';
-  return route.name === 'billing' || route.name === 'scores' ? route.fullPath : route.path;
+  return route.name === 'consumption-summary' || route.name === 'billing' || route.name === 'scores' ? route.fullPath : route.path;
 });
 const isMobile = useMediaQuery('(max-width: 760px)');
 const collapsed = shallowRef(isMobile.value);
