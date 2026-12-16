@@ -193,12 +193,27 @@ func (s *Server) registerAccounts(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/accounts/{account}/sync", s.syncAccountRequest)
 
 	mux.HandleFunc("GET /api/v1/external-sites/accounts", externalSite.handler(s.listAccounts))
+	mux.HandleFunc("GET /api/v1/external-sites/{site}/login-requirements", externalSite.handler(s.loginRequirements))
 	mux.HandleFunc("POST /api/v1/external-sites/{site}/accounts", externalSite.handler(s.createAccount))
 	mux.HandleFunc("POST /api/v1/external-sites/{site}/accounts/totp", externalSite.handler(s.completeTOTP))
 	mux.HandleFunc("GET /api/v1/external-accounts/{account}", externalSite.handler(s.getAccount))
 	mux.HandleFunc("PUT /api/v1/external-accounts/{account}", externalSite.handler(s.updateAccount))
 	mux.HandleFunc("DELETE /api/v1/external-accounts/{account}", externalSite.handler(s.deleteAccount))
 	mux.HandleFunc("POST /api/v1/external-accounts/{account}/sync", externalSite.handler(s.syncAccountRequest))
+}
+
+func (s *Server) loginRequirements(w http.ResponseWriter, r *http.Request) {
+	_, client, err := s.requestSite(r)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	settings, err := client.LoginRequirements(r.Context())
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	reply(w, http.StatusOK, settings)
 }
 
 func (s *Server) listAccounts(w http.ResponseWriter, r *http.Request) {
