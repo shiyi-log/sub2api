@@ -1,11 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, shallowRef, watch } from 'vue';
+import { computed, reactive, shallowRef, watch } from 'vue';
 import { Calculator, Plus, RefreshCw } from '@vben-core/icons';
 import { api, segment } from '../api';
 import { type Account, type Group, type Site, localTime, tokens } from '../domain';
 import { useWork } from '../workflow';
 import Feedback from '../components/Feedback.vue';
 import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
+import { loadBills } from '../loadBills';
+import BillComparison from '../components/BillComparison.vue';
+import ReportQuery from '../components/ReportQuery.vue';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 
@@ -216,15 +219,26 @@ function chargeText(item: Estimate): string {
 }
 
 watch(search, () => { estimated.value = false; estimates.value = []; });
-onMounted(() => void run(load));
+const local = shallowRef(true);
+watch(local, value => {
+  if (!value) void run(load);
+});
 </script>
 
 <template>
-  <AdminPage title="单次请求比价" description="用相同的 Token 用量估算各站点的请求费用。">
+  <AdminPage title="单次请求比价" :description="local ? '选一笔本地账单，按相同用量比较各上游的预估费用。' : '用相同的 Token 用量估算各站点的请求费用。'">
     <template #actions>
-      <VbenButton class="gap-1.5" type="button" variant="outline" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</VbenButton>
-      <VbenButton class="gap-1.5" type="button" :disabled="!sites.length" @click="openQuote()"><Plus :size="17" /> 录入采购价</VbenButton>
+      <div class="button-group" role="group" aria-label="比价来源">
+        <VbenButton :variant="local ? 'default' : 'outline'" :aria-pressed="local" @click="local = true">本地账单</VbenButton>
+        <VbenButton :variant="local ? 'outline' : 'default'" :aria-pressed="!local" @click="local = false">报价估算</VbenButton>
+      </div>
+      <VbenButton v-if="!local" class="gap-1.5" type="button" variant="outline" :disabled="busy" @click="run(load)"><RefreshCw :size="15" /> 刷新</VbenButton>
+      <VbenButton v-if="!local" class="gap-1.5" type="button" :disabled="!sites.length" @click="openQuote()"><Plus :size="17" /> 录入采购价</VbenButton>
     </template>
+    <ReportQuery v-if="local" :load="loadBills" :initial-days="2" v-slot="{ statement, start, end }">
+      <BillComparison v-if="!statement.error" :rows="statement.rows" :start="start" :end="end" />
+    </ReportQuery>
+    <template v-else>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
     <Card class="section-card">
       <div class="section-heading"><h2>请求用量</h2></div>
@@ -315,5 +329,6 @@ onMounted(() => void run(load));
       <Feedback :error="error" />
       <div class="form-actions"><VbenButton type="button" variant="outline" @click="close">取消</VbenButton><VbenButton type="button" variant="destructive" :disabled="busy" @click="remove">移除</VbenButton></div>
     </PanelDialog>
+    </template>
   </AdminPage>
 </template>

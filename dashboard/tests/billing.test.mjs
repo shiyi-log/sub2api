@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { sumCosts } from '../src/billing.ts';
+import { billDetails, isProbeBill, probeLabel, sumCosts } from '../src/billing.ts';
 import { beijingDate, groupSamples, readStatement, sampleQuery } from '../src/requestSamples.ts';
 import { accountName, groupName } from '../src/reportDisplay.ts';
 import { experience, sortGroups } from '../src/scoring.ts';
@@ -10,6 +10,31 @@ const record = (id, fields = {}) => ({
   duration_ms: 4000, first_token_ms: 200, cost: '0.01', ...fields,
 });
 const page = (n, total, ids) => ({ snapshot: 'batch-1', page: n, page_size: 2, total, items: ids.map(id => record(id)) });
+
+test('按账单标记筛选空闲和固定补测，不根据站点、分组、账户名猜测', () => {
+  const idle = record(1, { probe_source: 'idle', probe_site: 'PP', probe_group: '25' });
+  const scheduled = record(2, { probe_source: 'scheduled', probe_site: 'wdlink', probe_group: '特色组', model: 'n' });
+  const regular = record(3, { account_name: '补测', probe_site: 'PP', probe_group: '25' });
+  const rows = [regular, idle, scheduled];
+  assert.deepEqual(rows.map(isProbeBill), [false, true, true]);
+  assert.deepEqual(rows.map(probeLabel), ['', '空闲补测 · PP · 外站分组 #25', '定时补测 · wdlink · 特色组']);
+  assert.deepEqual(billDetails(rows, '', 'probes', ''), [idle, scheduled]);
+  assert.deepEqual(billDetails(rows, 'n', 'probes', ''), [scheduled]);
+  assert.deepEqual(billDetails(rows, '', 'other', ''), [regular]);
+  assert.equal(probeLabel({ ...idle, probe_site: 'test@example.test', probe_group: 'sk-test' }), '空闲补测');
+});
+
+test('补测跳转精确定位账单，汇总跳转保留同组全部记录', () => {
+  const idle = record('9007199254740993', { probe_source: 'idle' });
+  const another = record('9007199254740992', { probe_source: 'idle' });
+  const regular = record(3);
+  const rows = [idle, another, regular, record(4, { group_id: '2' })];
+  assert.deepEqual(billDetails(rows, '', 'probes', idle.id), [idle]);
+  assert.deepEqual(billDetails(rows, '', 'probes', regular.id), []);
+  assert.deepEqual(billDetails(rows, '', 'probes', '0'), []);
+  assert.deepEqual(billDetails(rows, '', 'all', regular.id), [idle, another, regular]);
+  assert.deepEqual(billDetails(rows, '', 'all', ''), rows);
+});
 
 test('使用北京时间跨年，日期不依赖浏览器时区', () => {
   const now = Date.parse('2026-12-31T16:00:00Z');

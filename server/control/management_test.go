@@ -15,7 +15,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"sub2api-manager/server/remote"
 )
@@ -236,7 +235,9 @@ func TestManagementWorkflow(t *testing.T) {
 			if fixture.probes.Load() != count {
 				t.Fatal("默认不应发起推理")
 			}
-			call("PUT", schedule, config, 200)
+			// 未配置本机专属路由时，两个站点类型都不能退回到直连外站的定时调用。
+			call("PUT", schedule, config, 409)
+			call("PUT", schedule, map[string]any{"enabled": true, "idle_only": true, "interval_minutes": 120, "protocol": "openai_responses", "model": "gpt-6.3-astra"}, 409)
 			site["poll"] = false
 			call("PUT", "/api/v1/sites/"+siteID, site, 200)
 			call("PUT", schedule, config, 409)
@@ -246,63 +247,13 @@ func TestManagementWorkflow(t *testing.T) {
 			}
 			site["poll"] = true
 			call("PUT", "/api/v1/sites/"+siteID, site, 200)
-			releaseProbe := make(chan struct{})
-			if kind == "newapi" {
-				fixture.probeRelease.Store(&releaseProbe)
-			}
-			var wg sync.WaitGroup
-			for range 2 {
-				wg.Go(func() { manager.runScheduledProbes(ctx) })
-			}
-			if kind == "newapi" {
-				select {
-				case <-fixture.probeEntered:
-				case <-time.After(5 * time.Second):
-					t.Fatal("定时测速未到达模拟模型")
-				}
-			} else {
-				wg.Wait()
-				manager.runScheduledProbes(ctx)
-			}
 			disabled := call("PUT", schedule, map[string]bool{"enabled": false}, 200)
-			if disabled["probe_schedule"] != nil {
-				t.Fatal("停用定时任务失败")
-			}
-			close(releaseProbe)
-			wg.Wait()
-			if fixture.probes.Load() != count+1 {
-				t.Fatal("同一轮定时测速必须且只能调用一次")
-			}
-			fixture.probeRelease.Store(nil)
-			storedAfterDisable, err := store.Get(ctx, gatewayKeyKind, keyID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			storedKey, err := keyRecord(storedAfterDisable)
-			if err != nil || storedKey.ProbeSchedule != nil || (kind == "newapi" && storedKey.ProbedAt != nil) {
-				t.Fatalf("已停用任务仍覆盖测速结果：%+v，%v", storedKey, err)
-			}
-			if kind == "sub2api" && (storedKey.ProbeStatus != "ok" || storedKey.ProbeLatencyMS == nil ||
-				storedKey.ProbeSource != "scheduled" || storedKey.ProbedAt == nil || storedKey.ProbedModel != "gpt-6.3-astra") {
-				t.Fatal("未正确保存定时测速结果")
-			}
-			audits, err := store.List(ctx, "audit", siteID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			scheduledAudit := 0
-			for _, audit := range audits {
-				var entry auditEntry
-				if json.Unmarshal(audit.Data, &entry) == nil && entry.Action == "key.probe_scheduled" && entry.Resource == keyID {
-					scheduledAudit++
-				}
-			}
-			if scheduledAudit != 1 {
-				t.Fatalf("已发出的请求应恰好记录一次审计，实际 %d 条", scheduledAudit)
-			}
 			manager.runScheduledProbes(ctx)
+			if disabled["probe_schedule"] != nil || fixture.probes.Load() != count {
+				t.Fatal("停用定时任务后仍发起推理")
+			}
 			manual := call("POST", keyPath+"/probe", map[string]string{"model": "gpt-6.3-astra", "protocol": "openai_responses"}, 200)
-			if manual["probe_source"] != "manual" || manual["probe_latency_ms"] == nil || fixture.probes.Load() != count+2 {
+			if manual["probe_source"] != "manual" || manual["probe_latency_ms"] == nil || fixture.probes.Load() != count+1 {
 				t.Fatal("手动测速结果错误")
 			}
 			link := call("POST", keyPath+"/cc-switch", map[string]string{"app": "codex", "model": "gpt-6.3-astra", "protocol": "openai_responses"}, 200)
@@ -332,14 +283,12 @@ type relayFixture struct {
 	bills, probes atomic.Int32
 
 	directoryFailure atomic.Bool
-	probeRelease     atomic.Pointer[chan struct{}]
-	probeEntered     chan struct{}
 	key, token       string
 }
 
 func newRelayFixture(t *testing.T) *relayFixture {
 	t.Helper()
-	f := &relayFixture{key: "sk-fixture-model-secret", token: "fixture-user-session-secret", probeEntered: make(chan struct{}, 1)}
+	f := &relayFixture{key: "sk-fixture-model-secret", token: "fixture-user-session-secret"}
 	var mu sync.Mutex
 	stored := map[string]map[string]any{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,20 +340,6 @@ func newRelayFixture(t *testing.T) *relayFixture {
 				return
 			}
 			f.probes.Add(1)
-			if release := f.probeRelease.Load(); release != nil {
-				select {
-				case f.probeEntered <- struct{}{}:
-				default:
-				}
-				select {
-				case <-*release:
-				case <-r.Context().Done():
-					return
-				case <-time.After(8 * time.Second):
-					t.Error("等待关闭定时任务超时")
-					return
-				}
-			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"output": []any{"ok"}})
 		case "/v1/models":
 			if r.Header.Get("Authorization") != "Bearer "+f.key {

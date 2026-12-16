@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"net/http"
 	"net/url"
@@ -593,6 +594,12 @@ func (s *Server) detachBinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if binding.Status != "bound" {
 			return issue(409, "binding_needs_review", "请先核对远端创建结果")
+		}
+		if _, e := s.store.GetByKey(ctx, probeRouteKind, binding.SiteID, binding.KeyID); !errors.Is(e, ErrNotFound) {
+			if e != nil {
+				return e
+			}
+			return issue(409, "probe_route_in_use", "请先关闭定时任务并移除本机补测路由")
 		}
 		if err := s.store.Delete(ctx, bindingKind, id, row.Version); err != nil {
 			return err

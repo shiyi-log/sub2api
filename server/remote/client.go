@@ -359,7 +359,7 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
-	classifyTimeout := c.kind == KindGateway || endpoint == "/api/v1/auth/login"
+	classifyTimeout := c.kind == KindGateway || endpoint == "/api/v1/auth/login" || probeMarker.MatchString(request.UserAgent())
 	resp, err := c.http.Do(request)
 	if err != nil {
 		if classifyTimeout && isTimeout(err) {

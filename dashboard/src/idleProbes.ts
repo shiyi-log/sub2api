@@ -1,4 +1,28 @@
-export type IdleProbe = {
+import { beijingDate } from './requestSamples.ts';
+
+export type ProbeBill = {
+  probe_bill_id?: string;
+  probe_bill_at?: string;
+  probe_bill_cost?: string;
+  probe_account_id?: string;
+};
+
+// 账单登记可能跨过北京时间零点，跳转日期只能取自账单。
+export function probeBillQuery(row: ProbeBill) {
+  const record = row.probe_bill_id;
+  const at = Date.parse(row.probe_bill_at ?? '');
+  if (!record || !/^[1-9]\d*$/.test(record) || !Number.isFinite(at)) return;
+  const date = beijingDate(0, at);
+  return { start: date, end: date, record, probe: '1' };
+}
+
+export const idleLabels: Record<string, string> = {
+  active: '近期有调用', paused: '暂停补测', unavailable: '状态待核对', running: '补测中', waiting: '等待空闲',
+  billing_pending: '只核账，不重发', billing_mismatch: '账单不符，请核对', inference_unconfirmed: '账单已记，响应待确认',
+  route_unavailable: '请检查本机专用路由', billing_unavailable: '无法读取本地账单',
+};
+
+export type IdleProbe = ProbeBill & {
   id: string;
   name: string;
   site: string;
@@ -16,8 +40,8 @@ export type IdleProbe = {
 // 短请求只有完整响应耗时，单独比较，不代替真实调用的首 Token 耗时。
 export function idleCandidates(rows: IdleProbe[], model: string, target: number, price: number, speed: number) {
   return rows.filter(row => !model || row.model === model).map(row => {
-    const valid = row.result === 'ok' && row.latency != null && row.latency >= 0
-      && row.ratio != null && row.ratio >= 0 && !['paused', 'unavailable', 'running'].includes(row.status);
+    const valid = row.result === 'ok' && !!probeBillQuery(row) && row.latency != null && row.latency >= 0
+      && row.ratio != null && row.ratio >= 0 && ['ok', 'active', 'waiting'].includes(row.status);
     const score = valid
       ? Math.round(speed / (1 + row.latency! / (1000 * target)) + (100 - speed) / (1 + row.ratio! / price))
       : null;
@@ -35,6 +59,7 @@ export type IdleKey = {
   protocol?: string;
   models?: string[];
   probe_schedule?: unknown;
+  probe_route_ready?: boolean;
   directory_status?: string;
   directory_synced_at?: string;
   enabled: boolean;
@@ -45,7 +70,7 @@ export type IdleKey = {
 
 export function eligibleIdleKey(key: IdleKey, now: number) {
   const age = now - Date.parse(key.directory_synced_at ?? '');
-  return !key.probe_schedule && key.enabled && key.stored_secret &&
+  return key.probe_route_ready === true && !key.probe_schedule && key.enabled && key.stored_secret &&
     ['active', 'imported'].includes(key.status) && (!key.expires_at || Date.parse(key.expires_at) > now) &&
     key.directory_status === 'ok' && age >= 0 && age <= 86_400_000 && !!key.models?.length && !!key.protocol;
 }

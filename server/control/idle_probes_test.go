@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,41 +68,152 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	if err = st.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
+	const (
+		normal = iota
+		forbidden
+		recent
+		paused
+		sharedGroup
+		overBudget
+		missingUsage
+		delayed
+		wrongAccount
+		failed
+		billedError
+		inFlight
+	)
+	const model = "gpt-6.3-astra"
+	const localToken = "local-fixture-token"
 	var calls, mode atomic.Int32
+	type usage struct {
+		id     int32
+		at     time.Time
+		marker string
+	}
+	var latest atomic.Pointer[usage]
+	entered, release := make(chan struct{}, 1), make(chan struct{})
 	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer fixture" || r.Method != "POST" {
-			t.Error("补测请求不匹配")
-		}
-		var payload struct {
-			Limit int    `json:"max_completion_tokens"`
-			Model string `json:"model"`
-		}
-		if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Limit != 16 || payload.Model != "gpt-6.3-astra" {
-			t.Error("请求超出指定范围")
-		}
-		calls.Add(1)
-		if mode.Load() == 4 {
-			w.WriteHeader(503)
-			return
-		}
-		w.Write([]byte(`{"choices":[{}]}`))
+		t.Error("定时任务不得向外站直接发送推理或查询账单")
+		w.WriteHeader(403)
 	}))
 	defer gate.Close()
 	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/admin/accounts/7" || r.Method != "GET" || r.Header.Get("X-Api-Key") != "test-admin" {
-			t.Error("本机账户检查错误")
+		state := mode.Load()
+		if r.Method == "POST" && r.URL.Path == "/v1/chat/completions" {
+			if r.Header.Get("Authorization") != "Bearer "+localToken || r.Header.Get("X-Api-Key") != "" {
+				t.Error("推理只能使用补测专用下游密钥")
+			}
+			var payload struct {
+				Limit int    `json:"max_completion_tokens"`
+				Model string `json:"model"`
+			}
+			if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Limit != 16 || payload.Model != model {
+				t.Error("请求超出指定范围")
+			}
+			if prev := latest.Load(); !strings.HasPrefix(r.UserAgent(), "sub2api-manager-probe/") || prev != nil && r.UserAgent() == prev.marker {
+				t.Error("每次补测都应使用独立的核账标识")
+			}
+			id := 100 + calls.Add(1)
+			if state == billedError {
+				latest.Store(&usage{id: id, at: time.Now().UTC(), marker: r.UserAgent()})
+				w.WriteHeader(502)
+				return
+			}
+			if state == failed {
+				w.WriteHeader(503)
+				return
+			}
+			if state == inFlight {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+				case <-time.After(8 * time.Second):
+					t.Error("关闭计划不应等待模型响应")
+				}
+			}
+			latest.Store(&usage{id: id, at: time.Now().UTC(), marker: r.UserAgent()})
+			reply(w, 200, map[string]any{"choices": []any{map[string]any{}}})
+			return
 		}
-		if mode.Load() == 1 {
+		if r.Method != "GET" || r.Header.Get("X-Api-Key") != "test-admin" || r.Header.Get("Authorization") != "" {
+			t.Error("读取原站配置和账单只能使用管理凭证")
 			w.WriteHeader(403)
 			return
 		}
-		used := time.Now().Add(-3 * time.Hour)
-		if mode.Load() == 2 {
-			used = time.Now().Add(-30 * time.Minute)
+		data := func(v any) { reply(w, 200, map[string]any{"code": 0, "data": v}) }
+		switch r.URL.Path {
+		case "/api/v1/admin/accounts/7":
+			if state == forbidden {
+				w.WriteHeader(403)
+				return
+			}
+			used := time.Now().Add(-3 * time.Hour)
+			if state == recent {
+				used = time.Now().Add(-30 * time.Minute)
+			}
+			data(map[string]any{
+				"id": 7, "status": "active", "schedulable": state != paused, "last_used_at": used,
+				"type": "apikey", "platform": "openai", "group_ids": []int{3, 41},
+			})
+		case "/api/v1/admin/groups/41":
+			count := 1
+			if state == sharedGroup {
+				count++
+			}
+			data(map[string]any{
+				"id": 41, "platform": "openai", "status": "active", "is_exclusive": true, "account_count": count,
+				"rate_multiplier": 1, "subscription_type": "standard", "fallback_group_id": nil, "fallback_group_id_on_invalid_request": nil,
+			})
+		case "/api/v1/admin/groups/41/api-keys":
+			limit := 0.05
+			if state == overBudget {
+				limit = 0.06
+			}
+			data(map[string]any{"total": 1, "items": []any{map[string]any{
+				"id": 90, "group_id": 41, "status": "active", "key": localToken, "rate_limit_1d": limit,
+			}}})
+		case "/api/v1/admin/usage":
+			if state == missingUsage {
+				w.WriteHeader(403)
+				return
+			}
+			if id := r.URL.Query().Get("api_key_id"); id != "" && id != "90" {
+				t.Error("核账应按本机下游密钥筛选")
+			}
+			items := []any{}
+			if row := latest.Load(); row != nil {
+				ua := row.marker
+				account := 7
+				if state == wrongAccount {
+					account = 8
+				}
+				if state == delayed {
+					// 已有同模型、同账号、同密钥的另一条账单，不能错认成这次补测。
+					ua = "sub2api-manager-probe/" + strings.Repeat("a", 32)
+				}
+				items = append(items, map[string]any{
+					"id": row.id, "model": model, "account_id": account, "group_id": 41,
+					"api_key_id": 90, "user_agent": ua, "created_at": row.at, "billing_type": 0,
+					"actual_cost": 0.00012, "input_tokens": 6, "output_tokens": 2, "duration_ms": 400,
+				})
+			}
+			data(map[string]any{"items": items, "total": len(items)})
+		default:
+			t.Errorf("未知管理请求 %s", r.URL.Path)
+			w.WriteHeader(404)
 		}
-		reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"id": 7, "status": "active", "schedulable": mode.Load() != 3, "last_used_at": used}})
 	}))
 	defer panel.Close()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
 	s := New(st, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	s.SetLocalBillingURL(panel.URL)
 	insert := func(rec Record) Record {
@@ -113,20 +225,34 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	}
 	site := insert(Record{Kind: "site", Key: "sub2api:" + panel.URL, Data: jsonData(Site{Name: "local", BaseURL: panel.URL, Owned: true, Kind: "sub2api", Poll: true}), Secret: jsonData(remote.Auth{Token: "test-admin", AdminKey: true})})
 	now := time.Now().UTC()
-	k := insert(Record{Kind: gatewayKeyKind, Data: jsonData(GatewayKey{DirectoryStatus: "ok", DirectorySyncedAt: &now, Models: []string{"gpt-6.3-astra"}, Protocol: "openai_chat", Endpoint: gate.URL, Enabled: true, Status: "imported", Name: "key"}), Secret: []byte("fixture")})
-	insert(Record{Kind: bindingKind, Scope: site.ID, Data: jsonData(bindingDTO{KeyID: k.ID, AccountID: "7", Status: "bound"})})
+	k := insert(Record{Kind: gatewayKeyKind, Data: jsonData(GatewayKey{GroupID: "25", DirectoryStatus: "ok", DirectorySyncedAt: &now, Models: []string{model}, Protocol: "openai_chat", Endpoint: gate.URL, Enabled: true, Status: "imported", Name: "key"}), Secret: []byte("fixture")})
+	insert(Record{Kind: bindingKind, Scope: site.ID, Data: jsonData(bindingDTO{KeyID: k.ID, AccountID: "7", Protocol: "openai_chat", Status: "bound"})})
 	if _, err = db.Exec("UPDATE manager_records SET created_at=now()-interval '4 hours' WHERE id=$1", k.ID); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
 	s.registerKeys(mux)
-	set := func(interval int, want int) {
+	path := "/api/v1/keys/" + k.ID
+	put := func(endpoint string, body any, want int) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/keys/"+k.ID+"/probe-schedule", bytes.NewReader(jsonData(map[string]any{"enabled": interval > 0, "idle_only": true, "model": "gpt-6.3-astra", "protocol": "openai_chat", "interval_minutes": interval}))))
-		if w.Code != want {
-			t.Fatalf("配置返回 %d 预期 %d", w.Code, want)
+		mux.ServeHTTP(w, httptest.NewRequest("PUT", path+endpoint, bytes.NewReader(jsonData(body))))
+		if w.Code != want || bytes.Contains(w.Body.Bytes(), []byte(localToken)) {
+			t.Fatalf("%s 返回 %d 预期 %d，响应不得包含本机密钥", endpoint, w.Code, want)
 		}
+	}
+	set := func(interval int, idle bool, want int) {
+		t.Helper()
+		put("/probe-schedule", map[string]any{
+			"enabled": interval > 0, "idle_only": idle, "model": model, "protocol": "openai_chat", "interval_minutes": interval,
+		}, want)
+	}
+	batch := func(name string, want int) {
+		t.Helper()
+		put("/probe-schedule", map[string]any{
+			"enabled": true, "idle_only": true, "model": name, "protocol": "openai_chat",
+			"interval_minutes": 120, "only_if_unset": true, "expected_group": "25",
+		}, want)
 	}
 	read := func() GatewayKey {
 		rec, err := st.Get(ctx, gatewayKeyKind, k.ID)
@@ -139,56 +265,176 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		}
 		return result
 	}
-	set(60, 400)
-	batch := func(model string, want int) {
+	// 推进到下一次到期时间，避免依赖实际时钟或在测试中等待两个小时。
+	due := func() {
 		t.Helper()
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("PUT", "/api/v1/keys/"+k.ID+"/probe-schedule", bytes.NewReader(jsonData(map[string]any{"enabled": true, "idle_only": true, "model": model, "protocol": "openai_chat", "interval_minutes": 120, "only_if_unset": true}))))
-		if w.Code != want {
-			t.Fatalf("批量设置返回 %d 预期 %d", w.Code, want)
+		_, err := db.Exec("UPDATE manager_records SET data=data-'probe_started_at'-'probed_at'-'idle_next_at' WHERE id=$1", k.ID)
+		if err != nil {
+			t.Fatal(err)
 		}
 	}
+	set(60, true, 400)
+	set(120, true, 409)
+	route := map[string]any{"account_id": 7, "api_key_id": 90, "group_id": 41, "token": "another-key"}
+	put("/probe-route", route, 409)
+	route["token"] = localToken
+	put("/probe-route", route, 200)
 	batch("unknown", 409)
-	batch("gpt-6.3-astra", 200)
-	batch("gpt-6.3-astra", 409)
-	set(0, 200)
-	for n, expected := range []string{"unavailable", "active", "paused"} {
-		mode.Store(int32(n + 1))
-		set(120, 200)
+	batch(model, 200)
+	batch(model, 409)
+	put("/probe-route", route, 409)
+	set(0, true, 200)
+	for _, tc := range []struct {
+		state int32
+		want  string
+	}{
+		{forbidden, "route_unavailable"}, {recent, "active"}, {paused, "paused"},
+		{sharedGroup, "route_unavailable"}, {overBudget, "route_unavailable"}, {missingUsage, "billing_unavailable"},
+	} {
+		set(120, true, 200)
+		mode.Store(tc.state)
 		s.runScheduledProbes(ctx)
-		if calls.Load() != 0 || read().IdleStatus != expected || read().IdleNextAt == nil {
-			t.Fatalf("应跳过 %s", expected)
+		got := read()
+		if calls.Load() != 0 || got.IdleStatus != tc.want || got.IdleNextAt == nil {
+			t.Fatalf("应跳过 %s，得到 %s，发出 %d 次请求", tc.want, got.IdleStatus, calls.Load())
 		}
+		mode.Store(normal)
+		set(0, true, 200)
 	}
-	mode.Store(0)
-	set(120, 200)
+	set(120, true, 200)
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() { s.runScheduledProbes(ctx) })
 	}
 	wg.Wait()
 	s.runScheduledProbes(ctx)
-	if calls.Load() != 1 || read().ProbeSource != "idle" || read().ProbeStatus != "ok" {
-		t.Fatal("同一窗口应仅测一次")
+	got := read()
+	if calls.Load() != 1 || got.ProbeSource != "idle" || got.ProbeStatus != "ok" || got.ProbeBillID != "101" ||
+		got.ProbeBillCost != "0.00012" || got.ProbeAccountID != "7" || got.ProbeBillAt == nil {
+		t.Fatalf("同一窗口应只测一次并核对账单，调用 %d 次，状态 %s，账单 %s", calls.Load(), got.ProbeStatus, got.ProbeBillID)
 	}
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest("GET", "/api/v1/idle-probes", nil))
 	var items []idleProbeResult
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &items) != nil || len(items) != 1 || items[0].Latency == nil || bytes.Contains(w.Body.Bytes(), []byte("fixture")) {
-		t.Fatal("补测结果错误")
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &items) != nil || len(items) != 1 || items[0].Latency == nil ||
+		!bytes.Contains(w.Body.Bytes(), []byte(`"probe_bill_id":"101"`)) || bytes.Contains(w.Body.Bytes(), []byte("fixture")) {
+		t.Fatal("补测结果应展示账单并隐藏密钥")
 	}
-	mode.Store(4)
-	_, err = st.db.Exec("UPDATE manager_records SET data=data-'probe_started_at'-'probed_at'-'idle_next_at' WHERE id=$1", k.ID)
+	page, err := s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))
+	if err != nil || len(page.Items) != 1 || page.Items[0].ProbeSource != "idle" || page.Items[0].ProbeGroup != "25" {
+		t.Fatalf("本地账单未标出补测分组：%v", err)
+	}
+	scores, err := s.recentScores(ctx)
+	if err != nil || len(scores.Items) != 1 || scores.Items[0].AccountID != "7" {
+		t.Fatal("已核账补测应按真实上游记录进入评分样本")
+	}
+
+	// 并发调度时关闭固定计划，已发送的请求必须留有审计，返回结果不能覆盖后续配置。
+	set(0, true, 200)
+	due()
+	set(60, false, 200)
+	mode.Store(inFlight)
+	for range 2 {
+		wg.Go(func() { s.runScheduledProbes(ctx) })
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("定时测速未到达模拟网关")
+	}
+	set(0, false, 200)
+	close(release)
+	wg.Wait()
+	if calls.Load() != 2 || read().ProbeSchedule != nil || read().ProbeSource == "scheduled" {
+		t.Fatal("固定任务重复调用或已关闭的任务覆盖了原结果")
+	}
+	audits, err := st.List(ctx, "audit", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.runScheduledProbes(ctx)
-	s.runScheduledProbes(ctx)
-	if calls.Load() != 2 || read().ProbeStatus == "ok" {
-		t.Fatal("失败后应等待下个窗口")
+	scheduledAudit := 0
+	for _, audit := range audits {
+		var entry auditEntry
+		if json.Unmarshal(audit.Data, &entry) == nil && entry.Action == "key.probe_scheduled" && entry.Resource == k.ID {
+			scheduledAudit++
+		}
 	}
-	set(0, 200)
+	if scheduledAudit != 1 {
+		t.Fatalf("已发出的请求应恰好记录一次审计，实际 %d 条", scheduledAudit)
+	}
+
+	due()
+	mode.Store(normal)
+	set(60, false, 200)
+	mode.Store(delayed)
+	s.runScheduledProbes(ctx)
+	if got := read(); calls.Load() != 3 || got.ProbeStatus != "billing_pending" || got.ProbeBillID != "" {
+		t.Fatalf("不同调用的账单不能作为本次补测凭据，当前状态 %s", got.ProbeStatus)
+	}
+	// 模拟已发请求后进程重启，数据仍是上次手动验证的来源。
+	if _, err = db.Exec(`UPDATE manager_records SET data=(data-'probed_at'-'probed_model'-'probed_protocol')||'{"probe_source":"manual"}'::jsonb WHERE id=$1`, k.ID); err != nil {
+		t.Fatal(err)
+	}
+	mode.Store(normal)
+	s.runScheduledProbes(ctx)
+	if got := read(); got.ProbedAt == nil || got.ProbedModel != model || got.ProbedProtocol != "openai_chat" || calls.Load() != 3 || got.ProbeStatus != "ok" || got.ProbeSource != "scheduled" || got.ProbeBillID != "103" {
+		t.Fatalf("延迟出账只能重新查账，当前状态 %s，调用 %d 次", got.ProbeStatus, calls.Load())
+	}
+
+	due()
+	mode.Store(wrongAccount)
+	s.runScheduledProbes(ctx)
+	if got := read(); calls.Load() != 4 || got.ProbeStatus != "billing_mismatch" || got.ProbeBillID != "" {
+		t.Fatalf("命中其他上游的账单不能记为成功，当前状态 %s", got.ProbeStatus)
+	}
+	if scores, e := s.recentScores(ctx); e != nil {
+		t.Fatal("不能读取账单评分样本")
+	} else {
+		for _, sample := range scores.Items {
+			if sample.AccountID == "8" {
+				t.Fatal("错配补测不得进入业务调度")
+			}
+		}
+	}
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("POST", path+"/probe", bytes.NewReader(jsonData(map[string]string{"protocol": "openai_chat", "model": model}))))
+	if w.Code != 409 {
+		t.Fatal("账单不符时必须在发起手动直连前阻止重复付费")
+	}
+	mode.Store(normal)
+	set(0, false, 200)
+	due()
+	set(120, true, 200)
+	mode.Store(failed)
+	s.runScheduledProbes(ctx)
+	s.runScheduledProbes(ctx)
+	if calls.Load() != 5 || read().ProbeStatus == "ok" || read().ProbeBillID != "" {
+		t.Fatal("失败后应等待下个窗口，不能展示历史账单")
+	}
+	set(0, true, 200)
 	if read().ProbeSchedule != nil || read().IdleNextAt != nil {
 		t.Fatal("关闭后未清除任务")
+	}
+	due()
+	set(60, false, 200)
+	mode.Store(billedError)
+	s.runScheduledProbes(ctx)
+	got = read()
+	if got.ProbeStatus == "ok" || got.ProbeBillID == "" {
+		t.Fatal("失败响应的真实账单应保留，但不能显示为成功")
+	}
+	bills, e := s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))
+	if e != nil || len(bills.Items) != 1 || bills.Items[0].ProbeSource != "scheduled" ||
+		!bills.Items[0].ProbeAttempt || bills.Items[0].ProbeMatched {
+		t.Fatal("失败响应的真实账单仍应标记为补测以供核查")
+	}
+	scores, e = s.recentScores(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, sample := range scores.Items {
+		if sample.AccountID == "7" {
+			t.Fatal("失败响应不应进入评分")
+		}
 	}
 }
