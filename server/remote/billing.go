@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -29,6 +30,7 @@ type BillingPage struct {
 
 // 只返回对账和统计所需的字段。金额保留十进制原值，不将额度换算成现金。
 type BillingItem struct {
+	UpstreamRatio    *float64  `json:"-"`
 	AccountID        string    `json:"account_id,omitempty"`
 	AccountName      string    `json:"account_name,omitempty"`
 	APIKeyID         string    `json:"api_key_id,omitempty"`
@@ -116,6 +118,21 @@ func decimalCost(n json.Number) (string, bool) {
 	return s, ok && exact.Cmp(v) == 0
 }
 
+// 上游统计费用与同一次请求的标准费用之比，避免长输出与缓存用量直接影响价格分。
+func upstreamRatio(total, stats, multiplier *float64) *float64 {
+	if total == nil || *total <= 0 || multiplier == nil || *multiplier < 0 || stats != nil && *stats < 0 {
+		return nil
+	}
+	ratio := *multiplier
+	if stats != nil {
+		ratio *= *stats / *total
+	}
+	if ratio < 0 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return nil
+	}
+	return &ratio
+}
+
 func subBill(raw json.RawMessage) (BillingItem, error) {
 	var row struct {
 		AccountID int64 `json:"account_id"`
@@ -127,20 +144,23 @@ func subBill(raw json.RawMessage) (BillingItem, error) {
 		Group struct {
 			Name string `json:"name"`
 		} `json:"group"`
-		ID               int64       `json:"id"`
-		CreatedAt        time.Time   `json:"created_at"`
-		GroupID          *int64      `json:"group_id"`
-		Model            string      `json:"model"`
-		ResponseModel    string      `json:"response_model"`
-		InputTokens      int64       `json:"input_tokens"`
-		OutputTokens     int64       `json:"output_tokens"`
-		CacheReadTokens  *int64      `json:"cache_read_tokens"`
-		CacheWriteTokens *int64      `json:"cache_creation_tokens"`
-		DurationMS       *int64      `json:"duration_ms"`
-		FirstTokenMS     *int64      `json:"first_token_ms"`
-		RateMultiplier   *float64    `json:"rate_multiplier"`
-		BillingType      *int        `json:"billing_type"`
-		ActualCost       json.Number `json:"actual_cost"`
+		ID                int64       `json:"id"`
+		CreatedAt         time.Time   `json:"created_at"`
+		GroupID           *int64      `json:"group_id"`
+		Model             string      `json:"model"`
+		ResponseModel     string      `json:"response_model"`
+		InputTokens       int64       `json:"input_tokens"`
+		OutputTokens      int64       `json:"output_tokens"`
+		CacheReadTokens   *int64      `json:"cache_read_tokens"`
+		CacheWriteTokens  *int64      `json:"cache_creation_tokens"`
+		DurationMS        *int64      `json:"duration_ms"`
+		FirstTokenMS      *int64      `json:"first_token_ms"`
+		RateMultiplier    *float64    `json:"rate_multiplier"`
+		BillingType       *int        `json:"billing_type"`
+		TotalCost         *float64    `json:"total_cost"`
+		AccountStatsCost  *float64    `json:"account_stats_cost"`
+		AccountMultiplier *float64    `json:"account_rate_multiplier"`
+		ActualCost        json.Number `json:"actual_cost"`
 	}
 	if json.Unmarshal(raw, &row) != nil || row.ID <= 0 || row.CreatedAt.IsZero() ||
 		row.CacheReadTokens != nil && *row.CacheReadTokens < 0 ||
@@ -161,7 +181,8 @@ func subBill(raw json.RawMessage) (BillingItem, error) {
 		}
 	}
 	item := BillingItem{
-		ID: strconv.FormatInt(row.ID, 10), CreatedAt: row.CreatedAt, Model: row.Model, ResponseModel: row.ResponseModel,
+		UpstreamRatio: upstreamRatio(row.TotalCost, row.AccountStatsCost, row.AccountMultiplier),
+		ID:            strconv.FormatInt(row.ID, 10), CreatedAt: row.CreatedAt, Model: row.Model, ResponseModel: row.ResponseModel,
 		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheReadTokens: row.CacheReadTokens,
 		CacheWriteTokens: row.CacheWriteTokens, DurationMS: row.DurationMS, FirstTokenMS: row.FirstTokenMS,
 		RateMultiplier: row.RateMultiplier, Unit: unit, Cost: cost,

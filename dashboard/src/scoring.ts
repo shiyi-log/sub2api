@@ -29,3 +29,68 @@ export function sortGroups<T extends { first: RequestSample; rows: RequestSample
     || a.first.model.localeCompare(b.first.model) || (b.stats.score ?? -1) - (a.stats.score ?? -1)
     || b.rows.length - a.rows.length);
 }
+
+export type LiveSample = RequestSample & { created_at: string; upstream_ratio: number | null };
+export type LivePage = { items: LiveSample[]; read_at: string; truncated: boolean };
+export const sampleLimit = 20;
+export const halfLife = 5;
+export const windowMs = 3_600_000;
+
+export function recentSamples(items: LiveSample[], now: number) {
+  const seen = new Set<string>();
+  return items.filter(row => {
+    const age = now - Date.parse(row.created_at);
+    return row.model && (row.account_id || row.account_name) && age >= 0 && age <= windowMs;
+  }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
+    || b.id.length - a.id.length || b.id.localeCompare(a.id)).filter(row => {
+    if (seen.has(row.id)) return false;
+    seen.add(row.id);
+    return true;
+  });
+}
+
+// 先截取最新调用，再检查数据完整性，避免较早的有效记录补位。
+export function scoreRoutes(items: LiveSample[], metric: Metric, targetSeconds: number, priceTarget: number,
+  speedWeight: number, scope: 'account' | 'group' = 'group') {
+  const buckets = new Map<string, LiveSample[]>();
+  for (const row of items) {
+    const key = JSON.stringify([row.model, row.account_id || null, row.account_id ? null : row.account_name,
+      ...(scope === 'group' ? [row.group_id || null, row.group_id ? null : row.group_name, row.unit] : [])]);
+    const group = buckets.get(key);
+    if (!group) buckets.set(key, [row]);
+    else if (group.length < sampleLimit) group.push(row);
+  }
+
+  const groups = [...buckets].map(([key, rows]) => {
+    const first = rows[0]!;
+    let speed = 0, speedMass = 0, price = 0, priceMass = 0, ratio = 0, paired = 0, priced = 0;
+    const stats = experience(rows, metric, targetSeconds, false);
+    for (const [index, row] of rows.entries()) {
+      const ms = row[metric];
+      const cost = row.upstream_ratio;
+      const weight = 2 ** (-index / halfLife);
+      const timed = ms !== null && Number.isFinite(ms) && ms > 0;
+      const known = cost !== null && Number.isFinite(cost) && cost >= 0;
+      if (timed) {
+        speed += weight * 100 / (1 + ms / (targetSeconds * 1000));
+        speedMass += weight;
+      }
+      if (known) {
+        price += weight * 100 / (1 + cost / priceTarget);
+        ratio += weight * cost;
+        priceMass += weight;
+        priced++;
+      }
+      if (timed && known) paired++;
+    }
+    const speedScore = speedMass && targetSeconds > 0 ? Math.round(speed / speedMass) : null;
+    const priceScore = priceMass && priceTarget > 0 ? Math.round(price / priceMass) : null;
+    const score = paired >= minimumSamples && speedScore !== null && priceScore !== null
+      ? Math.round((speedScore * speedWeight + priceScore * (100 - speedWeight)) / 100) : null;
+    return {
+      key, rows, first, stats: { ...stats, score }, speedScore, priceScore, paired, priced,
+      ratio: priceMass ? ratio / priceMass : null,
+    };
+  });
+  return sortGroups(groups);
+}
