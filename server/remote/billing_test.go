@@ -81,3 +81,23 @@ func TestBillingBoundaries(t *testing.T) {
 	_, err = c.Billing(context.Background(), Auth{}, q)
 	checkKind(t, err, "unsupported")
 }
+
+func TestScorePriceRatio(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		want   float64
+	}{
+		{`"total_cost":2,"account_rate_multiplier":0.1`, 0.1},
+		{`"total_cost":20,"account_rate_multiplier":0.1`, 0.1},
+		{`"total_cost":2,"account_rate_multiplier":0.1,"account_stats_cost":1`, 0.05},
+		{`"total_cost":2,"account_rate_multiplier":0`, 0},
+		{`"total_cost":2`, -1},
+		{`"total_cost":0,"account_rate_multiplier":0.5`, -1},
+		{`"total_cost":2,"account_rate_multiplier":0.1,"account_stats_cost":-2`, -1},
+	} {
+		row, err := subBill([]byte(`{"id":1,"created_at":"2026-01-01T00:00:00Z","actual_cost":6,"rate_multiplier":3,` + tc.fields + `}`))
+		if err != nil || tc.want < 0 && row.UpstreamRatio != nil || tc.want >= 0 && (row.UpstreamRatio == nil || *row.UpstreamRatio != tc.want) {
+			t.Fatalf("相对价格不正确 %s", tc.fields)
+		}
+	}
+}
