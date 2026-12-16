@@ -9,57 +9,14 @@ import { Card, Input, VbenButton } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import PanelDialog from '../components/PanelDialog.vue';
 import IdleProbeBatch from '../components/IdleProbeBatch.vue';
-import { afterScheduleSave, eligibleIdleKey, idleLabels, type ProbeBill } from '../idleProbes';
-import ProbeScheduleForm, { intervalLabel, type ProbeSchedule, type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
+import { afterScheduleSave, eligibleIdleKey } from '../idleProbes';
+import KeyTable, { type GatewayKey } from '../components/KeyTable.vue';
 import ProbeRouteForm from '../components/ProbeRouteForm.vue';
-import ProbeOutcome from '../components/ProbeOutcome.vue';
 import { manualProbeBlocked } from '../probeRoute';
-import StatusTag from '../components/StatusTag.vue';
+import ProbeScheduleForm, { type ProbeScheduleInput } from '../components/ProbeScheduleForm.vue';
 import { dateTimeField, localTime, protocolForPlatform, protocols, siteKinds, type Account, type Site } from '../domain';
 import { useWork } from '../workflow';
 
-type GatewayKey = ProbeBill & {
-  probe_route_ready?: boolean;
-  probe_route_configured?: boolean;
-  id: string;
-  account_id?: string;
-  site_id?: string;
-  remote_id?: string;
-  name: string;
-  group_id?: string;
-  status: string;
-  enabled: boolean;
-  expires_at?: string;
-  quota?: number;
-  used_quota?: number;
-  quota_unit?: string;
-  unlimited: boolean;
-  key_hint?: string;
-  endpoint: string;
-  protocol?: string;
-  model?: string;
-  app?: string;
-  models?: string[];
-  checked_at?: string;
-  directory_synced_at?: string;
-  directory_latency_ms?: number;
-  probe_latency_ms?: number;
-  probe_source?: 'manual' | 'scheduled' | 'idle';
-  idle_status?: string;
-  idle_next_at?: string;
-  probed_protocol?: string;
-  probe_started_at?: string;
-  probe_attempt_id?: string;
-  probe_schedule?: ProbeSchedule;
-  stored_secret: boolean;
-  probe_status?: string;
-  probed_model?: string;
-  probed_at?: string;
-  directory_status?: string;
-  metadata_status?: string;
-  metadata_at?: string;
-  available_secret: boolean;
-};
 
 type KeyOperation = {
   id: string;
@@ -177,6 +134,14 @@ const filteredKeys = computed(() => {
     && (!name || [key.name, key.remote_id, key.endpoint].some((value) => value?.toLocaleLowerCase().includes(name))),
   );
 });
+const tableRows = computed(() => filteredKeys.value.map(key => ({
+  key,
+  site: displaySite(key),
+  group: displayGroup(key),
+  syncPaused: !key.enabled || (!!key.site_id && !siteMap.value.get(key.site_id)?.poll),
+  scheduledModel: resolved.value[key.id],
+  scheduleBlock: key.probe_schedule ? scheduleBlock(key) : '',
+})));
 const canClearGroup = computed(() => dialog.value !== 'edit' || activeSite.value?.kind !== 'sub2api' || !editingKey.value?.group_id);
 const pending = computed(() => operations.value.filter((op) =>
   ['needs_reconciliation', 'pending'].includes(op.state)
@@ -204,22 +169,6 @@ watch(() => [connection.protocol, connection.model, connection.app, connection.w
 
 function displaySite(key: GatewayKey): string {
   return siteMap.value.get(key.site_id ?? '')?.name ?? (key.account_id ? '—' : '独立 CC Switch 供应商');
-}
-
-function displayQuota(key: GatewayKey): string {
-  if (key.unlimited) {
-    return '不限额';
-  }
-  if (key.quota === undefined || key.quota === null) {
-    return '—';
-  }
-  if (key.quota_unit === 'quota') {
-    return `剩余 ${key.quota} 配额`;
-  }
-  if (key.quota_unit === 'usd') {
-    return `总计 ${key.quota} USD`;
-  }
-  return String(key.quota);
 }
 
 function displayGroup(key: GatewayKey): string {
@@ -588,10 +537,12 @@ watch(siteFilter, () => {
 <template>
   <AdminPage :title="externalScope ? '上游调用密钥' : 'API Key'" :description="pageDescription">
     <template #actions>
-      <VbenButton v-if="externalScope" variant="outline" as-child><RouterLink to="/external-sites">返回外部接入</RouterLink></VbenButton>
-      <VbenButton v-else variant="outline" as-child><RouterLink to="/keys?scope=external">上游调用密钥</RouterLink></VbenButton>
-      <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</VbenButton>
-      <VbenButton class="gap-1.5" type="button" :disabled="busy || accountChoices.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
+      <div class="button-group">
+        <VbenButton v-if="externalScope" variant="outline" as-child><RouterLink to="/external-sites">返回外部接入</RouterLink></VbenButton>
+        <VbenButton v-else variant="outline" as-child><RouterLink to="/keys?scope=external">上游调用密钥</RouterLink></VbenButton>
+        <VbenButton class="gap-1.5" variant="outline" type="button" :disabled="busy" @click="openImport"><Download :size="16" /> 从 CC Switch 导入</VbenButton>
+        <VbenButton class="gap-1.5" type="button" :disabled="busy || accountChoices.length === 0" @click="openKeyForm('create')"><Plus :size="16" /> 创建 API Key</VbenButton>
+      </div>
     </template>
     <IdleProbeBatch v-if="batchItems" :items="batchItems" @close="batchItems = undefined" @saved="perform(loadLists)" />
     <Feedback v-if="!dialog" :error="error" :notice="notice" />
@@ -635,67 +586,15 @@ watch(siteFilter, () => {
       <div class="section-heading">
         <h2>密钥列表 <span class="hint key-count">{{ filteredKeys.length }} 条</span></h2>
         <span v-if="refreshFailed" class="status-warn" role="status">刷新失败，当前显示上次读取的结果。</span>
-        <span v-else class="hint">可在「定时测速」中设置空闲 2 小时再补测。模型目录每 15 分钟同步。</span>
+        <span v-else class="hint">定时测速通过本机网关调用，核对账单后显示结果。<RouterLink :to="{ name: 'billing', query: { probe: '1' } }">今日补测账单</RouterLink></span>
       </div>
       <p v-if="filteredKeys.length === 0" class="empty">
         {{ busy ? '正在载入…' : accountChoices.length ? '暂无符合条件的密钥。可选中账号后同步，或创建一条新密钥。' : '可从 CC Switch 导入供应商，或在外部接入页绑定站点账号。' }}
       </p>
-      <div v-else class="table-scroll">
-        <table class="data-table">
-          <thead>
-            <tr><th scope="col">密钥</th><th scope="col">站点 / 分组</th><th scope="col">密钥状态</th><th scope="col">额度 / 有效期</th><th scope="col">模型目录</th><th scope="col">模型调用</th><th scope="col">操作</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in filteredKeys" :key="row.id">
-              <td class="wide-cell"><strong>{{ row.name }}</strong><span v-if="row.key_hint" class="subtext mono">{{ row.key_hint }}</span><span class="subtext mono">{{ row.endpoint }}</span></td>
-              <td class="compact">{{ displaySite(row) }}<span class="subtext">{{ displayGroup(row) }}</span></td>
-              <td>
-                <StatusTag :value="row.status === 'imported' ? 'enabled' : row.status || row.enabled" />
-                <span v-if="row.metadata_status && row.metadata_status !== 'ok'" class="subtext"><StatusTag :value="row.metadata_status" /></span>
-              </td>
-              <td class="nonwrap">{{ displayQuota(row) }}
-                <span v-if="row.used_quota !== undefined && row.used_quota !== null" class="subtext">已用 {{ row.used_quota }}</span>
-                <span class="subtext">{{ row.expires_at ? localTime(row.expires_at) : '无已知到期时间' }}</span>
-              </td>
-              <td class="compact">
-                <StatusTag :value="row.directory_status" />
-                <span v-if="row.directory_latency_ms != null" class="subtext">{{ row.directory_status === 'ok' ? '目录耗时' : '失败耗时' }} {{ row.directory_latency_ms }} ms</span>
-                <span v-if="row.checked_at" class="subtext">{{ localTime(row.checked_at) }}</span>
-                <span v-if="!row.enabled || (row.site_id && !siteMap.get(row.site_id)?.poll)" class="subtext">自动同步已暂停</span>
-                <span v-else-if="!row.stored_secret" class="subtext">请先检查密钥</span>
-                <VbenButton v-if="row.models?.length" variant="outline" size="sm" class="key-models" type="button" :disabled="busy" @click="openConnection('models', row)">{{ row.directory_status === 'ok' ? '' : '上次同步 · ' }}{{ row.models.length }} 个模型</VbenButton>
-                <span v-else-if="row.directory_status === 'ok'" class="subtext">0 个模型</span>
-              </td>
-              <td class="compact">
-                <ProbeOutcome :bill="row" :result="row.probe_status" :manual="row.probe_source === 'manual'" />
-                <span v-if="row.probe_source" class="subtext">
-                  {{ row.probe_source === 'idle' ? '空闲补测' : row.probe_source === 'scheduled' ? '定时补测' : '手动直连' }}
-                  <template v-if="row.probe_latency_ms != null"> · 耗时 {{ row.probe_latency_ms }} ms</template>
-                </span>
-                <span v-if="row.probed_model" class="subtext mono" :title="row.probed_protocol">{{ row.probed_model }}</span>
-                <span v-if="row.probed_at" class="subtext">{{ localTime(row.probed_at) }}</span>
-                <span v-if="row.probe_schedule" class="subtext" :title="scheduleBlock(row)">
-                  {{ scheduleBlock(row) || !resolved[row.id] ? '测速已暂停' : (row.probe_schedule.idle_only ? '空闲补测 · ' : '每 ') + intervalLabel(row.probe_schedule.interval_minutes) }} · {{ resolved[row.id] || row.probe_schedule.model }}
-                </span>
-                <span v-if="row.probe_schedule?.idle_only && resolved[row.id] && !scheduleBlock(row)" class="subtext">
-                  {{ idleLabels[row.idle_status ?? ''] || '空闲检查' }}
-                  <template v-if="!manualProbeBlocked(row)"> · 下次检查 {{ localTime(row.idle_next_at) }}</template>
-                </span>
-              </td>
-              <td class="action-cell">
-                <div class="button-group key-row-actions">
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || row.status === 'not_found'" @click="openKeyForm('edit', row)">编辑</VbenButton>
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('check', row)">检查</VbenButton>
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret || manualProbeBlocked(row)" @click="openConnection('probe', row)">验证调用</VbenButton>
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy" @click="openConnection('schedule', row)">定时测速</VbenButton>
-                  <VbenButton type="button" variant="outline" size="sm" :disabled="busy || !row.available_secret" @click="openConnection('export', row)">导入到 CC Switch</VbenButton>
-                  <VbenButton v-if="!row.account_id" type="button" variant="destructive" size="sm" :disabled="busy" @click="openRemove(row)">移除</VbenButton>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <KeyTable
+        v-else :rows="tableRows" :busy="busy"
+        @edit="openKeyForm('edit', $event)" @connect="openConnection" @remove="openRemove"
+      />
     </Card>
 
     <PanelDialog v-if="dialog" :title="dialogTitle" :busy="busy || savingRoute" @close="closeDialog">
@@ -816,17 +715,18 @@ watch(siteFilter, () => {
 </template>
 
 <style scoped>
+.key-filter { min-width: 0; max-width: 100%; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.key-filter select { max-width: 240px; text-overflow: ellipsis; }
+.key-filter input { width: 226px; }
 .route-context { overflow-wrap: anywhere; }
-.key-filter { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .key-count { display: inline-block; font-weight: 450; margin: 0 0 0 5px; }
-.key-models { margin-top: 4px; }
 .key-model-directory { margin-top: 10px; max-height: 52vh; overflow-y: auto; }
-.key-row-actions { max-width: 190px; min-width: 145px; }
 .provider-summary { margin: 0; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 12px; }
 .provider-summary dt { color: var(--ink-muted); }
 .provider-summary dd { margin: 0; overflow-wrap: anywhere; }
 
 @media (max-width: 700px) {
   .key-filter { display: grid; width: 100%; gap: 4px; }
+  .key-filter select, .key-filter input { width: 100%; max-width: none; }
 }
 </style>
