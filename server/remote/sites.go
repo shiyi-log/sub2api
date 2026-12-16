@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Session struct {
@@ -23,7 +24,40 @@ func (c *Client) BaseURL() string { return c.base.String() }
 
 func (c *Client) GatewayURL() string { return c.gateway.String() }
 
+// 仅查询面板的公开设置，不携带用户或管理员凭证。旧版面板可能没有这个字段。
+type LoginRequirements struct {
+	Turnstile   bool `json:"turnstile_enabled"`
+	BackendMode bool `json:"backend_mode_enabled"`
+}
+
+func (c *Client) LoginRequirements(ctx context.Context) (LoginRequirements, error) {
+	if c.kind != KindSub2API {
+		return LoginRequirements{}, &Error{Kind: "unsupported"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	raw, err := c.Call(ctx, Auth{}, http.MethodGet, "/api/v1/settings/public", nil)
+	if err != nil {
+		return LoginRequirements{}, err
+	}
+	var settings struct {
+		Enabled     *bool `json:"turnstile_enabled"`
+		BackendMode bool  `json:"backend_mode_enabled"`
+	}
+	if json.Unmarshal(raw, &settings) != nil || settings.Enabled == nil {
+		return LoginRequirements{}, &Error{Kind: "unsupported"}
+	}
+	return LoginRequirements{Turnstile: *settings.Enabled, BackendMode: settings.BackendMode}, nil
+}
+
 func (c *Client) Login(ctx context.Context, email, password, turnstile string) (Session, error) {
+	turnstile = strings.TrimSpace(turnstile)
+	if turnstile == "" {
+		// 只在确认需要验证时拦截。设置接口不可用时仍兼容原来的密码登录。
+		if settings, err := c.LoginRequirements(ctx); err == nil && settings.Turnstile {
+			return Session{}, &Error{Kind: "turnstile_required"}
+		}
+	}
 	payload := map[string]string{"email": email, "password": password}
 	if turnstile != "" {
 		payload["turnstile_token"] = turnstile

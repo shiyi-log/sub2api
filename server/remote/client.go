@@ -359,9 +359,10 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
+	classifyTimeout := c.kind == KindGateway || endpoint == "/api/v1/auth/login"
 	resp, err := c.http.Do(request)
 	if err != nil {
-		if c.kind == KindGateway && isTimeout(err) {
+		if classifyTimeout && isTimeout(err) {
 			return nil, 0, &Error{Kind: "timeout"}
 		}
 		var controlled *Error
@@ -372,19 +373,36 @@ func (c *Client) exchange(ctx context.Context, base *url.URL, method, endpoint s
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
-	if c.kind == KindGateway && (isTimeout(err) || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout) {
+	if classifyTimeout && (isTimeout(err) || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusGatewayTimeout) {
 		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "timeout"}
 	}
 	if err != nil || len(respBody) > maxResponseBytes {
 		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "malformed"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if c.kind == KindSub2API && resp.StatusCode == http.StatusForbidden && backendModeDenied(respBody) {
+			return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "backend_mode"}
+		}
 		return nil, resp.StatusCode, responseError(resp.StatusCode, respBody)
 	}
 	if !json.Valid(respBody) {
 		return nil, resp.StatusCode, &Error{Status: resp.StatusCode, Kind: "malformed"}
 	}
 	return respBody, resp.StatusCode, nil
+}
+
+// 用户资料接口可能只返回固定文案，不能把所有 403 都归为后台模式。
+func backendModeDenied(body []byte) bool {
+	var denied struct {
+		Message string          `json:"message"`
+		Reason  string          `json:"reason"`
+		Code    json.RawMessage `json:"code"`
+	}
+	if json.Unmarshal(body, &denied) != nil {
+		return false
+	}
+	return denied.Reason == "BACKEND_MODE_ADMIN_ONLY" || string(denied.Code) == `"BACKEND_MODE_ADMIN_ONLY"` ||
+		denied.Message == "Backend mode is active. User self-service is disabled."
 }
 
 func isTimeout(err error) bool {
@@ -454,6 +472,12 @@ func responseError(status int, body json.RawMessage) *Error {
 	for _, code := range []string{env.Reason, topCode, external.Code, external.Type} {
 		kind := ""
 		switch strings.ToLower(code) {
+		case "turnstile_verification_failed":
+			kind = "turnstile_failed"
+		case "turnstile_not_configured", "turnstile_invalid_secret_key":
+			kind = "turnstile_unavailable"
+		case "invalid_credentials":
+			kind = "invalid_credential"
 		case "api_key_invalid", "invalid_api_key", "invalid_admin_key", "invalid_token", "token_expired", "authentication_error",
 			"access_token_expired", "access_token_legacy_retired", "auth_token_expired",
 			"auth_session_revoked", "auth_unauthorized":
