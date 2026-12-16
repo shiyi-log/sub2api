@@ -158,6 +158,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	s.SetLocalBillingURL(fixture.URL)
 	mux := http.NewServeMux()
 	s.registerScores(mux)
+	s.registerAdmin(mux)
 	call := func(method, path string, body any, want int, out any) {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -186,6 +187,31 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	input := map[string]any{"enabled": true, "preview_id": preview.ID, "account_ids": []string{"8"}, "revision": state.Revision}
 	call("PUT", "", input, 400, nil)
 	input["account_ids"] = []string{"7"}
+	panelForExclusion, err := s.localPanel(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclude := func(value bool) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/owned-sites/"+panelForExclusion.site.ID+"/accounts/7/score-exclusion", bytes.NewReader(jsonData(map[string]bool{"excluded": value}))))
+		if w.Code != 200 {
+			t.Fatal(w.Code)
+		}
+	}
+	exclude(true)
+	call("PUT", "", input, 409, nil)
+	var blocked adminPreviewData
+	call("POST", "/preview", p, 200, &blocked)
+	var blockedState scheduleState
+	if json.Unmarshal(blocked.After, &blockedState) != nil || len(blockedState.Targets) != 0 {
+		t.Fatal("预览包含排除账户")
+	}
+	denied := s.applyScoreTarget(ctx, panelForExclusion, p, &scheduleTarget{ID: "7"}, nil, time.Now())
+	if denied.Reason != "已排除自动调度" || writes.Load() != 0 {
+		t.Fatal("排除账户仍可执行调度")
+	}
+	exclude(false)
 	call("PUT", "", input, 200, &state)
 	if !state.Enabled || writes.Load() != 0 {
 		t.Fatal("开关或执行时机错误")

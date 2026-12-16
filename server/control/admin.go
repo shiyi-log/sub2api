@@ -49,15 +49,16 @@ type managedChannel struct {
 }
 
 type managedAccount struct {
-	ID          int64    `json:"id,string"`
-	Name        string   `json:"name"`
-	Platform    string   `json:"platform"`
-	Type        string   `json:"type"`
-	Status      string   `json:"status"`
-	GroupIDs    []string `json:"group_ids"`
-	Priority    int      `json:"priority"`
-	LoadFactor  *int     `json:"load_factor"`
-	Schedulable bool     `json:"schedulable"`
+	ScoreExcluded bool     `json:"score_excluded,omitempty"`
+	ID            int64    `json:"id,string"`
+	Name          string   `json:"name"`
+	Platform      string   `json:"platform"`
+	Type          string   `json:"type"`
+	Status        string   `json:"status"`
+	GroupIDs      []string `json:"group_ids"`
+	Priority      int      `json:"priority"`
+	LoadFactor    *int     `json:"load_factor"`
+	Schedulable   bool     `json:"schedulable"`
 
 	Notes       string `json:"-"`
 	CanReadLoad bool   `json:"load_factor_available"`
@@ -190,6 +191,7 @@ func groupRatios(ctx context.Context, c *remote.Client, auth remote.Auth) (map[s
 
 func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sites/{site}/admin/{resource}", s.adminList)
+	mux.HandleFunc("POST /api/v1/owned-sites/{site}/accounts/{account}/score-exclusion", s.setScoreExclusion)
 	mux.HandleFunc("POST /api/v1/sites/{site}/admin/preview", s.adminPreview)
 	mux.HandleFunc("POST /api/v1/sites/{site}/admin/apply", s.adminApply)
 	mux.HandleFunc("GET /api/v1/bindings", s.listBindings)
@@ -269,9 +271,16 @@ func (s *Server) adminList(w http.ResponseWriter, r *http.Request) {
 		var rows []nativeAccount
 		rows, err = adminPage[nativeAccount](ctx, client, auth, subAccountsPath, nil, "page")
 		if err == nil {
+			excluded, loadErr := s.scoreExclusions(ctx, site.ID)
+			if loadErr != nil {
+				problem(w, loadErr)
+				return
+			}
 			accounts := make([]managedAccount, 0, len(rows))
 			for _, row := range rows {
-				accounts = append(accounts, row.public())
+				item := row.public()
+				item.ScoreExcluded = excluded[strconv.FormatInt(row.ID, 10)]
+				accounts = append(accounts, item)
 			}
 			result = accounts
 		}

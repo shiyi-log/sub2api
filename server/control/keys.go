@@ -17,12 +17,18 @@ const gatewayKeyKind = "gateway_key"
 const keyOperationKind = "key_operation"
 
 type ProbeSchedule struct {
+	FollowLatest    bool   `json:"follow_latest,omitempty"`
+	IdleOnly        bool   `json:"idle_only,omitempty"`
 	IntervalMinutes int    `json:"interval_minutes"`
 	Protocol        string `json:"protocol"`
 	Model           string `json:"model"`
 }
 
 type GatewayKey struct {
+	UsageChangedAt     *time.Time     `json:"usage_changed_at,omitempty"`
+	IdleCheckedAt      *time.Time     `json:"idle_checked_at,omitempty"`
+	IdleStatus         string         `json:"idle_status,omitempty"`
+	IdleNextAt         *time.Time     `json:"idle_next_at,omitempty"`
 	ID                 string         `json:"id"`
 	AccountID          string         `json:"account_id,omitempty"`
 	SiteID             string         `json:"site_id,omitempty"`
@@ -96,6 +102,9 @@ func (in gatewayKeyMutation) keyInput() remote.KeyInput {
 
 func (s *Server) registerKeys(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/keys", s.listGatewayKeys)
+	mux.HandleFunc("GET /api/v1/model-updates", s.modelUpdates)
+	mux.HandleFunc("POST /api/v1/model-updates/{key_id}/refresh", s.refreshModelUpdates)
+	mux.HandleFunc("GET /api/v1/idle-probes", s.listIdleProbes)
 	mux.HandleFunc("GET /api/v1/external-sites/keys", externalSite.handler(s.listGatewayKeys))
 	mux.HandleFunc("GET /api/v1/accounts/{account_id}/keys", s.listAccountKeys)
 	mux.HandleFunc("POST /api/v1/accounts/{account_id}/keys", s.createGatewayKey)
@@ -286,6 +295,7 @@ func gatewayEndpoint(site Site, account Account, groupID string) string {
 
 // 分组或调用地址变化时，原有模型、结果和定时调用授权均不再适用。
 func (key *GatewayKey) resetGatewayChecks() {
+	key.UsageChangedAt, key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, nil, ""
 	key.Models, key.CheckedAt, key.DirectorySyncedAt, key.DirectoryLatencyMS = nil, nil, nil, nil
 	key.DirectoryStatus, key.Model, key.Protocol = "", "", ""
 	key.ProbedAt, key.ProbeLatencyMS, key.ProbeSchedule, key.ProbeStartedAt = nil, nil, nil, nil
@@ -300,6 +310,15 @@ func putRemoteKey(key *GatewayKey, item remote.Key) {
 	key.Enabled = item.Enabled
 	key.ExpiresAt = item.ExpiresAt
 	key.Quota = item.Quota
+	// 目录巡检也会触发部分站点的最近使用时间，只有累计用量增加才作为新消费。
+	if key.UsedQuota != nil && item.UsedQuota != nil && *item.UsedQuota > *key.UsedQuota {
+		changed := time.Now().UTC()
+		key.UsageChangedAt = &changed
+		if key.ProbeSchedule != nil && key.ProbeSchedule.IdleOnly {
+			key.IdleNextAt = idleDueAt(*key, time.Time{})
+			key.IdleStatus = "active"
+		}
+	}
 	key.UsedQuota = item.UsedQuota
 	key.QuotaUnit = item.QuotaUnit
 	key.Unlimited = item.Unlimited
@@ -415,6 +434,7 @@ func (s *Server) syncAccountKeys(ctx context.Context, account Account, client *r
 			key.MetadataStatus = "not_found"
 			key.Status = "not_found"
 			key.ProbeSchedule = nil
+			key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
 			key.Enabled = false
 			return nil
 		})

@@ -89,6 +89,11 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := scheduleState{SiteID: panel.site.ID, SiteStamp: siteSignature(panel.site), Policy: p, Revision: current.Revision}
+	excluded, err := s.scoreExclusions(ctx, panel.site.ID)
+	if err != nil {
+		problem(w, err)
+		return
+	}
 	samples := p.samples(page)
 	seen := map[int64]bool{}
 	for _, account := range accounts {
@@ -98,7 +103,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		seen[account.ID] = true
 		a := account.public()
 		target := schedulerTarget(a)
-		if len(samples[target.ID]) == 0 {
+		if excluded[target.ID] || len(samples[target.ID]) == 0 {
 			continue
 		}
 		state.Targets = append(state.Targets, target)
@@ -157,8 +162,15 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			if siteSignature(panel.site) != plan.SiteStamp || panel.site.ID != plan.SiteID {
 				return stalePreview()
 			}
+			excluded, err := s.scoreExclusions(ctx, panel.site.ID)
+			if err != nil {
+				return err
+			}
 			wanted := map[string]bool{}
 			for _, id := range input.IDs {
+				if excluded[id] {
+					return stalePreview()
+				}
 				wanted[id] = true
 			}
 			state = scheduleState{Enabled: true, SiteID: plan.SiteID, SiteStamp: plan.SiteStamp, Policy: plan.Policy, Status: "等待下一轮检查"}
@@ -282,6 +294,13 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 
 func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p scorePolicy, t *scheduleTarget, rows []scoreSample, now time.Time) scheduleDecision {
 	d := scheduleDecision{ID: t.ID, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
+	if _, err := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID); !errors.Is(err, ErrNotFound) {
+		d.Reason = "已排除自动调度"
+		if err != nil {
+			d.Reason = "无法核对排除规则，跳过调度"
+		}
+		return d
+	}
 	if t.NeedsReview {
 		d.Reason = "写入待核对，请关闭后重新预览"
 		return d

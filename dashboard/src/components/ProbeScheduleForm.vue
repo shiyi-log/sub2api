@@ -3,6 +3,8 @@ export type ProbeSchedule = {
   model: string;
   protocol: string;
   interval_minutes: number;
+  idle_only?: boolean;
+  follow_latest?: boolean;
 };
 
 export type ProbeScheduleInput = { enabled: false } | ({ enabled: true } & ProbeSchedule);
@@ -13,25 +15,32 @@ export function intervalLabel(minutes: number): string {
 </script>
 
 <script setup lang="ts">
-import { computed, reactive } from 'vue';
-import { Input, VbenButton } from '@vben-core/shadcn-ui';
+import { computed, reactive, watch } from 'vue';
+import { Switch, VbenButton } from '@vben-core/shadcn-ui';
+import { probeDefault } from '../idleProbes';
 import { localTime, protocols } from '../domain';
 
 const props = defineProps<{
   schedule?: ProbeSchedule;
   startedAt?: string;
   defaultProtocol: string;
-  defaultModel: string;
+  resolvedModel?: string;
   models: string[];
   blockedReason: string;
   busy: boolean;
 }>();
 const emit = defineEmits<{ save: [input: ProbeScheduleInput] }>();
-const intervals = [15, 30, 60, 360, 1440];
+
 const draft = reactive({
   protocol: props.schedule?.protocol ?? props.defaultProtocol,
-  model: props.schedule?.model ?? props.defaultModel,
-  interval_minutes: props.schedule?.interval_minutes ?? 60,
+  model: probeDefault(!!props.schedule, props.resolvedModel, props.models),
+  follow_latest: props.schedule ? !!props.schedule.follow_latest : true,
+  idle_only: props.schedule ? !!props.schedule.idle_only : true,
+  interval_minutes: props.schedule?.interval_minutes ?? 120,
+});
+const intervals = computed(() => draft.idle_only ? [120, 360, 1440] : [15, 30, 60, 120, 360, 1440]);
+watch(() => draft.idle_only, idle => {
+  if (idle && draft.interval_minutes < 120) draft.interval_minutes = 120;
 });
 const nextDue = computed(() => {
   if (!props.startedAt) return '';
@@ -49,22 +58,32 @@ function save(): void {
 <template>
   <form class="form-stack" @submit.prevent="save">
     <p v-if="blockedReason" class="feedback status-warn">{{ blockedReason }}</p>
+    <label class="checkrow">
+      <Switch v-model="draft.idle_only" aria-label="仅空闲时补测" :disabled="busy || !!blockedReason" /> 仅空闲时补测
+    </label>
+    <p class="hint" v-if="draft.idle_only">按这把密钥的累计用量变化、上次测速和已绑定本机账户的最近调用判断。目录刷新不计入。未绑定的密钥无法识别管理台以外的所有调用。</p>
     <label>调用协议
       <select v-model="draft.protocol" required :disabled="busy || !!blockedReason">
         <option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option>
       </select>
     </label>
-    <label>模型 ID
-      <Input v-model.trim="draft.model" list="schedule-models" required maxlength="256" placeholder="选择或输入要测速的模型" :disabled="busy || !!blockedReason" />
-      <datalist id="schedule-models"><option v-for="model in models" :key="model" :value="model" /></datalist>
+    <p v-if="schedule && !models.includes(schedule.model)" class="hint">原模型 {{ schedule.model }} 已不在最新列表，请核对跟随型号或重新选择。</p>
+    <label>最新文本模型
+      <select v-model="draft.model" required :disabled="busy || !!blockedReason || !models.length">
+        <option value="" disabled>{{ models.length ? '请选择最新模型' : '暂无最新模型，请先检查密钥目录' }}</option>
+        <option v-for="model in models" :key="model">{{ model }}</option>
+      </select>
     </label>
-    <label>测速间隔
+    <label class="checkrow"><Switch v-model="draft.follow_latest" aria-label="同型号跟随新版" :disabled="busy || !!blockedReason" /> 同型号跟随新版</label>
+    <p class="hint">跟随新版可能改变费用。关闭后，原模型不再是最新版时暂停测速。不会自动切换到其他型号。</p>
+    <label>{{ draft.idle_only ? '空闲时长' : '测速间隔' }}
       <select v-model="draft.interval_minutes" :disabled="busy || !!blockedReason">
-        <option v-for="minutes in intervals" :key="minutes" :value="minutes">每 {{ intervalLabel(minutes) }}</option>
+        <option v-for="minutes in intervals" :key="minutes" :value="minutes">{{ draft.idle_only ? '空闲' : '每' }} {{ intervalLabel(minutes) }}</option>
       </select>
     </label>
     <p v-if="startedAt" class="hint">上次定时尝试于 {{ localTime(startedAt) }}</p>
-    <p v-if="!blockedReason" class="hint">
+    <p v-if="!blockedReason && draft.idle_only" class="hint">每分钟检查。已空闲满 {{ intervalLabel(draft.interval_minutes) }} 的密钥可能在下一轮发出一次请求。失败后也会等待完整间隔。</p>
+    <p v-else-if="!blockedReason" class="hint">
       管理台每分钟检查一次到期任务。
       {{ nextDue ? '按所选间隔，下次到期时间为 ' + nextDue + '，已到期的任务将在下一轮执行。' : '首次开启后将在下一轮执行。' }}
     </p>
@@ -73,7 +92,7 @@ function save(): void {
     </p>
     <div class="form-actions">
       <VbenButton v-if="schedule" type="button" variant="outline" :disabled="busy" @click="emit('save', { enabled: false })">关闭定时测速</VbenButton>
-      <VbenButton v-if="!blockedReason" type="submit" :disabled="busy || !draft.model.trim()">{{ schedule ? '保存更改' : '确认开启定时测速' }}</VbenButton>
+      <VbenButton v-if="!blockedReason" type="submit" :disabled="busy || !draft.model.trim()">{{ schedule ? '保存更改' : draft.idle_only ? '确认开启空闲补测' : '确认开启定时测速' }}</VbenButton>
     </div>
   </form>
 </template>
