@@ -92,6 +92,7 @@ func (s *Server) recentScores(ctx context.Context) (recentScorePage, error) {
 	}
 	result := recentScorePage{Items: []scoreSample{}, ReadAt: now}
 	seen := make(map[string]bool)
+	var size, previousTotal int
 	for n := 1; n <= 10; n++ {
 		params.Set("page", strconv.Itoa(n))
 		req := (&http.Request{URL: &url.URL{}}).WithContext(ctx)
@@ -101,23 +102,46 @@ func (s *Server) recentScores(ctx context.Context) (recentScorePage, error) {
 			return recentScorePage{}, err
 		}
 		params.Set("snapshot", page.Snapshot)
+		if n == 1 {
+			size = page.PageSize
+		}
+		expected := min(size, page.Total-(n-1)*size)
+		if size <= 0 || page.PageSize != size || page.Total < previousTotal || expected != len(page.Items) {
+			result.Truncated = true
+			break
+		}
 		older := false
 		before := len(seen)
+		overlap := 0
 		for _, row := range page.Items {
 			if row.CreatedAt.Before(cutoff) {
 				older = true
 				continue
 			}
-			if seen[row.ID] || row.CreatedAt.After(now) {
+			if seen[row.ID] {
+				overlap++
 				continue
 			}
 			seen[row.ID] = true
+			if row.CreatedAt.After(now) {
+				continue
+			}
 			result.Items = append(result.Items, scoreRow(row))
 		}
-		if older || n*page.PageSize >= page.Total {
+		// 新调用可能将已读记录推到下一页，只有总数的增长才能解释跨页重叠。
+		allowedOverlap := 0
+		if n > 1 {
+			allowedOverlap = page.Total - previousTotal
+		}
+		if overlap > allowedOverlap || (!older && len(page.Items) > 0 && before == len(seen)) {
+			result.Truncated = true
 			break
 		}
-		if n == 10 || before == len(seen) || len(page.Items) < page.PageSize {
+		previousTotal = page.Total
+		if older || n*size >= page.Total {
+			break
+		}
+		if n == 10 {
 			result.Truncated = true
 			break
 		}
