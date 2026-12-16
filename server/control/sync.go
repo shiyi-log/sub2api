@@ -15,17 +15,24 @@ import (
 )
 
 func (s *Server) RunWorker(ctx context.Context) {
-	// Run once on startup and then once per interval. The store's advisory
-	// locks serialize independently triggered account refreshes and price writes.
+	// 首次测速前先同步远端的密钥状态。此后两个周期独立运行，慢目录不会推迟整轮测速。
 	s.runPoll(ctx)
-	ticker := time.NewTicker(credentialCheckInterval)
+	var workers sync.WaitGroup
+	workers.Go(func() { runPeriodic(ctx, credentialCheckInterval, s.runPoll) })
+	s.runScheduledProbes(ctx)
+	runPeriodic(ctx, time.Minute, s.runScheduledProbes)
+	workers.Wait()
+}
+
+func runPeriodic(ctx context.Context, interval time.Duration, run func(context.Context)) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.runPoll(ctx)
+			run(ctx)
 		}
 	}
 }

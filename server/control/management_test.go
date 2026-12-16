@@ -13,7 +13,9 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestManagementWorkflow(t *testing.T) {
@@ -39,7 +41,8 @@ func TestManagementWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixture := newRelayFixture(t)
-	control := httptest.NewServer(New(store, auth, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}).Handler())
+	manager := New(store, auth, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+	control := httptest.NewServer(manager.Handler())
 	defer control.Close()
 	jar, _ := cookiejar.New(nil)
 	client := control.Client()
@@ -108,7 +111,115 @@ func TestManagementWorkflow(t *testing.T) {
 			keyPath := "/api/v1/keys/" + key["id"].(string)
 			call("PUT", keyPath, map[string]any{"enabled": false}, 200)
 			call("PUT", keyPath, map[string]any{"enabled": true}, 200)
-			call("POST", keyPath+"/check", map[string]string{"protocol": "openai_responses"}, 200)
+			checked := call("POST", keyPath+"/check", map[string]string{"protocol": "openai_responses"}, 200)
+			if checked["directory_latency_ms"] == nil || checked["probe_latency_ms"] != nil {
+				t.Fatal("目录与推理耗时应分开记录")
+			}
+			keyID := key["id"].(string)
+			fixture.directoryFailure.Store(true)
+			manager.syncGatewayDirectory(ctx)
+			directoryRecord, err := store.Get(ctx, gatewayKeyKind, keyID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failedDirectory, err := keyRecord(directoryRecord)
+			if err != nil || failedDirectory.DirectoryStatus != "timeout" || len(failedDirectory.Models) != 1 ||
+				failedDirectory.DirectorySyncedAt == nil || failedDirectory.DirectoryLatencyMS == nil {
+				t.Fatalf("目录超时后未保留缓存或耗时：%+v，%v", failedDirectory, err)
+			}
+			previousSync := *failedDirectory.DirectorySyncedAt
+			fixture.directoryFailure.Store(false)
+			manager.syncGatewayDirectory(ctx)
+			directoryRecord, err = store.Get(ctx, gatewayKeyKind, keyID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recoveredDirectory, err := keyRecord(directoryRecord)
+			if err != nil || recoveredDirectory.DirectoryStatus != "ok" || recoveredDirectory.DirectorySyncedAt == nil ||
+				!recoveredDirectory.DirectorySyncedAt.After(previousSync) {
+				t.Fatalf("模型目录未在恢复后重新同步：%+v，%v", recoveredDirectory, err)
+			}
+			schedule := keyPath + "/probe-schedule"
+			config := map[string]any{"enabled": true, "interval_minutes": 60, "model": "fixture-model", "protocol": "openai_responses"}
+			call("PUT", schedule, map[string]any{"enabled": true}, 400)
+			call("PUT", schedule, map[string]any{"enabled": true, "model": "m", "protocol": "openai_chat", "interval_minutes": 1}, 400)
+			if checked["stored_secret"] != true {
+				t.Fatal("检查成功后应标记本地凭证可用")
+			}
+			count := fixture.probes.Load()
+			manager.runScheduledProbes(ctx)
+			if fixture.probes.Load() != count {
+				t.Fatal("默认不应发起推理")
+			}
+			call("PUT", schedule, config, 200)
+			site["poll"] = false
+			call("PUT", "/api/v1/sites/"+siteID, site, 200)
+			call("PUT", schedule, config, 409)
+			manager.runScheduledProbes(ctx)
+			if fixture.probes.Load() != count {
+				t.Fatal("关闭站点巡检后仍会测速")
+			}
+			site["poll"] = true
+			call("PUT", "/api/v1/sites/"+siteID, site, 200)
+			releaseProbe := make(chan struct{})
+			if kind == "newapi" {
+				fixture.probeRelease.Store(&releaseProbe)
+			}
+			var wg sync.WaitGroup
+			for range 2 {
+				wg.Go(func() { manager.runScheduledProbes(ctx) })
+			}
+			if kind == "newapi" {
+				select {
+				case <-fixture.probeEntered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("定时测速未到达模拟模型")
+				}
+			} else {
+				wg.Wait()
+				manager.runScheduledProbes(ctx)
+			}
+			disabled := call("PUT", schedule, map[string]bool{"enabled": false}, 200)
+			if disabled["probe_schedule"] != nil {
+				t.Fatal("停用定时任务失败")
+			}
+			close(releaseProbe)
+			wg.Wait()
+			if fixture.probes.Load() != count+1 {
+				t.Fatal("同一轮定时测速必须且只能调用一次")
+			}
+			fixture.probeRelease.Store(nil)
+			storedAfterDisable, err := store.Get(ctx, gatewayKeyKind, keyID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			storedKey, err := keyRecord(storedAfterDisable)
+			if err != nil || storedKey.ProbeSchedule != nil || (kind == "newapi" && storedKey.ProbedAt != nil) {
+				t.Fatalf("已停用任务仍覆盖测速结果：%+v，%v", storedKey, err)
+			}
+			if kind == "sub2api" && (storedKey.ProbeStatus != "ok" || storedKey.ProbeLatencyMS == nil ||
+				storedKey.ProbeSource != "scheduled" || storedKey.ProbedAt == nil || storedKey.ProbedModel != "fixture-model") {
+				t.Fatal("未正确保存定时测速结果")
+			}
+			audits, err := store.List(ctx, "audit", siteID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheduledAudit := 0
+			for _, audit := range audits {
+				var entry auditEntry
+				if json.Unmarshal(audit.Data, &entry) == nil && entry.Action == "key.probe_scheduled" && entry.Resource == keyID {
+					scheduledAudit++
+				}
+			}
+			if scheduledAudit != 1 {
+				t.Fatalf("已发出的请求应恰好记录一次审计，实际 %d 条", scheduledAudit)
+			}
+			manager.runScheduledProbes(ctx)
+			manual := call("POST", keyPath+"/probe", map[string]string{"model": "fixture-model", "protocol": "openai_responses"}, 200)
+			if manual["probe_source"] != "manual" || manual["probe_latency_ms"] == nil || fixture.probes.Load() != count+2 {
+				t.Fatal("手动测速结果错误")
+			}
 			link := call("POST", keyPath+"/cc-switch", map[string]string{"app": "codex", "model": "fixture-model", "protocol": "openai_responses"}, 200)
 			if raw, ok := link["url"].(string); !ok || !strings.HasPrefix(raw, "ccswitch://") {
 				t.Fatal("the export did not return a CC Switch URL")
@@ -132,13 +243,18 @@ func TestManagementWorkflow(t *testing.T) {
 }
 
 type relayFixture struct {
-	server     *httptest.Server
-	key, token string
+	server *httptest.Server
+	probes atomic.Int32
+
+	directoryFailure atomic.Bool
+	probeRelease     atomic.Pointer[chan struct{}]
+	probeEntered     chan struct{}
+	key, token       string
 }
 
 func newRelayFixture(t *testing.T) *relayFixture {
 	t.Helper()
-	f := &relayFixture{key: "sk-fixture-model-secret", token: "fixture-user-session-secret"}
+	f := &relayFixture{key: "sk-fixture-model-secret", token: "fixture-user-session-secret", probeEntered: make(chan struct{}, 1)}
 	var mu sync.Mutex
 	stored := map[string]map[string]any{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -180,9 +296,34 @@ func newRelayFixture(t *testing.T) *relayFixture {
 			encode(map[string]int{"quota_per_unit": 500000})
 		case "/api/pricing":
 			encode([]any{map[string]any{"model_name": model, "quota_type": 0, "model_ratio": 2, "completion_ratio": 2, "enable_groups": []string{"default"}}})
+		case "/v1/responses":
+			if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer "+f.key {
+				w.WriteHeader(401)
+				return
+			}
+			f.probes.Add(1)
+			if release := f.probeRelease.Load(); release != nil {
+				select {
+				case f.probeEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-*release:
+				case <-r.Context().Done():
+					return
+				case <-time.After(8 * time.Second):
+					t.Error("等待关闭定时任务超时")
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"output": []any{"ok"}})
 		case "/v1/models":
 			if r.Header.Get("Authorization") != "Bearer "+f.key {
 				w.WriteHeader(401)
+				return
+			}
+			if f.directoryFailure.Load() {
+				w.WriteHeader(http.StatusGatewayTimeout)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]string{"id": model}}})

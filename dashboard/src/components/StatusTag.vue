@@ -12,6 +12,9 @@ const labels: Record<string, [string, string]> = {
   unknown: ['未知', 'neutral'], unchecked: ['未检查', 'neutral'], unsupported: ['暂不支持', 'neutral'],
   unauthorized: ['授权失效', 'bad'], authorization: ['授权失效', 'bad'], auth: ['授权失效', 'bad'], auth_required: ['需要授权', 'bad'], forbidden: ['权限不足', 'bad'], permission: ['权限不足', 'bad'],
   failed: ['失败', 'bad'], error: ['异常', 'bad'], timeout: ['连接超时', 'bad'], network: ['网络错误', 'bad'],
+  model_unavailable: ['模型不可用', 'bad'], upstream: ['上游异常', 'bad'], remote_rejected: ['远端拒绝', 'bad'],
+  blocked_address: ['地址未放行', 'bad'], invalid_address: ['地址无效', 'bad'], invalid_input: ['参数无效', 'bad'],
+  redirect: ['网关重定向', 'warn'], page_limit: ['目录分页超限', 'warn'],
   exhausted: ['额度耗尽', 'bad'], quota: ['额度不足', 'bad'], quota_exhausted: ['额度耗尽', 'bad'], '4': ['额度耗尽', 'bad'],
   rate_limited: ['已限流', 'warn'], malformed: ['响应格式无效', 'bad'], identity_mismatch: ['授权账号不符', 'bad'], not_found: ['未找到', 'warn'], advertised: ['站点公布', 'neutral'],
 };

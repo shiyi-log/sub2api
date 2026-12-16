@@ -96,6 +96,7 @@ func (s *Server) importCCProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		row, err := s.store.Insert(ctx, Record{Kind: gatewayKeyKind, Data: jsonData(key), Secret: []byte(secret)})
 		key.ID = row.ID
+		key.StoredSecret = true
 		return err
 	})
 	if err != nil {

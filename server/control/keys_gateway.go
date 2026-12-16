@@ -64,6 +64,7 @@ func (s *Server) checkGatewayKey(w http.ResponseWriter, r *http.Request) {
 		keyIssue(w, http.StatusBadRequest, "invalid_gateway_protocol")
 		return
 	}
+	previousEndpoint, previousGroup := key.Endpoint, key.GroupID
 	now := time.Now().UTC()
 	if key.AccountID != "" {
 		account, client, auth, loadErr := s.loadAccount(ctx, key.AccountID)
@@ -84,17 +85,22 @@ func (s *Server) checkGatewayKey(w http.ResponseWriter, r *http.Request) {
 				key.Endpoint = gatewayEndpoint(site, account, key.GroupID)
 			}
 		}
+		if previousEndpoint != key.Endpoint || previousGroup != key.GroupID {
+			key.resetGatewayChecks()
+		}
 		key.MetadataAt = &now
 	}
 	_, secret, err := s.loadGatewayKey(ctx, key.ID)
 	row.Secret = nil
 	if err != nil {
+		key.DirectoryLatencyMS = nil
 		key.DirectoryStatus = keyErrorKind(err)
 		key.CheckedAt = &now
 	} else {
 		s.refreshGatewayDirectory(ctx, &key, secret, protocol)
 		row.Secret = []byte(secret)
 		key.KeyHint = maskGatewayKey(secret)
+		key.StoredSecret = true
 	}
 	row.Data = jsonData(key)
 	if _, err = s.store.Update(ctx, row); err != nil {
@@ -107,23 +113,32 @@ func (s *Server) checkGatewayKey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) refreshGatewayDirectory(ctx context.Context, key *GatewayKey, secret, protocol string) {
 	now := time.Now().UTC()
 	key.CheckedAt = &now
+	key.DirectoryLatencyMS = nil
+	// 首次检查即使遇到临时故障，也要保留用户选择的协议供下一轮重试。
+	if key.Protocol == "" {
+		key.Protocol = protocol
+	}
 	client, err := s.keyGateway(*key)
 	if err != nil {
 		key.DirectoryStatus = keyErrorKind(err)
 		return
 	}
+	start := time.Now()
 	models, err := client.GatewayModels(ctx, secret, protocol)
+	latency := time.Since(start).Milliseconds()
+	key.DirectoryLatencyMS = &latency
 	if err != nil {
 		key.DirectoryStatus = keyErrorKind(err)
 		return
 	}
 	key.DirectoryStatus = "ok"
+	syncedAt := time.Now().UTC()
+	key.DirectorySyncedAt = &syncedAt
 	key.Models = models
 	key.Protocol = protocol
 }
 
-// syncGatewayDirectory uses previously vaulted gateway credentials only.
-// It refreshes model discovery without making a billed inference request.
+// 后台只使用已保存的调用凭证读取目录，不向站点申请获取密钥。
 func (s *Server) syncGatewayDirectory(ctx context.Context) {
 	rows, err := s.store.List(ctx, gatewayKeyKind, "")
 	if err != nil {
@@ -138,7 +153,8 @@ func (s *Server) syncGatewayDirectory(ctx context.Context) {
 			continue
 		}
 		key, err := keyRecord(row)
-		if err != nil || !key.Enabled || !protocolAllowed(key.Protocol) {
+		protocol := checkProtocol(key, "")
+		if err != nil || !activeGatewayKey(key, time.Now()) || !protocolAllowed(protocol) {
 			continue
 		}
 		if key.SiteID != "" {
@@ -152,11 +168,22 @@ func (s *Server) syncGatewayDirectory(ctx context.Context) {
 			continue
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		s.refreshGatewayDirectory(checkCtx, &key, string(secret), key.Protocol)
+		s.refreshGatewayDirectory(checkCtx, &key, string(secret), protocol)
 		cancel()
-		row.Secret = nil
-		row.Data = jsonData(key)
-		if _, err = s.store.Update(ctx, row); err != nil && !errors.Is(err, ErrConflict) {
+		_, err = s.mergeGatewayKey(ctx, row, func(current *GatewayKey) error {
+			if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID ||
+				checkProtocol(*current, "") != protocol || current.KeyHint != key.KeyHint ||
+				(current.CheckedAt != nil && current.CheckedAt.After(*key.CheckedAt)) {
+				return ErrConflict
+			}
+			current.DirectoryStatus, current.CheckedAt = key.DirectoryStatus, key.CheckedAt
+			current.DirectoryLatencyMS, current.Protocol = key.DirectoryLatencyMS, key.Protocol
+			if key.DirectoryStatus == "ok" {
+				current.Models, current.DirectorySyncedAt = key.Models, key.DirectorySyncedAt
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, ErrConflict) && ctx.Err() == nil {
 			slog.Warn("could not save model directory check", "key_id", key.ID)
 		}
 	}
@@ -184,39 +211,10 @@ func (s *Server) probeGatewayKey(w http.ResponseWriter, r *http.Request) {
 		keyIssue(w, http.StatusBadRequest, "invalid_gateway_protocol")
 		return
 	}
-	client, err := s.keyGateway(key)
+	current, err := s.measureProbe(ctx, key, secret, ProbeSchedule{Protocol: protocol, Model: in.Model}, "manual")
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	status := "ok"
-	if err := client.Probe(ctx, secret, protocol, in.Model); err != nil {
-		status = keyErrorKind(err)
-	}
-	row, err := s.store.Get(ctx, gatewayKeyKind, key.ID)
-	if err != nil {
-		problem(w, err)
-		return
-	}
-	current, err := keyRecord(row)
-	if err != nil {
-		problem(w, err)
-		return
-	}
-	if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID {
-		keyIssue(w, http.StatusConflict, "key_changed_during_probe")
-		return
-	}
-	now := time.Now().UTC()
-	current.ProbeStatus = status
-	current.ProbedModel = in.Model
-	current.ProbedAt = &now
-	row.Data = jsonData(current)
-	row.Secret = nil
-	if _, err = s.store.Update(ctx, row); err != nil {
-		problem(w, err)
-		return
-	}
-	s.audit(ctx, "key.probe", key.SiteID, key.ID, status)
 	reply(w, http.StatusOK, current)
 }
