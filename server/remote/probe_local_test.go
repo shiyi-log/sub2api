@@ -123,3 +123,76 @@ func TestProbeBillBoundaries(t *testing.T) {
 		t.Fatal("普通账单不得公开请求客户端信息或内部标记")
 	}
 }
+
+// 原站可能将请求的每页条数限制为更小值。跨页同标记、不同用量编号必须全部交给调用方核对。
+func TestProbeBillsReadWholeDayBeforeMatching(t *testing.T) {
+	c := testClient(t, KindSub2API, false, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("api_key_id") != "123" || q.Get("exact_total") != "true" || q.Get("start_date") != "2025-01-31" || q.Get("end_date") != "2025-01-31" {
+			t.Error("翻页时丢失核账筛选条件")
+		}
+		switch q.Get("page") {
+		case "1":
+			fmt.Fprintf(w, `{"code":0,"data":{"total":3,"page":1,"page_size":2,"items":[
+				{"id":3,"api_key_id":123,"actual_cost":1,"created_at":"2025-01-31T07:05:00Z"},
+				{"id":2,"api_key_id":123,"actual_cost":0.02,"created_at":"2025-01-31T07:01:00Z","user_agent":"%s"}
+			]}}`, sampleProbeMarker)
+		case "2":
+			if q.Get("page_size") != "2" {
+				t.Error("未按原站实际页长翻页")
+			}
+			fmt.Fprintf(w, `{"code":0,"data":{"total":3,"page":2,"page_size":2,"items":[
+				{"id":1,"api_key_id":123,"actual_cost":0.01,"created_at":"2025-01-31T07:00:00Z","stream":true,"upstream_response_model":"v2","user_agent":"%s"}
+			]}}`, sampleProbeMarker)
+		default:
+			t.Error("读取了总数之外的页面")
+		}
+	})
+	c.network.localOnly = true
+	start := time.Date(2025, 1, 31, 7, 0, 0, 0, time.UTC)
+	q := BillingQuery{Start: start, End: start.Add(5 * time.Minute), Page: 1, PageSize: 100}
+	rows, err := c.ProbeBills(context.Background(), Auth{Token: "admin", AdminKey: true}, q, 123)
+	if err != nil || len(rows) != 2 || rows[0].ID != "2" || rows[1].ID != "1" || rows[0].UserAgent != sampleProbeMarker ||
+		rows[1].UserAgent != sampleProbeMarker || rows[1].Stream == nil || !*rows[1].Stream || rows[1].ResponseModel != "v2" {
+		t.Fatalf("应保留窗口内两笔同标记记录，实际 %d 条，错误 %v", len(rows), err)
+	}
+}
+
+func TestProbeBillsRejectPartialResults(t *testing.T) {
+	const first = `{"id":2,"api_key_id":123,"actual_cost":1,"created_at":"2025-01-31T07:01:00Z"}`
+	const last = `{"id":1,"api_key_id":123,"actual_cost":1,"created_at":"2025-01-31T07:00:00Z"}`
+	for _, tc := range []struct {
+		name, second, kind string
+	}{
+		{"缺页", `{"total":2,"items":[]}`, "malformed"},
+		{"用量编号重复", `{"total":2,"items":[` + first + `]}`, "malformed"},
+		{"总数发生变化", `{"total":3,"items":[` + last + `]}`, "malformed"},
+		{"页码不符", `{"total":2,"page":1,"items":[` + last + `]}`, "malformed"},
+		{"超过翻页上限", "", "page_limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, KindSub2API, false, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Query().Get("page") {
+				case "1":
+					total := 2
+					if tc.kind == "page_limit" {
+						total = maxProbeBillPages + 1
+					}
+					fmt.Fprintf(w, `{"code":0,"data":{"total":%d,"items":[%s]}}`, total, first)
+				case "2":
+					fmt.Fprintf(w, `{"code":0,"data":%s}`, tc.second)
+				default:
+					t.Error("异常分页时应立即停止核账")
+				}
+			})
+			c.network.localOnly = true
+			q := testBillingQuery()
+			q.Page, q.PageSize = 1, 1
+			rows, err := c.ProbeBills(context.Background(), Auth{Token: "admin", AdminKey: true}, q, 123)
+			checkKind(t, err, tc.kind)
+			if rows != nil {
+				t.Fatal("未读全时不得返回已读部分")
+			}
+		})
+	}
+}

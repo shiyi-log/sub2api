@@ -5,6 +5,7 @@ export type Consumption = SampleIdentity & { cost: string };
 export type Bill = RequestSample & {
   probe_source?: 'idle' | 'scheduled';
   probe_site?: string;
+  probe_unverified?: boolean;
   probe_group?: string;
   base_cost: number | null;
   upstream_ratio: number | null;
@@ -43,7 +44,7 @@ export function probeLabel(row: Bill) {
   const kind = row.probe_source === 'idle' ? '空闲补测' : '定时补测';
   const site = row.probe_site;
   const group = row.probe_group;
-  return [kind, site, group && (/^\d+$/.test(group) ? `外站分组 #${group}` : group)]
+  return [kind, row.probe_unverified ? '未通过完整核验' : '', site, group && (/^\d+$/.test(group) ? `外站分组 #${group}` : group)]
     .filter(value => value && !/@|\bsk-/i.test(value)).join(' · ');
 }
 

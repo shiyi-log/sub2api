@@ -129,6 +129,9 @@ func (s *Server) configureProbeRoute(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		if deleting {
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}

@@ -37,6 +37,7 @@ type BillingItem struct {
 	ProbeMarker      string    `json:"-"`
 	ProbeAttempt     bool      `json:"-"`
 	ProbeMatched     bool      `json:"-"`
+	ProbeUnverified  bool      `json:"probe_unverified,omitempty"`
 	UpstreamRatio    *float64  `json:"upstream_ratio"`
 	BaseCost         *float64  `json:"base_cost"`
 	BillingMode      string    `json:"billing_mode,omitempty"`
@@ -90,26 +91,47 @@ func (c *Client) Billing(ctx context.Context, auth Auth, q BillingQuery) (Billin
 	return out, nil
 }
 
+const maxProbeBillPages = 20
+
 func (c *Client) ProbeBills(ctx context.Context, auth Auth, q BillingQuery, keyID int64) ([]ProbeBill, error) {
-	if keyID <= 0 {
+	if keyID <= 0 || q.Page < 1 || q.Page > 10000 {
 		return nil, &Error{Kind: "invalid_input"}
 	}
-	data, err := c.usagePage(ctx, auth, q, keyID)
-	if err != nil {
-		return nil, err
-	}
-	rows := make([]ProbeBill, 0, len(data.Items))
-	for _, raw := range data.Items {
-		row, err := subBill(raw)
-		if err != nil || row.APIKeyID != strconv.FormatInt(keyID, 10) {
+	// 原站按整日筛选。即使首页已命中标记，也要读完其余页才能排除重复计费。
+	rows := make([]ProbeBill, 0)
+	seen := make(map[string]bool)
+	wantKey := strconv.FormatInt(keyID, 10)
+	total := 0
+	for q.Page = 1; q.Page <= maxProbeBillPages; q.Page++ {
+		data, err := c.usagePage(ctx, auth, q, keyID)
+		if err != nil {
+			return nil, err
+		}
+		if q.Page == 1 {
+			total, q.PageSize = *data.Total, data.PageSize
+			if total > maxProbeBillPages*q.PageSize {
+				return nil, &Error{Kind: "page_limit"}
+			}
+		}
+		// 分页期间新增记录、缺页或页长变化都会使本轮结果不可靠，交由下轮重新核账。
+		if *data.Total != total || data.PageSize != q.PageSize || len(data.Items) != min(q.PageSize, total-len(seen)) {
 			return nil, &Error{Kind: "malformed"}
 		}
-		// 原站按整日筛选，核账时再缩小到本轮请求的精确时间窗口。
-		if !row.CreatedAt.Before(q.Start) && row.CreatedAt.Before(q.End) {
-			rows = append(rows, row)
+		for _, raw := range data.Items {
+			row, err := subBill(raw)
+			if err != nil || row.APIKeyID != wantKey || seen[row.ID] {
+				return nil, &Error{Kind: "malformed"}
+			}
+			seen[row.ID] = true
+			if !row.CreatedAt.Before(q.Start) && row.CreatedAt.Before(q.End) {
+				rows = append(rows, row)
+			}
+		}
+		if len(seen) == total {
+			return rows, nil
 		}
 	}
-	return rows, nil
+	return nil, &Error{Kind: "page_limit"}
 }
 
 func (c *Client) usagePage(ctx context.Context, auth Auth, q BillingQuery, keyID int64) (usagePage, error) {

@@ -9,7 +9,7 @@ const labels: Record<string, [string, string]> = {
   connected: ['已连接', 'ok'], complete: ['已完成', 'ok'], available: ['可用', 'ok'], applied: ['已应用', 'ok'],
   stale: ['结果已过期', 'warn'], partial: ['部分成功', 'warn'], expired: ['已过期', 'warn'], '3': ['已过期', 'warn'],
   pending: ['待核对', 'warn'], uncertain: ['待核对', 'warn'], needs_reconcile: ['待核对', 'warn'], needs_reconciliation: ['待核对', 'warn'], needs_review: ['待确认', 'warn'],
-  billed: ['已入账', 'ok'], billing_pending: ['待核账', 'warn'], billing_unverified: ['未关联账单', 'warn'],
+  reviewed: ['已人工核对', 'neutral'], billed: ['已入账', 'ok'], billing_pending: ['待核账', 'warn'], billing_unverified: ['未关联账单', 'warn'],
   billing_mismatch: ['账单不符', 'bad'], inference_unconfirmed: ['响应未确认', 'warn'], billing_unavailable: ['账单不可读', 'warn'], route_unavailable: ['专用路由不可用', 'warn'],
   unknown: ['未知', 'neutral'], unchecked: ['未检查', 'neutral'], unsupported: ['暂不支持', 'neutral'],
   backend_mode: ['外站仅限管理员', 'warn'],

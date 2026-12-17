@@ -21,10 +21,11 @@ func (key GatewayKey) awaitingProbeReview() bool {
 
 func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Enabled       *bool  `json:"enabled"`
-		OnlyIfUnset   bool   `json:"only_if_unset"`
-		ExpectedSite  string `json:"expected_site"`
-		ExpectedGroup string `json:"expected_group"`
+		ReviewedAttempt string `json:"reviewed_attempt"`
+		Enabled         *bool  `json:"enabled"`
+		OnlyIfUnset     bool   `json:"only_if_unset"`
+		ExpectedSite    string `json:"expected_site"`
+		ExpectedGroup   string `json:"expected_group"`
 		ProbeSchedule
 	}
 	if err := decode(r, &input); err != nil {
@@ -54,14 +55,27 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(409, "probe_config_changed", "密钥配置或目录已变化，请刷新后重试"))
 		return
 	}
+	// 关闭计划不能隐式放弃核账。手动确认须明确指定旧尝试，且不能同时启动新请求。
+	if input.ReviewedAttempt != "" {
+		if *input.Enabled || key.ProbeSchedule != nil || !key.awaitingProbeReview() || input.ReviewedAttempt != key.ProbeAttemptID || key.ProbeStartedAt == nil || time.Since(*key.ProbeStartedAt) < 5*time.Minute {
+			problem(w, issue(409, "probe_pending", "请关闭任务，确认请求发出已满 5 分钟，刷新并核对原站后再处理"))
+			return
+		}
+		key.ProbeAttemptID, key.ProbeStatus = "", "reviewed"
+		row.Data, row.Secret = jsonData(key), nil
+		if _, err = s.store.Update(ctx, row); err != nil {
+			problem(w, err)
+			return
+		}
+		s.audit(ctx, "key.probe_review", key.SiteID, key.ID, "reviewed")
+		reply(w, 200, key)
+		return
+	}
 	state := "disabled"
 	key.ProbeSchedule = nil
 	if *input.Enabled && key.awaitingProbeReview() {
 		problem(w, issue(409, "probe_pending", "本次补测尚待核对，请先查看本地账单"))
 		return
-	}
-	if !*input.Enabled && key.awaitingProbeReview() {
-		key.ProbeAttemptID = ""
 	}
 	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
 	if *input.Enabled {
@@ -133,7 +147,7 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 	// 每分钟只取已配置的密钥编号，执行前再查最新配置，避免把全部模型目录和凭证载入内存。
 	rows, err := s.store.db.QueryContext(ctx, `
 		SELECT id FROM manager_records
-		WHERE kind=$1 AND secret IS NOT NULL AND data ? 'probe_schedule'
+		WHERE kind=$1 AND ((secret IS NOT NULL AND data ? 'probe_schedule') OR (data->>'probe_status'='billing_pending' AND data ? 'probe_attempt_id'))
 		ORDER BY created_at, id`, gatewayKeyKind)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -182,13 +196,13 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		return err
 	}
 	key, err := keyRecord(row)
-	if err != nil || key.ProbeSchedule == nil {
+	if err != nil {
 		return err
 	}
 	if key.ProbeAttemptID != "" && key.ProbeStatus == "billing_pending" {
 		return s.reconcileProbe(ctx, row, key)
 	}
-	if key.ProbeStatus == "billing_mismatch" && key.ProbeAttemptID != "" {
+	if key.ProbeSchedule == nil || key.ProbeStatus == "billing_mismatch" && key.ProbeAttemptID != "" {
 		return nil
 	}
 	if len(row.Secret) == 0 || !probeDue(key, time.Now()) || key.IdleNextAt != nil && time.Now().Before(*key.IdleNextAt) {
