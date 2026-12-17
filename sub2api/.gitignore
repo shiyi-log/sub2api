@@ -157,6 +157,7 @@ docs/screenshots/*
 .serena/
 .codex/
 frontend/coverage/
+frontend/audit.json
 aicodex
 output/
 .codegraph/

@@ -8,7 +8,7 @@
 2. 运行 `docker compose up -d --build`。管理台默认监听宿主机 `127.0.0.1:8098`，PostgreSQL 只在 Compose 网络中可访问。
 3. 本机 HTTP 验收时设置 `MANAGER_SECURE_COOKIES=false`，打开 [本地管理台](http://127.0.0.1:8098)。对外访问时由反向代理终止 HTTPS，保留 `MANAGER_SECURE_COOKIES=true`。首次启动写入管理员凭证，之后重启继续使用数据库中的管理员账号。
 
-单独运行后端时，设置 `MANAGER_DATABASE_URL`、`MANAGER_ENCRYPTION_KEY` 和适用的管理员变量。构建界面用 `cd dashboard && pnpm install --frozen-lockfile && pnpm build`，从仓库根目录启动后端时使用已构建的 `dashboard/dist`，或通过 `MANAGER_WEB_DIR` 指定产物路径。后端使用 Go 1.27.4，前端使用 Node 24 和项目锁定的 pnpm。
+单独运行后端时，设置 `MANAGER_DATABASE_URL`、`MANAGER_ENCRYPTION_KEY` 和适用的管理员变量。构建界面用 `cd dashboard && pnpm install --frozen-lockfile && pnpm build`，从仓库根目录启动后端时使用已构建的 `dashboard/dist`，或通过 `MANAGER_WEB_DIR` 指定产物路径。后端使用 Go 1.27.5，前端使用 Node 24 和项目锁定的 pnpm。
 
 前端基于 Vue Vben Admin 5.7 二次开发。业务页面位于 [dashboard/src/views](dashboard/src/views)，通用页面和弹窗使用 Vben 的 Page 和 Modal。工作区维护的上游组件及版本见 [dashboard/vendor](dashboard/vendor/README.md)。
 
