@@ -81,6 +81,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		failed
 		billedError
 		delayedBilledError
+		duplicateBill
 		inFlight
 	)
 	const model = "gpt-6.3-astra"
@@ -205,6 +206,14 @@ func TestIdleProbeWorkflow(t *testing.T) {
 					"api_key_id": 90, "user_agent": ua, "created_at": row.at, "billing_type": 0,
 					"actual_cost": 0.00012, "input_tokens": 6, "output_tokens": 2, "duration_ms": 400,
 				})
+			}
+			if state == duplicateBill && len(items) == 1 {
+				copyRow := map[string]any{}
+				for k, v := range items[0].(map[string]any) {
+					copyRow[k] = v
+				}
+				copyRow["id"] = 9999
+				items = append(items, copyRow)
 			}
 			data(map[string]any{"items": items, "total": len(items)})
 		default:
@@ -490,4 +499,20 @@ func TestIdleProbeWorkflow(t *testing.T) {
 			t.Fatal("错误响应的延迟账单不应评分")
 		}
 	}
+
+	due()
+	set(60, false, 200)
+	mode.Store(duplicateBill)
+	s.runScheduledProbes(ctx)
+	if read().ProbeStatus != "billing_mismatch" {
+		t.Fatal("同一标记对应两笔账单时必须暂停")
+	}
+	page, e = s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))
+	if e != nil || len(page.Items) != 2 || !page.Items[0].ProbeUnverified || !page.Items[1].ProbeUnverified {
+		t.Fatal("重复账单必须标为未核验")
+	}
+	if scored, err := s.recentScores(ctx); err != nil || len(scored.Items) != 0 {
+		t.Fatal("重复账单不得评分")
+	}
+	set(0, false, 200)
 }
