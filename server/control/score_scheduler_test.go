@@ -123,6 +123,35 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 	}
 }
 
+func TestPriorityUpgradePreservesManualChangesAndIdentity(t *testing.T) {
+	load, base, fixed := 118, 100, 0
+	a := managedAccount{ID: 7, Name: "过夜车", Priority: fixed, LoadFactor: &load, CanReadLoad: true, Schedulable: true, Status: "active"}
+	target := scheduleTarget{ID: "7", Priority: 50, Load: &load, BaseLoad: &base, Identity: schedulerIdentity(a), FixedPriority: &fixed}
+	target.upgradePriority(a)
+	p := scorePolicy{AdjustLoad: true}
+	if d := p.decide(target, a, nil, time.Now()); d.Reason != "已手动调整，请重新预览" || target.Priority != 50 || *target.BaseLoad != 100 {
+		t.Fatalf("升级过程中覆盖了人工调整或负载基准 %+v", target)
+	}
+	for _, ids := range [][]int64{nil, {2}} {
+		account := nativeAccount{ID: 7, GroupIDs: ids, Name: "普通渠道"}
+		original := schedulerTarget(account.public())
+		for _, legacy := range []bool{false, true} {
+			current := original
+			if legacy {
+				current.PriorityStep = 0
+				current.upgradePriority(account.public())
+			}
+			renamed := account
+			renamed.Name = "自用"
+			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, nil, nil)[0]
+			got.upgradePriority(renamed.public())
+			if d := p.decide(got, renamed.public(), nil, time.Now()); d.Reason != "账户或分组已变化" || got.Identity != original.Identity {
+				t.Fatalf("身份迁移不应接受后续跨区间改名 %+v", got)
+			}
+		}
+	}
+}
+
 func TestScorePriorityTransition(t *testing.T) {
 	now := time.Now().UTC()
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 1, Speed: 50, AdjustLoad: true}
@@ -300,7 +329,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if err = store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var writes, reads, priority, load atomic.Int32
+	var writes, reads, priority, load, legacyTier atomic.Int32
 	priority.Store(50)
 	load.Store(100)
 	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority atomic.Bool
@@ -312,6 +341,12 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			return
 		}
 		a := map[string]any{"id": 7, "priority": priority.Load(), "load_factor": load.Load(), "status": "active", "schedulable": !paused.Load(), "platform": "openai", "type": "apikey", "group_ids": []int{1}}
+		switch legacyTier.Load() {
+		case 1:
+			a["name"] = "过夜车"
+		case 2:
+			a["name"] = "长效车"
+		}
 		b := map[string]any{"id": 8, "priority": 50, "load_factor": nil, "concurrency": 50, "status": "active", "schedulable": true, "platform": "openai", "type": "apikey", "group_ids": []int{1}}
 		var data any
 		switch r.Method + " " + r.URL.Path {
@@ -332,6 +367,14 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
+			if legacyTier.Load() == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if legacyTier.Load() == 2 {
+				data = map[string]any{"items": []any{}, "total": 0}
+				break
+			}
 			// 模拟受限管理接口：列表遗漏显式负载，账户详情才有准确值。
 			a["load_factor"], a["concurrency"] = nil, 42
 			accounts := []any{a}
@@ -350,6 +393,12 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			writes.Add(1)
 			var fields map[string]int32
 			wantPriority, wantLoad := int32(3000), int32(118)
+			switch legacyTier.Load() {
+			case 1:
+				wantPriority = 150
+			case 2:
+				wantPriority = 650
+			}
 			if zeroPriority.Load() {
 				wantPriority, wantLoad = 0, 150
 			}
@@ -421,6 +470,14 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	// 升级前预览的优先级由旧公式计算，不能确认成新版档位。
 	plan.Decisions[0].Priority = 33
 	old, err := s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["preview_id"] = old.ID
+	call("PUT", "", input, 409, nil)
+	// 即使某个分数的优先级碰巧相同，旧预览也必须重新生成。
+	plan.Decisions[0].Priority, plan.Targets[0].PriorityStep = 3000, 0
+	old, err = s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -578,6 +635,36 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		d := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
 		if target.NeedsReview != missing || (d.Reason == "已应用") == missing || priority.Load() != 0 || load.Load() != 150 {
 			t.Fatalf("最高档回读异常，缺少优先级 %v，结果 %+v", missing, d)
+		}
+	}
+	// 旧目标在列表读取失败或漏项时，按详情核验身份，不能落入普通渠道区间。
+	zeroPriority.Store(false)
+	omitPriority.Store(false)
+	multi.Store(false)
+	for i, name := range []string{"过夜车", "长效车"} {
+		legacyTier.Store(int32(i + 1))
+		fixed := i * 500
+		priority.Store(int32(fixed))
+		load.Store(100)
+		fixtureAccount.Name, fixtureAccount.Priority = name, fixed
+		target = schedulerTarget(fixtureAccount)
+		target.PriorityStep, target.MinPriority, target.FixedPriority = 0, 1000, &fixed
+		record, saved, err := s.scoreState(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved.Enabled, saved.Checked, saved.Next = true, nil, 0
+		saved.Targets = []scheduleTarget{target}
+		record.Data = jsonData(saved)
+		if _, err = store.Update(ctx, record); err != nil {
+			t.Fatal(err)
+		}
+		beforeWrites := writes.Load()
+		s.runScoreScheduler(ctx)
+		_, saved, err = s.scoreState(ctx)
+		if err != nil || len(saved.Targets) != 1 || saved.Targets[0].PriorityStep != 25 || saved.Targets[0].FixedPriority != nil ||
+			writes.Load() != beforeWrites+1 || priority.Load() != int32(fixed+150) || load.Load() != 118 {
+			t.Fatalf("%s 未按详情升级并成对写入，错误 %v，调度状态 %+v", name, err, saved)
 		}
 	}
 	rec, _, err := s.scoreState(ctx)
