@@ -34,7 +34,7 @@ onUnmounted(() => {
     <header class="section-heading">
       <div>
         <h2>空闲密钥补测 <span class="tag">{{ candidates.length }} 把</span></h2>
-<p class="hint">已核对本地账单的补测可独立比较。账单写入后与普通调用按同一规则参与正式评分与调度，参考分不会单独触发调度。</p>
+        <p class="hint">仅给已核对本地账单的补测打参考分。已核对的补测账单与普通账单一样参与评分和调度，参考分本身不触发调度。</p>
       </div>
       <div class="button-group">
         <Button size="sm" variant="outline" as-child><RouterLink :to="{ name: 'billing', query: { probe: '1' } }">今日补测账单</RouterLink></Button>

@@ -12,7 +12,7 @@ import PanelDialog from './PanelDialog.vue';
 type Policy = { model: string; metric: Metric; target: number; price: number; speed: number; adjust_load: boolean };
 type Decision = {
   id: string; samples: number; score?: number; before: number; priority: number;
-  load?: number | null; next_load?: number | null; reason: string;
+  load?: number | null; next_load?: number | null; reason: string; probe_valid_until?: string;
 };
 type Target = {
   id: string; priority: number; load: number | null; base_load: number | null;
@@ -122,7 +122,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
           <span class="tag">{{ state ? enabled ? '已开启' : '已关闭' : error ? '读取失败' : '正在读取' }}</span>
         </div>
         <p v-if="enabled && state" class="hint">{{ describe(state.policy) }} · {{ state.targets?.length }} 个账户</p>
-        <p v-else class="hint">同时调整所选账户的优先级和负载因子。{{ model ? '本次按 ' + model + ' 的账户分计算。' : '等待最近一小时内的调用。' }}</p>
+        <p v-else class="hint">同时调整所选账户的优先级和负载因子。{{ model ? '本次按 ' + model + ' 的账户分计算。' : '等待近期账单或可沿用的补测。' }}</p>
       </div>
       <Button v-if="!enabled" variant="outline" size="sm" :disabled="busy || !state || !model" @click="showPreview">预览调度</Button>
       <Button v-else variant="outline" size="sm" :disabled="busy" @click="run(load)">刷新状态</Button>
@@ -136,11 +136,15 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <ul v-if="state?.checked && history.length" class="history">
         <li v-for="{ target, item } in history" :key="target.id">
           {{ names.get(target.id) || '账户 #' + target.id }}
+          <template v-if="item?.score != null">
+            · 本轮 {{ item.score }} 分 · {{ item.samples }} 条有效样本
+            <template v-if="item.probe_valid_until"> · 沿用补测，有效至 {{ localTime(item.probe_valid_until) }}</template>
+          </template>
           <template v-if="item?.score != null && (item.reason === '已应用' || (!target.last_change && item.reason === '无需调整'))">
-            · {{ item.score }} 分 · 优先级 {{ item.before }} → {{ item.priority }}
+            · 优先级 {{ item.before }} → {{ item.priority }}
             <template v-if="state.policy.adjust_load"> · 负载因子 {{ loadChange(item) }}</template>
           </template>
-          <template v-if="item"> · 本轮{{ item.reason }}</template>
+          <template v-if="item"> · {{ item.reason }}</template>
           <p v-if="target.last_change && item?.reason !== '已应用'" class="hint">
             上次成功应用于 {{ localTime(target.last_change) }}
             <template v-if="target.last_score != null"> · {{ target.last_score }} 分</template>
@@ -162,14 +166,17 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
           <li v-for="band in priorityBands" :key="band.priority">{{ band.min }}～{{ band.max }} 分 → {{ band.priority }}</li>
         </ul>
       </details>
-      <p class="hint">最近一小时内，该账户和模型有 {{ minimumSamples }} 条有效账单即可参与调度，包括已入账的补测。暂停的账户保持暂停。每次调整后冷却 5 分钟，冷却结束后跨档即调整，同档分差小于 5 分时保持不变。</p>
+      <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。同一账户和模型近 1 小时没有账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。已移除调度冷却，评分变化会在写前复核通过后立即生效。同档分差小于 5 分时保持不变，过夜车固定为最高优先级，长效车固定为第二档，普通渠道从 1000 档起。</p>
       <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，未设置时取并发数，最低为 1。调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
           <thead><tr><th>参与账户</th><th>有效样本</th><th>综合分</th><th>优先级</th><th>负载因子</th><th>状态</th></tr></thead>
           <tbody><tr v-for="item in options" :key="item.id">
             <td><label class="checkrow"><input v-model="selected" :value="item.id" type="checkbox" :disabled="busy || !item.selectable" />{{ names.get(item.id) || '账户 #' + item.id }}</label></td>
-            <td>{{ item.samples }}</td><td>{{ item.score ?? '—' }}</td><td>{{ item.before }} → {{ item.priority }}</td>
+            <td>{{ item.samples }}
+              <span v-if="item.probe_valid_until" class="subtext">沿用补测，有效至 {{ localTime(item.probe_valid_until) }}</span>
+            </td>
+            <td>{{ item.score ?? '—' }}</td><td>{{ item.before }} → {{ item.priority }}</td>
             <td>{{ item.loadText }}</td>
             <td>{{ item.reason || '可调整' }}</td>
           </tr></tbody>

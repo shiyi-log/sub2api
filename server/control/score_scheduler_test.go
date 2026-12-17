@@ -55,6 +55,28 @@ func TestScorePriorityBands(t *testing.T) {
 	}
 }
 
+func TestNamedPriorityRules(t *testing.T) {
+	now := time.Now().UTC()
+	ms, price := int64(1), 0.0
+	rows := []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}
+	p := scorePolicy{Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	load := 100
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"过夜车", 0},
+		{"长效车", 500},
+		{"普通渠道", 1000},
+	} {
+		a := managedAccount{ID: 7, Name: tc.name, Status: "active", Schedulable: true, Priority: tc.want, LoadFactor: &load, CanReadLoad: true}
+		d := p.decide(schedulerTarget(a), a, rows, now)
+		if d.Priority != tc.want || tc.name != "普通渠道" && d.Reason != "固定优先级" {
+			t.Fatalf("%s 优先级规则错误 %+v", tc.name, d)
+		}
+	}
+}
+
 func TestScorePriorityTransition(t *testing.T) {
 	now := time.Now().UTC()
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 1, Speed: 50, AdjustLoad: true}
@@ -67,23 +89,23 @@ func TestScorePriorityTransition(t *testing.T) {
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 500, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
 	target.BaseLoad, target.LastChange, target.LastScore = &base, &now, &last
-	if got := p.decide(target, a, rows, now.Add(4*time.Minute)); got.Reason != "冷却中" {
-		t.Fatalf("跨档仍须冷却 %+v", got)
+	if got := p.decide(target, a, rows, now.Add(4*time.Minute)); got.Reason != "" || got.Priority != 1000 {
+		t.Fatalf("移除冷却后应立即按普通渠道最低档调整 %+v", got)
 	}
 	later := now.Add(5 * time.Minute)
 	d := p.decide(target, a, rows, later)
-	if d.Reason != "" || *d.Score != 95 || d.Priority != 0 || loadValue(d.NextLoad) != 145 {
+	if d.Reason != "" || *d.Score != 95 || d.Priority != 1000 || loadValue(d.NextLoad) != 145 {
 		t.Fatalf("94 到 95 分应跨档并同步调整负载 %+v", d)
 	}
 	// 旧规则上次得分相同也要切换到新档位，基准不变。
 	a.Priority, target.Priority, last = 6, 6, 95
-	if got := p.decide(target, a, rows, later); got.Reason != "" || got.Priority != 0 || loadValue(got.NextLoad) != 145 {
+	if got := p.decide(target, a, rows, later); got.Reason != "" || got.Priority != 1000 || loadValue(got.NextLoad) != 145 {
 		t.Fatalf("旧优先级未切换到新档位 %+v", got)
 	}
 	a.Priority, target.Priority = 0, 0
 	a.LoadFactor, target.Load = d.NextLoad, d.NextLoad
 	ms, price = 128, 0.064
-	if got := p.decide(target, a, rows, later); got.Reason != "" || *got.Score != 94 || got.Priority != 500 || loadValue(got.NextLoad) != 144 {
+	if got := p.decide(target, a, rows, later); got.Reason != "" || *got.Score != 94 || got.Priority != 1000 || loadValue(got.NextLoad) != 144 {
 		t.Fatalf("95 到 94 分未降档 %+v", got)
 	}
 }
@@ -110,8 +132,8 @@ func TestScoreDecision(t *testing.T) {
 		t.Fatal(next)
 	}
 	target.LastChange = &now
-	if p.decide(target, a, rows, now).Reason != "冷却中" {
-		t.Fatal("未冷却")
+	if p.decide(target, a, rows, now).Reason != "" {
+		t.Fatal("移除冷却后不应阻止调度")
 	}
 	last := 34
 	a.Priority, target.Priority = 6500, 6500
@@ -342,7 +364,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var plan scheduleState
 	if json.Unmarshal(preview.After, &plan) != nil || !plan.Policy.AdjustLoad || len(plan.Targets) != 1 ||
 		plan.Decisions[0].Samples != 1 || plan.Decisions[0].Priority != 3000 || loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
-		t.Fatal("旧客户端的预览未按账户详情同时调整两项")
+		t.Fatalf("旧客户端的预览未按账户详情同时调整两项 %+v %+v", plan.Decisions, plan.Targets)
 	}
 	if writes.Load() != 0 {
 		t.Fatal("预览执行了写入")
@@ -468,6 +490,8 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatal("关停后仍写入")
 	}
 	// 仅优先级变化也必须携带相同的负载因子，反向亦然。
+	fixtureAccount.Priority = 1000
+	priority.Store(1000)
 	target = schedulerTarget(fixtureAccount)
 	unchanged := 118
 	load.Store(118)
@@ -476,13 +500,14 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatal("负载不变时未成对更新", result)
 	}
 	load.Store(100)
+	fixtureAccount.Priority = 3000
+	priority.Store(3000)
 	target = schedulerTarget(fixtureAccount)
-	target.Priority = 3000
 	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已应用" || writes.Load() != 4 {
 		t.Fatal("优先级不变时未成对更新", result)
 	}
 	load.Store(100)
-	priority.Store(50)
+	priority.Store(3000)
 	ignoreLoad.Store(true)
 	target = schedulerTarget(fixtureAccount)
 	s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
@@ -493,6 +518,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	// 最高档要求明确回读到 0，缺失字段不能当作写入成功。
 	ignoreLoad.Store(false)
 	zeroPriority.Store(true)
+	fixtureAccount.Priority = 50
 	fast, free := int64(1), 0.0
 	for i := range rows {
 		rows[i].FirstTokenMS, rows[i].UpstreamRatio, rows[i].DurationFallback = &fast, &free, false
@@ -502,6 +528,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		priority.Store(50)
 		load.Store(100)
 		target = schedulerTarget(fixtureAccount)
+		target.MinPriority = 0
 		d := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now())
 		if target.NeedsReview != missing || (d.Reason == "已应用") == missing || priority.Load() != 0 || load.Load() != 150 {
 			t.Fatalf("最高档回读异常，缺少优先级 %v，结果 %+v", missing, d)
@@ -547,7 +574,6 @@ func TestScorePageCompleteness(t *testing.T) {
 		{"末页部分重复", 4, []int{3, 2}, true, 3},
 		{"正常末页", 3, []int{2}, false, 3},
 		{"正常截止", 4, []int{2, 1}, false, 3},
-		{"正常末页补测", 4, []int{2, 1}, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().UTC()
@@ -565,11 +591,7 @@ func TestScorePageCompleteness(t *testing.T) {
 					if id == 1 {
 						ts = now.Add(-time.Hour - time.Second)
 					}
-					item := map[string]any{"id": id, "actual_cost": 1, "created_at": ts}
-					if id == 4 && tc.name == "正常末页补测" {
-						item["user_agent"] = "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
-					}
-					items = append(items, item)
+					items = append(items, map[string]any{"id": id, "actual_cost": 1, "created_at": ts})
 				}
 				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": items, "total": tc.total, "page_size": 2}})
 			}))
@@ -581,19 +603,9 @@ func TestScorePageCompleteness(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Delete(ctx, rec.Kind, rec.ID, rec.Version)
-			if tc.name == "正常末页补测" {
-				marker := "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
-				_, err = store.Insert(ctx, Record{Kind: probeAttemptKind, Scope: rec.ID, Key: marker, Data: jsonData(probeAttempt{Source: "idle"})})
-				if err != nil {
-					t.Fatal(err)
-				}
-			}
 			got, err := s.recentScores(ctx)
 			if err != nil || got.Truncated != tc.incomplete || len(got.Items) != tc.count {
 				t.Fatalf("记录数 %d，截断 %t，错误 %v", len(got.Items), got.Truncated, err)
-			}
-			if tc.name == "正常末页补测" && (got.Truncated || len(got.Items) != 2) {
-				t.Fatal("补测应保持分页完整性，同时不进入评分样本")
 			}
 		})
 	}

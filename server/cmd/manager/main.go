@@ -19,6 +19,7 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/redis/go-redis/v9"
 
 	"sub2api-manager/server/control"
 )
@@ -89,6 +90,10 @@ func run(ctx context.Context) error {
 
 	app := control.New(store, auth, allowed)
 	app.SetLocalBillingURL(os.Getenv("MANAGER_LOCAL_SUB2API_URL"))
+	if cache := billingRedis(os.Getenv("MANAGER_REDIS_URL")); cache != nil {
+		defer cache.Close()
+		app.SetBillingCache(cache)
+	}
 	api := app.Handler()
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api)
@@ -113,6 +118,28 @@ func run(ctx context.Context) error {
 	case err := <-fail:
 		return fmt.Errorf("HTTP listener: %w", err)
 	}
+}
+
+func billingRedis(raw string) *redis.Client {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	opts, err := redis.ParseURL(raw)
+	if err != nil {
+		// 地址中可能含有密码，不把解析错误原文写入日志。
+		slog.Warn("invalid MANAGER_REDIS_URL, billing cache disabled")
+		return nil
+	}
+	// 按需连接，缓存故障时尽快回到原站读取，不阻塞管理台启动。
+	opts.DialTimeout = 300 * time.Millisecond
+	opts.DialerRetries = 1
+	opts.MaxRetries = -1
+	opts.ReadTimeout = time.Second
+	opts.WriteTimeout = time.Second
+	opts.PoolTimeout = time.Second
+	opts.ContextTimeoutEnabled = true
+	return redis.NewClient(opts)
 }
 
 func dashboard(dir string) http.Handler {
