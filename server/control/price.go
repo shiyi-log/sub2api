@@ -49,7 +49,7 @@ func catalogQuotes(kind string, data remote.PricingData) ([]pricing.Quote, error
 	case len(data.Raw) > 0:
 		return pricing.Sub2API(data.Raw, data.Groups)
 	default:
-		return nil, nil
+		return nil, errors.New("missing price catalog")
 	}
 }
 
@@ -93,8 +93,8 @@ func (s *Server) collectPrices(ctx context.Context, client *remote.Client, auth 
 		return !allowed
 	})
 	if len(catalog) == 0 {
-		// 站点未提供可用价格时保留上一次成功采集的记录。
-		return data, "unsupported", nil
+		// 已成功读到空目录或所有分组均已撤销，旧报价不能再参与估算。
+		return data, "unsupported", s.savePriceSnapshot(ctx, account.SiteID, account.ID, catalog, now)
 	}
 	status := "ok"
 	for _, quote := range catalog {

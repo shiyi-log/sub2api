@@ -18,6 +18,58 @@ import (
 	"sub2api-manager/server/remote"
 )
 
+func TestModelPlazaWithoutAccountRateEndpoint(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusOK} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/v1/model-plaza":
+					_, _ = w.Write([]byte(`{"code":0,"data":{"groups":[
+						{"id":5,"rate_multiplier":2,"models":[{"name":"m","pricing":{"input_price":0.000002}}]},
+						{"id":6,"rate_multiplier":2,"user_rate_multiplier":0.5,"models":[{"name":"m","pricing":{"input_price":0.000002}}]},
+						{"id":7,"rate_multiplier":2,"user_rate_multiplier":0,"models":[{"name":"m","pricing":{"input_price":0.000002}}]}
+					]}}`))
+				case "/api/v1/groups/rates":
+					w.WriteHeader(status)
+					if status == http.StatusOK {
+						_, _ = w.Write([]byte(`{"code":0,"data":{}}`))
+					}
+				default:
+					t.Errorf("意外请求 %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(fixture.Close)
+			client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: fixture.URL,
+				AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := client.Pricing(t.Context(), remote.Auth{Token: "price-test-token"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			quotes, err := catalogQuotes(remote.KindSub2API, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := pricing.Estimate(pricing.Request{Model: "m", Input: 1000000}, quotes)
+			want := []string{"0", "1"}
+			if status == http.StatusOK {
+				want = append(want, "4")
+			}
+			if err != nil || len(result.Items) != len(want) {
+				t.Fatalf("账号报价数量异常 %v, %+v", err, result.Items)
+			}
+			for i, item := range result.Items {
+				if item.Total == nil || *item.Total != want[i] || item.Rank != i+1 {
+					t.Fatalf("账号价格或排名异常 %+v", item)
+				}
+			}
+		})
+	}
+}
+
 func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -37,7 +89,7 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var unavailable atomic.Bool
+	var unavailable, malformed, emptyCatalog atomic.Bool
 	var upstreamRequests atomic.Int64
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamRequests.Add(1)
@@ -53,6 +105,14 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 		case "/api/v1/groups/available":
 			data = json.RawMessage(`[{"id":5,"name":"visible pricing group","status":"active","platform":"openai"}]`)
 		case "/api/v1/model-plaza":
+			if malformed.Load() {
+				data = json.RawMessage(`{}`)
+				break
+			}
+			if emptyCatalog.Load() {
+				data = json.RawMessage(`{"groups":[{"id":5,"models":[]}]}`)
+				break
+			}
 			http.NotFound(w, r)
 			return
 		case "/api/v1/channels/available":
@@ -160,13 +220,30 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 		upstreamRequests.Load() != requestsAfterFailure {
 		t.Fatal("cached estimate was lost or retried the upstream after a failed refresh")
 	}
-	for _, source := range statuses {
-		if source.AccountID == account.ID && source.Status == "rate_limited" && source.QuoteCount == first.QuoteCount &&
-			source.Source == first.Source && source.ReferenceCount == first.ReferenceCount {
-			return
-		}
+	if !slices.ContainsFunc(statuses, func(source priceSource) bool {
+		return source.AccountID == account.ID && source.Status == "rate_limited" && source.QuoteCount == first.QuoteCount &&
+			source.Source == first.Source && source.ReferenceCount == first.ReferenceCount
+	}) {
+		t.Fatal("采集失败后应保留最近一次尝试状态")
 	}
-	t.Fatal("source list lost latest attempt status")
+
+	// 429 仅代表本轮无法读取。随后确认空目录时才应移除已下架的模型。
+	unavailable.Store(false)
+	malformed.Store(true)
+	var invalid priceSource
+	invoke(http.MethodPost, refresh, "", &invalid)
+	if invalid.Status != "malformed" || invalid.QuoteCount != first.QuoteCount || invalid.ObservedAt == nil || !invalid.ObservedAt.Equal(*first.ObservedAt) {
+		t.Fatalf("无效目录覆盖了可用快照 %+v", invalid)
+	}
+	malformed.Store(false)
+	emptyCatalog.Store(true)
+	var empty priceSource
+	invoke(http.MethodPost, refresh, "", &empty)
+	invoke(http.MethodPost, "/api/v1/prices/estimate", `{"model":"fixture-price-model","input_tokens":1000000}`, &result)
+	invoke(http.MethodGet, "/api/v1/prices/models", "", &models)
+	if empty.QuoteCount != 0 || len(result.Items) != 0 || slices.Contains(models, "fixture-price-model") {
+		t.Fatal("成功刷新空目录后仍有已撤下的报价")
+	}
 }
 
 func TestPriceSnapshotExcludesLegacyBillingAndExpiredQuotesFromRanking(t *testing.T) {

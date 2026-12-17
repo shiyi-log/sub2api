@@ -312,7 +312,7 @@ func (c *Client) Pricing(ctx context.Context, auth Auth) (PricingData, error) {
 			out.Groups, err = c.Call(ctx, auth, http.MethodGet, "/api/v1/groups/rates", nil)
 			var unsupported *Error
 			if len(out.Raw) != 0 && errors.As(err, &unsupported) && unsupported.Kind == "unsupported" {
-				// 模型广场已携带账号倍率，兼容没有独立倍率接口的站点。
+				// 保留空缺的倍率表，归一化时仅采用广场明确标注了账号倍率的分组。
 				err = nil
 			}
 		}
