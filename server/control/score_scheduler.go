@@ -62,6 +62,8 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	// 旧客户端可能省略或关闭负载选项。新预览必须明确展示两项，旧预览仍需重新确认。
 	p.AdjustLoad = true
+	p.IntervalSeconds = p.resolvedIntervalSeconds()
+	p.PriorityTiers = p.resolvedPriorityTiers()
 	if !p.valid() {
 		problem(w, invalidAdminInput())
 		return
@@ -123,7 +125,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 				a = detail.public()
 			}
 		}
-		target := schedulerTarget(a)
+		target := schedulerTarget(a, p.PriorityTiers)
 		state.Targets = append(state.Targets, target)
 		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
 	}
@@ -250,7 +252,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
 			if accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page"); accountsErr == nil {
 				if excluded, excludedErr := s.scoreExclusions(ctx, panel.site.ID); excludedErr == nil {
-					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, samples)
+					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, samples, initial.Policy.resolvedPriorityTiers())
 					_ = s.store.WithLock(ctx, schedulerKind, func() error {
 						rec, state, err := s.scoreState(ctx)
 						if err != nil || !state.Enabled || state.Revision != initial.Revision {
@@ -279,7 +281,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 				return err
 			}
 			if offset == 0 {
-				if state.Checked != nil && page.ReadAt.Sub(*state.Checked) < 45*time.Second && readErr == nil {
+				if state.Checked != nil && page.ReadAt.Sub(*state.Checked) < time.Duration(state.Policy.resolvedIntervalSeconds())*time.Second && readErr == nil {
 					stop = true
 					return nil
 				}
@@ -334,7 +336,11 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	}
 }
 
-func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, samples map[string][]scoreSample) []scheduleTarget {
+func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, samples map[string][]scoreSample, tiersArg ...priorityTiers) []scheduleTarget {
+	tiers := defaultPriorityTiers()
+	if len(tiersArg) > 0 {
+		tiers = tiersArg[0]
+	}
 	groups := map[string]bool{}
 	seen := map[string]bool{}
 	byID := make(map[string]nativeAccount, len(accounts))
@@ -343,7 +349,7 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 	}
 	for i := range targets {
 		if account, ok := byID[targets[i].ID]; ok {
-			targets[i].upgradePriority(account.public())
+			targets[i].upgradePriority(account.public(), tiers)
 		}
 	}
 	for _, target := range targets {
@@ -368,7 +374,7 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 			continue
 		}
 		a := account.public()
-		targets = append(targets, schedulerTarget(a))
+		targets = append(targets, schedulerTarget(a, tiers))
 		seen[id] = true
 	}
 	slices.SortFunc(targets, func(a, b scheduleTarget) int { return strings.Compare(a.ID, b.ID) })
@@ -484,7 +490,7 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		}
 		current := native.public()
 		// 列表读取失败或未包含目标时，仍可用写入前的账户详情核对旧规则。
-		t.upgradePriority(current)
+		t.upgradePriority(current, p.resolvedPriorityTiers())
 		validRows := rows
 		if len(rows) > 0 {
 			validRows = make([]scoreSample, 0, len(rows))

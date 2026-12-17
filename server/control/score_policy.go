@@ -11,18 +11,59 @@ import (
 const scoreHalfLife = 1
 
 type scorePolicy struct {
-	Model      string  `json:"model"`
-	Metric     string  `json:"metric"`
-	Target     float64 `json:"target"`
-	Price      float64 `json:"price"`
-	Speed      int     `json:"speed"`
-	AdjustLoad bool    `json:"adjust_load"`
+	Model           string        `json:"model"`
+	Metric          string        `json:"metric"`
+	Target          float64       `json:"target"`
+	Price           float64       `json:"price"`
+	Speed           int           `json:"speed"`
+	AdjustLoad      bool          `json:"adjust_load"`
+	IntervalSeconds int           `json:"interval_seconds,omitempty"`
+	PriorityTiers   priorityTiers `json:"priority_tiers,omitempty"`
+}
+
+type priorityTier struct {
+	Min  int `json:"min"`
+	Step int `json:"step"`
+}
+
+type priorityTiers struct {
+	Overnight priorityTier `json:"overnight"`
+	LongTerm  priorityTier `json:"long_term"`
+	Ordinary  priorityTier `json:"ordinary"`
+	Self      priorityTier `json:"self"`
+}
+
+func defaultPriorityTiers() priorityTiers {
+	return priorityTiers{Overnight: priorityTier{Min: 0, Step: 25}, LongTerm: priorityTier{Min: 500, Step: 25}, Ordinary: priorityTier{Min: 1000, Step: 500}, Self: priorityTier{Min: 11000, Step: 25}}
+}
+
+func (p scorePolicy) resolvedIntervalSeconds() int {
+	if p.IntervalSeconds <= 0 {
+		return 60
+	}
+	return p.IntervalSeconds
+}
+
+func (p scorePolicy) resolvedPriorityTiers() priorityTiers {
+	if p.PriorityTiers == (priorityTiers{}) {
+		return defaultPriorityTiers()
+	}
+	return p.PriorityTiers
+}
+
+func (t priorityTiers) valid() bool {
+	for _, item := range []priorityTier{t.Overnight, t.LongTerm, t.Ordinary, t.Self} {
+		if item.Min < 0 || item.Min > 1000000 || item.Step < 1 || item.Step > 1000000 || item.Min+19*item.Step > 1000000 {
+			return false
+		}
+	}
+	return t.Overnight.Min+19*t.Overnight.Step < t.LongTerm.Min && t.LongTerm.Min+19*t.LongTerm.Step < t.Ordinary.Min && t.Ordinary.Min+19*t.Ordinary.Step < t.Self.Min
 }
 
 func (p scorePolicy) valid() bool {
 	return p.AdjustLoad && p.Model != "" && len(p.Model) <= 256 && strings.TrimSpace(p.Model) == p.Model &&
 		(p.Metric == "duration_ms" || p.Metric == "first_token_ms") &&
-		p.Target >= 0.5 && p.Target <= 60 && p.Price >= 0.01 && p.Price <= 5 && p.Speed >= 10 && p.Speed <= 90
+		p.Target >= 0.5 && p.Target <= 60 && p.Price >= 0.01 && p.Price <= 5 && p.Speed >= 10 && p.Speed <= 90 && p.resolvedIntervalSeconds() >= 5 && p.resolvedIntervalSeconds() <= 300 && p.resolvedPriorityTiers().valid()
 }
 
 type scheduleTarget struct {
@@ -134,25 +175,31 @@ func schedulerLoad(a managedAccount) *int {
 	return &base
 }
 
-func schedulerTarget(a managedAccount) scheduleTarget {
+func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget {
 	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	tiers := defaultPriorityTiers()
+	if len(tiersArg) > 0 {
+		tiers = tiersArg[0]
+	}
 	switch schedulerPriorityProfile(a) {
 	case "overnight":
-		t.MinPriority, t.PriorityStep = 0, 25
+		t.MinPriority, t.PriorityStep = tiers.Overnight.Min, tiers.Overnight.Step
 	case "long_term":
-		t.MinPriority, t.PriorityStep = 500, 25
+		t.MinPriority, t.PriorityStep = tiers.LongTerm.Min, tiers.LongTerm.Step
 	case "self":
-		t.MinPriority, t.PriorityStep = 10000, 25
+		t.MinPriority, t.PriorityStep = tiers.Self.Min, tiers.Self.Step
+	default:
+		t.MinPriority, t.PriorityStep = tiers.Ordinary.Min, tiers.Ordinary.Step
 	}
 	return t
 }
 
 // 0.7.0 没有保存步长，且把「自用」归入普通渠道。只迁移一次，保留原有写入快照和负载基准。
-func (t *scheduleTarget) upgradePriority(a managedAccount) {
+func (t *scheduleTarget) upgradePriority(a managedAccount, tiersArg ...priorityTiers) {
 	if t.PriorityStep != 0 || a.ID <= 0 || t.ID != strconv.FormatInt(a.ID, 10) {
 		return
 	}
-	updated := schedulerTarget(a)
+	updated := schedulerTarget(a, tiersArg...)
 	if t.Identity != updated.Identity &&
 		!(schedulerPriorityProfile(a) == "self" && t.Identity == schedulerIdentityForProfile(a, "ordinary")) {
 		return
@@ -162,11 +209,11 @@ func (t *scheduleTarget) upgradePriority(a managedAccount) {
 }
 
 func targetPriority(t scheduleTarget, score int) int {
-	priority := scorePriority(score)
-	if t.PriorityStep == 25 {
-		return t.MinPriority + priority/500*t.PriorityStep
+	band := 19 - min(19, max(0, score)/5)
+	if t.PriorityStep > 0 {
+		return t.MinPriority + band*t.PriorityStep
 	}
-	return max(t.MinPriority, priority)
+	return max(t.MinPriority, scorePriority(score))
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {

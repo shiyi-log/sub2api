@@ -108,8 +108,8 @@ func (v nativeAccount) public() managedAccount {
 		priority = *v.Priority
 	}
 	var loadFactor *int
-	// 完整管理员接口会省略空负载，受限接口则返回 null。格式错误时不能按默认负载处理。
-	canReadLoad := v.UpdatedAt != nil
+	// 受限管理接口可能省略负载因子，但明确返回的并发容量可作为安全基准。
+	canReadLoad := v.UpdatedAt != nil || (len(v.LoadFactor) == 0 && v.Concurrency != nil && *v.Concurrency > 0)
 	if len(v.LoadFactor) > 0 {
 		canReadLoad = json.Unmarshal(v.LoadFactor, &loadFactor) == nil
 	}
