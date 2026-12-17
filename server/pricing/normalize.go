@@ -69,6 +69,10 @@ func Sub2API(raw, userGroupRates json.RawMessage) ([]Quote, error) {
 	}
 	result := []Quote{}
 	for _, group := range plaza.Groups {
+		// 空对象表示已确认没有专属倍率。未取得倍率表时，公开倍率不能代替账号价。
+		if overrides == nil && group.UserRate == "" {
+			continue
+		}
 		result = addSub2Quotes(result, group, group.Models, overrides, "sub2api", BasisCurrency)
 	}
 	return result, nil
