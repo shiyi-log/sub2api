@@ -70,7 +70,7 @@ var (
 )
 
 // defaultClientSecret 可通过环境变量 ANTIGRAVITY_OAUTH_CLIENT_SECRET 配置
-var defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+var defaultClientSecret = ""
 
 func init() {
 	// 从环境变量读取版本号，未设置则使用默认值
