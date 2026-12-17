@@ -127,21 +127,14 @@ func (s *Server) reconcileProbe(ctx context.Context, row Record, k GatewayKey) e
 	if status == "billing_pending" {
 		return nil
 	}
-	// 进程在模型请求返回前重启时，仅有账单只能证明发生过扣费，不能证明完整推理成功。
-	// 因此继续展示账单，但不把无法确认响应状态的样本送入动态评分。
-	if status == "ok" {
-		var check probeAttempt
-		if err = json.Unmarshal(record.Data, &check); err != nil {
-			return err
-		}
-		if !check.InferenceSucceeded {
-			status = "inference_unconfirmed"
-		}
-	}
 	// 重启可能发生在计费后、保存耗时前。以本轮尝试为准，不能沿用先前手动测速的模型或时间。
 	var a probeAttempt
 	if err = json.Unmarshal(record.Data, &a); err != nil {
 		return err
+	}
+	// 已有账单但缺少成功响应时，保留扣费信息，不给调用打分。
+	if status == "ok" && !a.InferenceSucceeded {
+		status = "inference_unconfirmed"
 	}
 	k.ProbedModel, k.ProbedProtocol, k.ProbeSource = a.Model, a.Protocol, a.Source
 	if k.ProbedAt == nil || k.ProbedAt.Before(a.Started) {
