@@ -344,7 +344,9 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 	for i := range targets {
 		if len(targets[i].GroupIDs) == 0 {
 			if account, ok := byID[targets[i].ID]; ok {
+				// 兼容旧状态，首次读取到完整账户后补齐身份和固定优先级规则。
 				updated := schedulerTarget(account.public())
+				targets[i].Identity = updated.Identity
 				targets[i].GroupIDs = updated.GroupIDs
 				targets[i].MinPriority = updated.MinPriority
 				targets[i].FixedPriority = updated.FixedPriority

@@ -41,6 +41,21 @@ func TestNonStreamingScoreTiming(t *testing.T) {
 	}
 }
 
+func TestScoreLatestSampleWeight(t *testing.T) {
+	now := time.Now().UTC()
+	fastMS, fastPrice := int64(500), 0.05
+	slowMS, slowPrice := int64(20000), 1.0
+	p := scorePolicy{Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50}
+	rows := []scoreSample{
+		{ID: "new", CreatedAt: now, FirstTokenMS: &fastMS, UpstreamRatio: &fastPrice},
+		{ID: "old", CreatedAt: now.Add(-time.Second), FirstTokenMS: &slowMS, UpstreamRatio: &slowPrice},
+	}
+	_, score := p.evaluate(rows)
+	if score == nil || *score <= 50 {
+		t.Fatalf("最新账单权重未明显提高，得分 %v", score)
+	}
+}
+
 func TestScorePriorityBands(t *testing.T) {
 	for band := 0; band < 20; band++ {
 		low, high := 95-5*band, 99-5*band
