@@ -4,7 +4,7 @@ import { RotateCw } from '@vben-core/icons';
 import { Badge, Button, Card, Input, Switch, Textarea } from '@vben-core/shadcn-ui';
 import AdminPage from '../components/AdminPage.vue';
 import AdminSelect from '../components/AdminSelect.vue';
-import { api, segment } from '../api';
+import { api, RequestError, segment } from '../api';
 import type { Account, Site } from '../domain';
 import { localTime, siteKinds, tokens } from '../domain';
 import { useWork } from '../workflow';
@@ -91,7 +91,15 @@ async function refreshAdmin(): Promise<void> {
   }
   if (selected.kind === 'sub2api') {
     await runAdmin(async () => {
-      groups.value = (await api<AdminGroup[]>(adminPath('groups'))) ?? [];
+      try {
+        groups.value = (await api<AdminGroup[]>(adminPath('groups'))) ?? [];
+      } catch (failure) {
+        if (failure instanceof RequestError && ['network', 'blocked_address'].includes(failure.code)
+          && new URL(selected.base_url).hostname.endsWith('.orb.local')) {
+          throw new Error('无法连接本地原站。请确认原站运行正常，并核对 OrbStack 当前地址、管理台的 extra_hosts 映射和 MANAGER_ALLOW_PRIVATE_CIDRS。');
+        }
+        throw failure;
+      }
     });
     return;
   }
@@ -203,7 +211,7 @@ onMounted(() => {
 
     <Card class="table-card">
       <header class="section-heading">
-        <h2>站点管理配置</h2>
+        <h2>站点管理配置 <span v-if="groups.length" class="tag">{{ groups.length }} 个分组</span></h2>
         <div class="toolbar">
           <label for="group-admin-site">站点</label>
           <AdminSelect id="group-admin-site" v-model="adminSiteId" :options="adminSiteOptions"
