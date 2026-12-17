@@ -287,22 +287,21 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 	cancel()
 	finished := time.Now().UTC()
 	// 先保存响应完整性，再核对账单。写入失败时仍保留实际账单，但排除动态评分。
-	var storedAttempt probeAttempt
-	if json.Unmarshal(attempt.Data, &storedAttempt) == nil {
-		storedAttempt.InferenceSucceeded = callErr == nil
-		attempt.Data = jsonData(storedAttempt)
-		if _, saveErr := s.store.Update(ctx, attempt); saveErr != nil && callErr == nil {
-			callErr = issue(500, "probe_result_unconfirmed", "请求已发出但结果保存失败")
+	if callErr == nil {
+		var successful probeAttempt
+		if err = json.Unmarshal(attempt.Data, &successful); err != nil {
+			return err
 		}
-	} else if callErr == nil {
-		callErr = issue(500, "probe_result_unconfirmed", "请求已发出但结果保存失败")
+		successful.InferenceSucceeded = true
+		attempt.Data = jsonData(successful)
+		updated, saveErr := s.store.Update(ctx, attempt)
+		if saveErr != nil {
+			return saveErr
+		}
+		attempt = updated
 	}
-	receipt, status := probeReceiptFor(ctx, panel, attempt)
-	// 请求已经发出时，即使模型网关报错，也要保留待核状态并继续只读查询账单。
-	// 异步写入的部分用量不能证明完整响应，匹配到账单后单独提示推理未确认。
-	if status == "ok" && callErr != nil {
-		status = "inference_unconfirmed"
-	}
+	// 网关报错后也可能延迟扣费。未拿到账单前保留待核状态，后续只读查询。
+	receipt, status := s.probeReceiptFor(ctx, panel, attempt)
 	action := "key.probe_scheduled"
 	if config.IdleOnly {
 		action = "key.probe_idle"

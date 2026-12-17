@@ -15,6 +15,7 @@ const probeAttemptKind = "probe_attempt"
 
 // 保留发出时的外站归属，改名、解绑、轮换密钥后仍能核对历史账单。这里不复制原站账单或推理内容。
 type probeAttempt struct {
+	VerifiedBillID     string    `json:"verified_bill_id,omitempty"`
 	Site               string    `json:"site"`
 	Group              string    `json:"group"`
 	Source             string    `json:"source"`
@@ -71,7 +72,7 @@ func (s *Server) labelProbeBills(ctx context.Context, siteID string, items []rem
 		if ok {
 			// 即使本轮路由或响应核验失败，原始标记仍要让账单行显示为补测，便于查账。
 			b.ProbeSource, b.ProbeSite, b.ProbeGroup = a.Source, a.Site, a.Group
-			b.ProbeMatched = a.matches(*b) && a.InferenceSucceeded
+			b.ProbeMatched = a.VerifiedBillID == b.ID && a.matches(*b) && a.InferenceSucceeded
 			b.ProbeUnverified = !b.ProbeMatched
 		}
 	}
@@ -92,7 +93,7 @@ func probeBillingQuery(start time.Time) remote.BillingQuery {
 }
 
 // 每次只重读用量接口。响应超时或账单异步写入时，不能靠补发推理来确认是否计费。
-func probeReceiptFor(ctx context.Context, panel localPanel, record Record) (probeReceipt, string) {
+func (s *Server) probeReceiptFor(ctx context.Context, panel localPanel, record Record) (probeReceipt, string) {
 	var a probeAttempt
 	if record.Scope != panel.site.ID || json.Unmarshal(record.Data, &a) != nil {
 		return probeReceipt{}, "billing_mismatch"
@@ -114,6 +115,20 @@ func probeReceiptFor(ctx context.Context, panel localPanel, record Record) (prob
 	if result.ProbeBillID == "" {
 		return result, "billing_pending"
 	}
+	if !a.InferenceSucceeded {
+		return result, "inference_unconfirmed"
+	}
+	// 只有查完整个时间窗并找到唯一账单后才允许该笔进入评分和比价。
+	if a.VerifiedBillID != "" && a.VerifiedBillID != result.ProbeBillID {
+		return probeReceipt{}, "billing_mismatch"
+	}
+	if a.VerifiedBillID == "" {
+		a.VerifiedBillID = result.ProbeBillID
+		record.Data = jsonData(a)
+		if _, err = s.store.Update(ctx, record); err != nil {
+			return probeReceipt{}, "billing_pending"
+		}
+	}
 	return result, "ok"
 }
 
@@ -126,7 +141,7 @@ func (s *Server) reconcileProbe(ctx context.Context, row Record, k GatewayKey) e
 	if err != nil {
 		return err
 	}
-	receipt, status := probeReceiptFor(ctx, panel, record)
+	receipt, status := s.probeReceiptFor(ctx, panel, record)
 	if status == "billing_pending" {
 		return nil
 	}
@@ -134,10 +149,6 @@ func (s *Server) reconcileProbe(ctx context.Context, row Record, k GatewayKey) e
 	var a probeAttempt
 	if err = json.Unmarshal(record.Data, &a); err != nil {
 		return err
-	}
-	// 已有账单但缺少成功响应时，保留扣费信息，不给调用打分。
-	if status == "ok" && !a.InferenceSucceeded {
-		status = "inference_unconfirmed"
 	}
 	k.ProbedModel, k.ProbedProtocol, k.ProbeSource = a.Model, a.Protocol, a.Source
 	if k.ProbedAt == nil || k.ProbedAt.Before(a.Started) {
