@@ -30,22 +30,31 @@ export function sortGroups<T extends { first: RequestSample; rows: RequestSample
     || b.rows.length - a.rows.length);
 }
 
-export type LiveSample = RequestSample & { duration_fallback?: boolean; created_at: string; upstream_ratio: number | null };
+export type LiveSample = RequestSample & {
+  duration_fallback?: boolean; created_at: string; upstream_ratio: number | null;
+  probe_valid_until?: string;
+};
 export type LivePage = { items: LiveSample[]; read_at: string; truncated: boolean };
 export type ScoreGroup = { id: string; name: string; status: string; platform: string };
 export const sampleLimit = 20;
-export const halfLife = 5;
+export const halfLife = 1;
 export const windowMs = 3_600_000;
 
 export function recentSamples(items: LiveSample[], now: number) {
-  const seen = new Set<string>();
+  const seen = new Map<string, Set<string>>();
   return items.filter(row => {
     const age = now - Date.parse(row.created_at);
-    return row.model && (row.account_id || row.account_name) && age >= 0 && age <= windowMs;
+    if (!row.model || !(row.account_id || row.account_name) || !Number.isFinite(age) || age < 0) return false;
+    if (row.probe_valid_until === undefined) return age <= windowMs;
+    return !!row.account_id && age > windowMs && Date.parse(row.probe_valid_until) > now;
   }).sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)
     || b.id.length - a.id.length || b.id.localeCompare(a.id)).filter(row => {
-    if (seen.has(row.id)) return false;
-    seen.add(row.id);
+    // 先处理近一小时的账单。仅在同一账户、模型没有新账单时沿用最近一条已核验补测。
+    const key = JSON.stringify([row.model, row.account_id || null, row.account_id ? null : row.account_name]);
+    const ids = seen.get(key);
+    if (ids && (row.probe_valid_until || ids.has(row.id))) return false;
+    if (ids) ids.add(row.id);
+    else seen.set(key, new Set([row.id]));
     return true;
   });
 }

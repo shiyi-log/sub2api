@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const scoreHalfLife = 1
+
 type scorePolicy struct {
 	Model      string  `json:"model"`
 	Metric     string  `json:"metric"`
@@ -24,25 +26,29 @@ func (p scorePolicy) valid() bool {
 }
 
 type scheduleTarget struct {
-	NeedsReview bool       `json:"needs_review,omitempty"`
-	ID          string     `json:"id"`
-	Priority    int        `json:"priority"`
-	Load        *int       `json:"load"`
-	Identity    string     `json:"identity"`
-	BaseLoad    *int       `json:"base_load"`
-	LastChange  *time.Time `json:"last_change,omitempty"`
-	LastScore   *int       `json:"last_score,omitempty"`
+	NeedsReview   bool       `json:"needs_review,omitempty"`
+	ID            string     `json:"id"`
+	GroupIDs      []string   `json:"group_ids,omitempty"`
+	Priority      int        `json:"priority"`
+	MinPriority   int        `json:"min_priority,omitempty"`
+	FixedPriority *int       `json:"fixed_priority,omitempty"`
+	Load          *int       `json:"load"`
+	Identity      string     `json:"identity"`
+	BaseLoad      *int       `json:"base_load"`
+	LastChange    *time.Time `json:"last_change,omitempty"`
+	LastScore     *int       `json:"last_score,omitempty"`
 }
 
 type scheduleDecision struct {
-	ID       string `json:"id"`
-	Samples  int    `json:"samples"`
-	Score    *int   `json:"score,omitempty"`
-	Before   int    `json:"before"`
-	Priority int    `json:"priority"`
-	Load     *int   `json:"load,omitempty"`
-	NextLoad *int   `json:"next_load,omitempty"`
-	Reason   string `json:"reason"`
+	ID              string     `json:"id"`
+	Samples         int        `json:"samples"`
+	Score           *int       `json:"score,omitempty"`
+	Before          int        `json:"before"`
+	Priority        int        `json:"priority"`
+	Load            *int       `json:"load,omitempty"`
+	NextLoad        *int       `json:"next_load,omitempty"`
+	ProbeValidUntil *time.Time `json:"probe_valid_until,omitempty"`
+	Reason          string     `json:"reason"`
 }
 
 // 与评分页的“按账户”保持一致，先选定最近 20 条，再分别计算耗时分和相对价格分。
@@ -63,7 +69,7 @@ func (p scorePolicy) evaluate(rows []scoreSample) (int, *int) {
 		if p.Metric == "duration_ms" || row.DurationFallback {
 			ms = row.DurationMS
 		}
-		weight := math.Exp2(-float64(i) / 5)
+		weight := math.Exp2(-float64(i) / scoreHalfLife)
 		timed, priced := ms != nil && *ms > 0, row.UpstreamRatio != nil && *row.UpstreamRatio >= 0
 		if timed {
 			speed += weight * 100 / (1 + float64(*ms)/(p.Target*1000))
@@ -89,10 +95,21 @@ func scorePriority(score int) int {
 	return (19 - min(19, max(0, score)/5)) * 500
 }
 
+func schedulerPriorityProfile(a managedAccount) string {
+	switch strings.TrimSpace(a.Name) {
+	case "过夜车":
+		return "overnight"
+	case "长效车":
+		return "long_term"
+	default:
+		return "ordinary"
+	}
+}
+
 func schedulerIdentity(a managedAccount) string {
 	ids := slices.Clone(a.GroupIDs)
 	slices.Sort(ids)
-	return adminSignature([]any{a.ID, a.Type, a.Platform, ids})
+	return adminSignature([]any{a.ID, a.Type, a.Platform, schedulerPriorityProfile(a), ids})
 }
 
 // 与网关 EffectiveLoadFactor 一致。缺少并发字段时无法核实默认值，不能猜测为 1。
@@ -111,11 +128,33 @@ func schedulerLoad(a managedAccount) *int {
 }
 
 func schedulerTarget(a managedAccount) scheduleTarget {
-	return scheduleTarget{ID: strconv.FormatInt(a.ID, 10), Identity: schedulerIdentity(a), Priority: a.Priority, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	switch strings.TrimSpace(a.Name) {
+	case "过夜车":
+		priority := 0
+		t.FixedPriority = &priority
+	case "长效车":
+		priority := 500
+		t.FixedPriority = &priority
+	}
+	return t
+}
+
+func targetPriority(t scheduleTarget, score int) int {
+	if t.FixedPriority != nil {
+		return *t.FixedPriority
+	}
+	return max(t.MinPriority, scorePriority(score))
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {
 	d := scheduleDecision{ID: target.ID, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
+	for _, row := range rows {
+		if row.ProbeValidUntil != nil {
+			d.ProbeValidUntil = row.ProbeValidUntil
+			break
+		}
+	}
 	d.Samples, d.Score = p.evaluate(rows)
 	currentLoad := schedulerLoad(a)
 	switch {
@@ -136,12 +175,13 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "已手动调整，请重新预览"
 	case d.Score == nil:
 		d.Reason = "没有同时具备有效耗时和价格的账单"
-	case target.LastChange != nil && now.Sub(*target.LastChange) < 5*time.Minute:
-		d.Reason = "冷却中"
-	case target.LastScore != nil && a.Priority == scorePriority(*d.Score) && math.Abs(float64(*d.Score-*target.LastScore)) < 5:
+	case target.FixedPriority != nil:
+		d.Priority = *target.FixedPriority
+		d.Reason = "固定优先级"
+	case target.LastScore != nil && a.Priority == targetPriority(target, *d.Score) && math.Abs(float64(*d.Score-*target.LastScore)) < 5:
 		d.Reason = "分差小于 5"
 	default:
-		d.Priority = scorePriority(*d.Score)
+		d.Priority = targetPriority(target, *d.Score)
 		// 每次都按开启时的基准缩放，避免把上轮结果再次放大或缩小。
 		next := int(min(10000, max(1, math.Round(float64(*target.BaseLoad)*float64(50+*d.Score)/100))))
 		d.NextLoad = &next

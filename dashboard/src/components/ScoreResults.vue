@@ -2,7 +2,7 @@
 import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
-import { groupCoverage, halfLife, minimumSamples, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
+import { groupCoverage, minimumSamples, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, groupName, seconds } from '../reportDisplay';
@@ -31,6 +31,7 @@ const visiblePending = computed(() => {
   return pending.value.slice(start, start + pageSize - visible.value.length);
 });
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
+const probeTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false });
 
 watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
 watch(pages, value => { page.value = Math.min(value, page.value); });
@@ -97,7 +98,7 @@ function label(row: LiveSample) {
           <thead><tr>
             <th>模型 / 上游账户</th><th v-if="scope === 'group'">分组 / 计费</th>
             <th>综合分</th><th>速度分</th><th>价格分</th>
-            <th>中位耗时 / P95</th><th>上游相对价</th><th>有效 / 最近</th><th>最新调用</th>
+            <th>中位耗时 / P95</th><th>上游相对价</th><th>有效 / 总样本</th><th>最新调用（北京时间）</th>
           </tr></thead>
           <tbody>
             <tr v-for="group in visible" :key="group.key">
@@ -124,7 +125,14 @@ function label(row: LiveSample) {
               </td>
               <td class="nonwrap">{{ ratio(group.ratio) }}</td>
               <td class="nonwrap">{{ group.paired }} / {{ group.rows.length }}</td>
-              <td class="nonwrap">{{ clock.format(new Date(group.first.created_at)) }}</td>
+              <td class="nonwrap">
+                <template v-if="group.first.probe_valid_until">
+                  <span class="tag">沿用补测</span>
+                  <span class="subtext">原调用 {{ probeTime.format(new Date(group.first.created_at)) }}</span>
+                  <span class="subtext">有效至 {{ probeTime.format(new Date(group.first.probe_valid_until)) }}</span>
+                </template>
+                <template v-else>{{ clock.format(new Date(group.first.created_at)) }}</template>
+              </td>
             </tr>
             <tr v-for="group in visiblePending" :key="'pending-' + group.id">
               <td>—</td>
@@ -137,7 +145,7 @@ function label(row: LiveSample) {
           </tbody>
         </table>
       </div>
-      <p v-else class="empty">{{ ready ? '最近一小时没有符合条件的调用，旧记录不会参与排名。' : '等待读取最新调用。' }}</p>
+      <p v-else class="empty">{{ ready ? '暂无符合条件的近期账单或可沿用的补测。' : '等待读取最新调用。' }}</p>
       <div v-if="pages > 1" class="pager">
         <Button variant="outline" size="sm" :disabled="page <= 1" @click="page--">上一页</Button>
         {{ page }} / {{ pages }}
@@ -147,7 +155,7 @@ function label(row: LiveSample) {
         <p>有 {{ minimumSamples }} 条账单同时包含有效耗时和上游相对价即可评分。非流式调用缺少首 Token 耗时时使用总耗时。两项都达到目标时综合分为 50。越快、越便宜，得分越高。</p>
         <details>
           <summary>查看计分方式和价格来源</summary>
-          <p>每次调用按 100 ÷（1 + 实际值 ÷ 目标值）分别打分。从最新一条往前，每 {{ halfLife }} 次权重减半。两项加权平均后按上方比例合成。中位耗时和 P95 不加权。</p>
+          <p>每次调用按 100 ÷（1 + 实际值 ÷ 目标值）分别打分。速度和价格从最新一条往前，每条权重减半。20 条完整账单中，最新一条约占 50%，最近三条合计约占 87.5%。两项加权平均后按上方比例合成。中位耗时和 P95 不加权。</p>
           <p>上游相对价为账户统计费用与标准费用的比值，按新旧加权。采用本机倍率快照，不能据此确认外站实际采购价。缺失数据不补零，仅统计已出账的调用。</p>
         </details>
       </footer>

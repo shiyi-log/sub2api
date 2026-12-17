@@ -2,8 +2,6 @@ package control
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"net/url"
@@ -50,8 +48,10 @@ func billingQuery(values url.Values, now time.Time) (remote.BillingQuery, error)
 
 type billingPage struct {
 	remote.BillingPage
-	Snapshot string    `json:"snapshot"`
-	ReadAt   time.Time `json:"read_at"`
+	Snapshot    string    `json:"snapshot"`
+	CacheID     string    `json:"cache_id,omitempty"`
+	CacheParent string    `json:"cache_parent,omitempty"`
+	ReadAt      time.Time `json:"read_at"`
 }
 
 func (s *Server) localBilling(w http.ResponseWriter, r *http.Request) {
@@ -74,14 +74,39 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 	if err != nil {
 		return billingPage{}, err
 	}
-	site, client, auth := panel.site, panel.client, panel.auth
-	// 实时查询不落库。翻页标识绑定本地站点、日期和每页条数，新增记录由界面按用量 ID 去重。
-	hash := sha256.Sum256(jsonData([]any{site.ID, q.Start, q.End, q.PageSize}))
-	snapshot := hex.EncodeToString(hash[:])
-	if received := query.Get("snapshot"); (q.Page > 1 || received != "") && received != snapshot {
+	site := panel.site
+	base := billingCacheBase(site, panel.auth, q)
+	received := query.Get("snapshot")
+	snapshot := base
+	if q.Page > 1 {
+		if _, cachedSnapshot := parseBillingSnapshot(received, base); cachedSnapshot {
+			cached, hit, cacheErr := s.readCachedBillingPage(ctx, panel, q, received, now)
+			if cacheErr != nil {
+				return billingPage{}, cacheErr
+			}
+			if hit {
+				if err := s.labelProbeBills(ctx, site.ID, cached.Items); err != nil {
+					return billingPage{}, err
+				}
+				return cached, nil
+			}
+			snapshot = received
+		} else if received != base {
+			return billingPage{}, issue(409, "billing_query_changed", "本地账单查询条件已变化，请重新读取。")
+		}
+	} else if received != "" && received != base {
 		return billingPage{}, issue(409, "billing_query_changed", "本地账单查询条件已变化，请重新读取。")
 	}
-	data, err := client.Billing(ctx, auth, q)
+
+	if q.Page == 1 && !billingCacheBypassed(ctx) {
+		if cached, ok := s.readFreshCachedBilling(ctx, panel, q, received, now); ok {
+			if err := s.labelProbeBills(ctx, site.ID, cached.Items); err != nil {
+				return billingPage{}, err
+			}
+			return cached, nil
+		}
+	}
+	data, err := s.directBillingPage(ctx, panel, q, snapshot, now)
 	if err != nil {
 		var upstream *remote.Error
 		if errors.As(err, &upstream) && upstream.Kind == "permission" {
@@ -89,10 +114,20 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 		}
 		return billingPage{}, err
 	}
-	if err := s.labelProbeBills(ctx, site.ID, data.Items); err != nil {
-		return billingPage{}, err
+	if data.Snapshot == "" {
+		data.Snapshot = snapshot
 	}
-	return billingPage{BillingPage: data, Snapshot: snapshot, ReadAt: now}, nil
+	if data.ReadAt.IsZero() {
+		data.ReadAt = now
+	}
+	return data, nil
+}
+
+type billingCacheBypassKey struct{}
+
+func billingCacheBypassed(ctx context.Context) bool {
+	bypassed, _ := ctx.Value(billingCacheBypassKey{}).(bool)
+	return bypassed
 }
 
 type localPanel struct {
