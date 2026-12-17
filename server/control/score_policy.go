@@ -31,6 +31,7 @@ type scheduleTarget struct {
 	GroupIDs      []string   `json:"group_ids,omitempty"`
 	Priority      int        `json:"priority"`
 	MinPriority   int        `json:"min_priority,omitempty"`
+	PriorityStep  int        `json:"priority_step,omitempty"`
 	FixedPriority *int       `json:"fixed_priority,omitempty"`
 	Load          *int       `json:"load"`
 	Identity      string     `json:"identity"`
@@ -101,15 +102,21 @@ func schedulerPriorityProfile(a managedAccount) string {
 		return "overnight"
 	case "长效车":
 		return "long_term"
+	case "自用":
+		return "self"
 	default:
 		return "ordinary"
 	}
 }
 
 func schedulerIdentity(a managedAccount) string {
+	return schedulerIdentityForProfile(a, schedulerPriorityProfile(a))
+}
+
+func schedulerIdentityForProfile(a managedAccount, profile string) string {
 	ids := slices.Clone(a.GroupIDs)
 	slices.Sort(ids)
-	return adminSignature([]any{a.ID, a.Type, a.Platform, schedulerPriorityProfile(a), ids})
+	return adminSignature([]any{a.ID, a.Type, a.Platform, profile, ids})
 }
 
 // 与网关 EffectiveLoadFactor 一致。缺少并发字段时无法核实默认值，不能猜测为 1。
@@ -131,18 +138,19 @@ func schedulerTarget(a managedAccount) scheduleTarget {
 	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
 	switch strings.TrimSpace(a.Name) {
 	case "过夜车":
-		priority := 0
-		t.FixedPriority = &priority
+		t.MinPriority, t.PriorityStep = 0, 25
 	case "长效车":
-		priority := 500
-		t.FixedPriority = &priority
+		t.MinPriority, t.PriorityStep = 500, 25
+	case "自用":
+		t.MinPriority, t.PriorityStep = 10000, 25
 	}
 	return t
 }
 
 func targetPriority(t scheduleTarget, score int) int {
-	if t.FixedPriority != nil {
-		return *t.FixedPriority
+	band := 19 - min(19, max(0, score)/5)
+	if t.PriorityStep > 0 {
+		return max(0, t.MinPriority+band*t.PriorityStep)
 	}
 	return max(t.MinPriority, scorePriority(score))
 }
@@ -175,13 +183,12 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "已手动调整，请重新预览"
 	case d.Score == nil:
 		d.Reason = "没有同时具备有效耗时和价格的账单"
-	case target.FixedPriority != nil:
-		d.Priority = *target.FixedPriority
-		d.Reason = "固定优先级"
-	case target.LastScore != nil && a.Priority == targetPriority(target, *d.Score) && math.Abs(float64(*d.Score-*target.LastScore)) < 5:
-		d.Reason = "分差小于 5"
 	default:
 		d.Priority = targetPriority(target, *d.Score)
+		if target.LastScore != nil && a.Priority == d.Priority && math.Abs(float64(*d.Score-*target.LastScore)) < 5 {
+			// 优先级同档时保留当前值，负载因子仍按最新得分计算。
+			d.Priority = a.Priority
+		}
 		// 每次都按开启时的基准缩放，避免把上轮结果再次放大或缩小。
 		next := int(min(10000, max(1, math.Round(float64(*target.BaseLoad)*float64(50+*d.Score)/100))))
 		d.NextLoad = &next
