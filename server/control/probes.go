@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"sub2api-manager/server/remote"
 )
 
 func activeGatewayKey(key GatewayKey, now time.Time) bool {
@@ -286,14 +284,10 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		callErr = issue(500, "probe_result_unconfirmed", "请求已发出但结果保存失败")
 	}
 	receipt, status := probeReceiptFor(ctx, panel, attempt)
+	// 请求已经发出时，即使模型网关报错，也要保留待核状态并继续只读查询账单。
+	// 异步写入的部分用量不能证明完整响应，匹配到账单后单独提示推理未确认。
 	if status == "ok" && callErr != nil {
-		status = keyErrorKind(callErr)
-	}
-	if status == "billing_pending" && callErr != nil {
-		var upstream *remote.Error
-		if errors.As(callErr, &upstream) && upstream.Status >= 400 {
-			status = keyErrorKind(callErr)
-		}
+		status = "inference_unconfirmed"
 	}
 	action := "key.probe_scheduled"
 	if config.IdleOnly {

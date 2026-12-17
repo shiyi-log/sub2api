@@ -80,6 +80,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		wrongAccount
 		failed
 		billedError
+		delayedBilledError
 		inFlight
 	)
 	const model = "gpt-6.3-astra"
@@ -91,6 +92,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		marker string
 	}
 	var latest atomic.Pointer[usage]
+	var delayedBillID, delayedBillReads atomic.Int32
 	entered, release := make(chan struct{}, 1), make(chan struct{})
 	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("定时任务不得向外站直接发送推理或查询账单")
@@ -114,7 +116,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 				t.Error("每次补测都应使用独立的核账标识")
 			}
 			id := 100 + calls.Add(1)
-			if state == billedError {
+			if state == billedError || state == delayedBilledError {
 				latest.Store(&usage{id: id, at: time.Now().UTC(), marker: r.UserAgent()})
 				w.WriteHeader(502)
 				return
@@ -185,6 +187,10 @@ func TestIdleProbeWorkflow(t *testing.T) {
 			}
 			items := []any{}
 			if row := latest.Load(); row != nil {
+				if state == delayedBilledError && row.id == delayedBillID.Load() && delayedBillReads.Add(1) == 1 {
+					data(map[string]any{"items": items, "total": 0})
+					return
+				}
 				ua := row.marker
 				account := 7
 				if state == wrongAccount {
@@ -435,6 +441,35 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	for _, sample := range scores.Items {
 		if sample.AccountID == "7" {
 			t.Fatal("失败响应不应进入评分")
+		}
+	}
+
+	due()
+	set(60, false, 200)
+	beforeDelayed := calls.Load()
+	delayedBillID.Store(100 + beforeDelayed + 1)
+	delayedBillReads.Store(0)
+	mode.Store(delayedBilledError)
+	s.runScheduledProbes(ctx)
+	if got := read(); got.ProbeStatus != "billing_pending" || got.ProbeAttemptID == "" || calls.Load() != beforeDelayed+1 {
+		t.Fatalf("502 与首次缺账后必须保持待核且不得重发，状态=%s，次数=%d，标记=%t，读取=%d", got.ProbeStatus, calls.Load(), got.ProbeAttemptID != "", delayedBillReads.Load())
+	}
+	mode.Store(normal)
+	s.runScheduledProbes(ctx)
+	if got := read(); got.ProbeStatus != "inference_unconfirmed" || got.ProbeBillID == "" || calls.Load() != beforeDelayed+1 {
+		t.Fatal("延迟账单到账后只核账并保留错误状态，不得当作成功或重发")
+	}
+	page, e = s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))
+	if e != nil || len(page.Items) != 1 || !page.Items[0].ProbeAttempt || page.Items[0].ProbeMatched {
+		t.Fatal("错误响应的延迟账单必须可查，但不能匹配成功样本")
+	}
+	scores, e = s.recentScores(ctx)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, sample := range scores.Items {
+		if sample.AccountID == "7" {
+			t.Fatal("错误响应的延迟账单不应评分")
 		}
 	}
 }
