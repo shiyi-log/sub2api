@@ -7,6 +7,7 @@ from pathlib import Path
 from hashlib import file_digest
 from unittest.mock import patch
 
+import caddy_config
 import versions as v
 
 
@@ -148,6 +149,24 @@ class StateTests(unittest.TestCase):
                 backup.assert_called_once()
                 recreate.assert_not_called()
                 self.assertEqual(v.selected(config.read_bytes()), 'sub2api-manager:old')
+
+
+class CaddyTests(unittest.TestCase):
+    def test_final_proxy_in_correct_site(self):
+        other = 'other.example.org {\n' + caddy_config.before + '}\n'
+        manager = 'manager.example.org {\n\tencode gzip\n' + caddy_config.before + '}\n'
+        result = caddy_config.configure(other + manager + other, 'manager.example.org', '192.0.2.1')
+        self.assertTrue(result.startswith(other + 'manager.example.org {\n\tencode gzip\n'))
+        self.assertTrue(result.endswith('}\n' + other))
+        self.assertEqual(result.count('reverse_proxy 192.0.2.1:9198'), 1)
+
+    def test_rejects_other_site_or_ambiguous_matches(self):
+        other = 'other.example.org {\n' + caddy_config.before + '}\n'
+        marker = 'manager.example.org {\n'
+        for example in (other, marker + '}\n' + other, 'alias.' + marker + caddy_config.before + '}\n',
+                        (marker + caddy_config.before + '}\n') * 2, marker + caddy_config.before * 2 + '}\n'):
+            with self.subTest(example=example), self.assertRaises(ValueError):
+                caddy_config.configure(example, 'manager.example.org')
 
 
 if __name__ == '__main__':

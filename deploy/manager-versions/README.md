@@ -1,6 +1,6 @@
 # 开发版在线版本管理
 
-本组件单独发布为 `manager-versions-v0.1.0`，适用于使用 Docker Compose 的 Linux amd64 管理台。管理台主程序沿用 `manager-v*` 发布渠道。先登录管理台，再进入同域名的 `/versions/`，选择「更新」或「降级」并确认。切换会短暂重建管理台容器。版本页会自动刷新。若管理台暂时不可用，登录校验恢复后会继续显示结果。
+本组件单独发布为 `manager-updater-v0.1.0`，适用于使用 Docker Compose 的 Linux amd64 管理台。管理台主程序沿用 `manager-v*` 发布渠道。先登录管理台，再进入同域名的 `/versions/`，选择「更新」或「降级」并确认。切换会短暂重建管理台容器。版本页会自动刷新。若管理台暂时不可用，登录校验恢复后会继续显示结果。
 
 ## 适用范围
 
@@ -13,7 +13,7 @@
 
 安装包包含部署模板。请先在隔离环境验证并备份管理库、配置、加密密钥与 Caddyfile。不要将现场配置和备份提交到仓库。
 
-1. 准备 Linux x86_64、Python 3.11 或更高版本、systemd、UFW、Docker Compose v2、Caddy、curl 和 flock。现有生产 Compose 文件应使用独立管理库，管理台镜像为本地固定标签并设置 `pull_policy: never`，容器位于固定地址。初次安装脚本要求存在站点配置副本，且入口为 `reverse_proxy manager:8098`，具体格式见 [install.sh](install.sh)。
+1. 准备 Linux x86_64、Python 3.11 或更高版本、systemd、UFW、Docker Compose v2、Caddy、curl 和 flock。现有生产 Compose 文件应使用独立管理库，管理台镜像为本地固定标签并设置 `pull_policy: never`，容器位于固定地址。初次安装脚本要求存在站点配置副本，且入口为 `reverse_proxy manager:8098`，具体格式见 [caddy_config.py](caddy_config.py) 中的 `before`。
 2. 在 `versions.py` 和 `install.sh` 中替换示例域名 `manager.example.invalid` 和 `gateway.example.invalid`。保留管理台 HTTPS 与安全 Cookie。核对 Caddy 容器名、配置路径、站点副本路径和管理台项目路径。
 3. 同步调整 `versions.py`、`install.sh`、`smoke.sh` 及 systemd 服务中的示例网桥地址和容器名。管理台专用网络示例为 `172.28.90.0/28`，测试网络示例为 `172.28.91.0/28`。只允许指定 Caddy 容器访问内网版本服务。
 4. 核对本机初始镜像内的程序与静态文件是否和 0.6.2 发布包一致。将 `BASE` 设置为对应镜像标签，将 `BASE_ID` 中的占位符替换为已核对的 Docker 镜像 ID 的 64 位十六进制部分。镜像 ID 与压缩包 SHA256 各自独立。运行 `bash install.sh` 需要 root 权限，保留占位符时脚本会拒绝安装。已安装实例请保留现场配置和状态，避免重复初始化。
