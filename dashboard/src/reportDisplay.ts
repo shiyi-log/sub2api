@@ -13,7 +13,7 @@ function displayName(name: string | undefined, id: string | undefined, fallback:
 export function accountName(row: SampleIdentity) {
   return displayName(row.account_name, row.account_id, '上游账户');
 }
-export function groupName(row: SampleIdentity) {
+export function groupName(row: Pick<SampleIdentity, 'group_id' | 'group_name'>) {
   return displayName(row.group_name, row.group_id, '分组');
 }
 export function rate(row: SampleIdentity) {

@@ -58,20 +58,22 @@ test('分组保留历史倍率、模型、扣费来源，余额精确到 18 位�
   assert.equal(sumCosts([record(8, { cost: '9007199254740993' }), record(9)]), '9007199254740993.01');
 });
 
-test('同一上游账户的分组两档历史倍率各有三条消费时，两档都不评分', () => {
+test('同一上游账户的两档历史倍率分别按各自消费评分', () => {
   const rows = [0.25, 0.25, 0.25, 0.5, 0.5, 0.5].map((rate_multiplier, i) =>
     record(i, { account_id: '11', rate_multiplier }));
   const stats = [...groupSamples(rows).values()].map(group => experience(group, 'duration_ms', 10, true));
-  assert.deepEqual(stats.map(({ samples, score }) => [samples, score]), [[3, null], [3, null]]);
+  assert.deepEqual(stats.map(({ samples, score }) => [samples, score]), [[3, 100], [3, 100]]);
 });
 
-test('临界值计入达标和较慢，排除缺失耗时，样本不足或未读完不评分', () => {
+test('临界值计入达标和较慢，单条有效耗时即可评分，无有效耗时或未读完不评分', () => {
   const rows = [1000, 2000, 2001, 8000, 8001, null, 0].map((duration_ms, i) => record(i, { duration_ms }));
   assert.deepEqual(experience(rows, 'duration_ms', 2, true),
     { score: 60, samples: 5, fast: 2, fair: 2, slow: 1, median: 2001, p95: 8001 });
   assert.equal(experience(rows, 'first_token_ms', 2, true).score, 100);
   assert.equal(experience(rows, 'duration_ms', 2, false).score, null);
-  assert.equal(experience(rows.slice(0, 4), 'duration_ms', 2, true).score, null);
+  assert.equal(experience(rows.slice(0, 1), 'duration_ms', 2, true).score, 100);
+  assert.equal(experience(rows.slice(5), 'duration_ms', 2, true).score, null);
+  assert.equal(experience([], 'duration_ms', 2, true).score, null);
   assert.equal(experience(rows, 'duration_ms', 0.1, true).score, 0);
 });
 

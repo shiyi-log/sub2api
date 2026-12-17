@@ -1,7 +1,7 @@
 import type { RequestSample } from './requestSamples';
 
 export type Metric = 'duration_ms' | 'first_token_ms';
-export const minimumSamples = 5;
+export const minimumSamples = 1;
 
 export function experience(rows: RequestSample[], metric: Metric, targetSeconds: number, complete: boolean) {
   const times = rows.map(row => row[metric]).filter((v): v is number => v !== null && Number.isFinite(v) && v > 0).sort((a, b) => a - b);
@@ -30,8 +30,9 @@ export function sortGroups<T extends { first: RequestSample; rows: RequestSample
     || b.rows.length - a.rows.length);
 }
 
-export type LiveSample = RequestSample & { created_at: string; upstream_ratio: number | null };
+export type LiveSample = RequestSample & { duration_fallback?: boolean; created_at: string; upstream_ratio: number | null };
 export type LivePage = { items: LiveSample[]; read_at: string; truncated: boolean };
+export type ScoreGroup = { id: string; name: string; status: string; platform: string };
 export const sampleLimit = 20;
 export const halfLife = 5;
 export const windowMs = 3_600_000;
@@ -64,8 +65,12 @@ export function scoreRoutes(items: LiveSample[], metric: Metric, targetSeconds: 
   const groups = [...buckets].map(([key, rows]) => {
     const first = rows[0]!;
     let speed = 0, speedMass = 0, price = 0, priceMass = 0, ratio = 0, paired = 0, priced = 0;
-    const stats = experience(rows, metric, targetSeconds, false);
-    for (const [index, row] of rows.entries()) {
+    // 保留原始首 Token，只有服务端确认的非流式账单才用完整耗时代替。
+    const timedRows = metric === 'first_token_ms'
+      ? rows.map(row => row.duration_fallback ? { ...row, first_token_ms: row.duration_ms } : row)
+      : rows;
+    const stats = experience(timedRows, metric, targetSeconds, false);
+    for (const [index, row] of timedRows.entries()) {
       const ms = row[metric];
       const cost = row.upstream_ratio;
       const weight = 2 ** (-index / halfLife);
@@ -93,4 +98,19 @@ export function scoreRoutes(items: LiveSample[], metric: Metric, targetSeconds: 
     };
   });
   return sortGroups(groups);
+}
+
+// 根据筛选后的全部排名项统计覆盖情况，目录只补齐缺席分组，不生成调用或分数。
+export function groupCoverage(routes: ReturnType<typeof scoreRoutes>, directory?: ScoreGroup[]) {
+  const configured = new Map(directory?.map(group => [group.id, group]));
+  const seen = new Set<string>();
+  const scored = new Set<string>();
+  for (const { first, stats } of routes) {
+    const key = first.group_id || (first.group_name && `name:${first.group_name}`);
+    if (!key) continue;
+    seen.add(key);
+    if (stats.score !== null) scored.add(key);
+  }
+  const pending = [...configured.values()].filter(group => !seen.has(group.id));
+  return { configured, pending, scored: scored.size, total: seen.size + pending.length };
 }
