@@ -31,6 +31,7 @@ export type GatewayKey = ProbeBill & {
   idle_next_at?: string;
   probed_protocol?: string;
   probe_started_at?: string;
+  probe_attempt_id?: string;
   probe_schedule?: ProbeSchedule;
   probe_route_ready?: boolean;
   probe_route_configured?: boolean;
