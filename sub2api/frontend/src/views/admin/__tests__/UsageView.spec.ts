@@ -1,10 +1,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
+import writeExcelFile, { type Row } from 'write-excel-file/browser'
 
 import UsageView from '../UsageView.vue'
 
-const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery, aoaToSheet, sheetAddAoa, saveAs, xlsxWrite } = vi.hoisted(() => {
+const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery, saveAs } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -20,10 +21,7 @@ const { list, exportList, getStats, getSnapshotV2, getById, getModelStats, listE
     getModelStats: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
-		aoaToSheet: vi.fn(() => ({})),
-		sheetAddAoa: vi.fn(),
 		saveAs: vi.fn(),
-		xlsxWrite: vi.fn(() => new Uint8Array([1, 2, 3])),
   }
 })
 
@@ -75,15 +73,7 @@ vi.mock('@/api/admin/usage', () => ({
 
 vi.mock('file-saver', () => ({ saveAs }))
 
-vi.mock('xlsx', () => ({
-	utils: {
-		aoa_to_sheet: aoaToSheet,
-		sheet_add_aoa: sheetAddAoa,
-		book_new: vi.fn(() => ({})),
-		book_append_sheet: vi.fn(),
-	},
-	write: xlsxWrite,
-}))
+vi.mock('write-excel-file/browser', { spy: true })
 
 vi.mock('@/api/admin/ops', () => ({
   listErrorLogs,
@@ -779,6 +769,8 @@ describe('admin UsageView ranking tab', () => {
 })
 
 describe('admin UsageView Excel export', () => {
+	const writer = vi.mocked<(rows: Row[], options: { sheet: string }) => { toBlob(): Promise<Blob> }>(writeExcelFile)
+
 	beforeEach(() => {
 		vi.useFakeTimers()
 		list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
@@ -807,10 +799,8 @@ describe('admin UsageView Excel export', () => {
 		})
 		getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
 		getModelStats.mockReset().mockResolvedValue({ models: [] })
-		aoaToSheet.mockClear()
-		sheetAddAoa.mockClear()
+		writer.mockClear()
 		saveAs.mockClear()
-		xlsxWrite.mockClear()
 	})
 
 	afterEach(() => {
@@ -831,7 +821,7 @@ describe('admin UsageView Excel export', () => {
 			expect.anything()
 		)
 
-		const headers = aoaToSheet.mock.calls[0][0][0]
+		const [headers, row] = writer.mock.calls[0][0]
 		expect(headers.slice(1, 3)).toEqual(['User', 'Username'])
 		expect(headers.slice(5, 9)).toEqual([
 			'Requested model',
@@ -839,10 +829,42 @@ describe('admin UsageView Excel export', () => {
 			'Upstream response model',
 			'Upstream model mismatch',
 		])
-		const row = sheetAddAoa.mock.calls[0][1][0]
 		expect(row.slice(1, 3)).toEqual(['alice@test.com', 'Alice'])
 		expect(row.slice(5, 9)).toEqual(['gpt-5.6-sol', 'gpt-5.5', 'gpt-5.4', 'Yes'])
 		expect(saveAs).toHaveBeenCalledTimes(1)
+		expect(writer).toHaveBeenCalledWith(expect.any(Array), { sheet: 'Usage' })
+		const [file, name] = saveAs.mock.calls[0]
+		expect(file.type).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+		expect(file.size).toBeGreaterThan(0)
+		expect(name).toMatch(/^usage_\d{4}-\d{2}-\d{2}_to_\d{4}-\d{2}-\d{2}\.xlsx$/)
+	})
+
+	it('多页记录按顺序合并，只写入一行表头', async () => {
+		const models = Array.from({ length: 101 }, (_, index) => `模型-${index}`)
+		const records = models.map(model => ({ model, total_cost: 0 }))
+		exportList.mockResolvedValueOnce({ items: records.slice(0, 100), total: 101 })
+			.mockResolvedValueOnce({ items: records.slice(100), total: 101 })
+		const wrapper = mountRouteFilteredUsageView()
+		await (wrapper.vm as any).exportToExcel()
+
+		const [headers, ...rows] = writer.mock.calls[0][0]
+		const column = headers.indexOf('Requested model')
+		expect(rows.map(row => row[column])).toEqual(models)
+		expect(saveAs).toHaveBeenCalledOnce()
+	})
+
+	it('页面关闭后不再下载仍在生成的报表', async () => {
+		const wrapper = mountRouteFilteredUsageView()
+		writer.mockImplementationOnce(() => ({
+			toBlob: async () => {
+				wrapper.unmount()
+				return new Blob()
+			},
+		}))
+		await (wrapper.vm as any).exportToExcel()
+
+		expect(writer).toHaveBeenCalledOnce()
+		expect(saveAs).not.toHaveBeenCalled()
 	})
 
 	it('exports numeric cost components for image and text-only requests', async () => {
@@ -856,8 +878,7 @@ describe('admin UsageView Excel export', () => {
 		const wrapper = mountRouteFilteredUsageView()
 		await (wrapper.vm as any).exportToExcel()
 
-		const headers = aoaToSheet.mock.calls[0][0][0]
-		const rows = sheetAddAoa.mock.calls[0][1]
+		const [headers, ...rows] = writer.mock.calls[0][0]
 		const costColumns = [
 			'admin.usage.inputCost', 'admin.usage.outputCost', 'usage.imageInputCost',
 			'usage.imageOutputCost', 'admin.usage.cacheReadCost', 'admin.usage.cacheCreationCost',
