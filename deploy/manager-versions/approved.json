@@ -1,0 +1,10 @@
+{
+  "0.6.1": {
+    "sha256": "9819d4e5dc072af005991780eeeb93bcfaf26733cf8aa82c72f91cc66f5f5b90",
+    "migrations": [1]
+  },
+  "0.6.2": {
+    "sha256": "bda70960156cc73c37478221323a8bad9cfcf94052c5ba7ece6c7c00c5e55af0",
+    "migrations": [1]
+  }
+}
