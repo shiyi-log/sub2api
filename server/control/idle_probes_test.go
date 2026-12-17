@@ -204,7 +204,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 				items = append(items, map[string]any{
 					"id": row.id, "model": model, "account_id": account, "group_id": 41,
 					"api_key_id": 90, "user_agent": ua, "created_at": row.at, "billing_type": 0,
-					"actual_cost": 0.00012, "input_tokens": 6, "output_tokens": 2, "duration_ms": 400,
+					"actual_cost": 0.00012, "total_cost": 0.0012, "account_rate_multiplier": 0.1, "stream": false, "input_tokens": 6, "output_tokens": 2, "duration_ms": 400,
 				})
 			}
 			if state == duplicateBill && len(items) == 1 {
@@ -350,8 +350,15 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		t.Fatalf("本地账单未标出补测分组：%v", err)
 	}
 	scores, err := s.recentScores(ctx)
-	if err != nil || len(scores.Items) != 1 || scores.Items[0].AccountID != "7" {
-		t.Fatal("已核账补测应按真实上游记录进入评分样本")
+	if err != nil || len(scores.Items) != 1 || scores.Items[0].AccountID != "7" || scores.Items[0].ID != "101" || !scores.Items[0].DurationFallback {
+		t.Fatal("核账成功的补测应恰好计入一次")
+	}
+	policy := scorePolicy{Model: model, Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	factor := 100
+	account := managedAccount{ID: 7, Priority: 50, LoadFactor: &factor, CanReadLoad: true, Status: "active", Schedulable: true}
+	decision := policy.decide(schedulerTarget(account), account, policy.samples(scores)["7"], scores.ReadAt)
+	if decision.Samples != 1 || decision.Reason != "" || decision.Score == nil || *decision.Score != 67 || decision.Priority != 3000 || loadValue(decision.NextLoad) != 117 {
+		t.Fatalf("单笔已核对的补测账单应参与双项调度 %+v", decision)
 	}
 
 	// 并发调度时关闭固定计划，已发送的请求必须留有审计，返回结果不能覆盖后续配置。

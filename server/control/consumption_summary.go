@@ -19,12 +19,14 @@ type consumptionEntry struct {
 }
 
 type consumptionPage struct {
-	Items    []consumptionEntry `json:"items"`
-	Total    int                `json:"total"`
-	Page     int                `json:"page"`
-	PageSize int                `json:"page_size"`
-	Snapshot string             `json:"snapshot"`
-	ReadAt   time.Time          `json:"read_at"`
+	Items       []consumptionEntry `json:"items"`
+	Total       int                `json:"total"`
+	Page        int                `json:"page"`
+	PageSize    int                `json:"page_size"`
+	Snapshot    string             `json:"snapshot"`
+	CacheID     string             `json:"cache_id,omitempty"`
+	CacheParent string             `json:"cache_parent,omitempty"`
+	ReadAt      time.Time          `json:"read_at"`
 }
 
 func (s *Server) consumptionSummary(w http.ResponseWriter, r *http.Request) {
@@ -35,7 +37,8 @@ func (s *Server) consumptionSummary(w http.ResponseWriter, r *http.Request) {
 	}
 	out := consumptionPage{
 		Items: make([]consumptionEntry, len(page.Items)), Total: page.Total, Page: page.Page,
-		PageSize: page.PageSize, Snapshot: page.Snapshot, ReadAt: page.ReadAt,
+		PageSize: page.PageSize, Snapshot: page.Snapshot, CacheID: page.CacheID,
+		CacheParent: page.CacheParent, ReadAt: page.ReadAt,
 	}
 	for i, row := range page.Items {
 		out.Items[i] = consumptionEntry{
