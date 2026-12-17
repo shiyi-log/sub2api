@@ -349,3 +349,31 @@ func TestPriceDataKeepsAuthenticatedRatesSeparate(t *testing.T) {
 		})
 	}
 }
+
+func TestSub2APIPricingFallsBackToChannelsWithoutReadingUsage(t *testing.T) {
+	calls := make([]string, 0, 4)
+	client := testClient(t, KindSub2API, false, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer demo" {
+			t.Error("missing read-only account request")
+		}
+		calls = append(calls, r.URL.Path)
+		switch r.URL.Path {
+		case "/mount/api/v1/model-plaza":
+			http.NotFound(w, r)
+		case "/mount/api/v1/channels/available":
+			fmt.Fprint(w, `{"code":0,"data":[{"platforms":[]}]}`)
+		case "/mount/api/v1/groups/rates":
+			fmt.Fprint(w, `{"code":0,"data":{"8":0.5}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	auth := Auth{Token: "demo"}
+	data, err := client.Pricing(context.Background(), auth)
+	if err != nil || len(data.Raw) > 0 || string(data.Channels) != `[{"platforms":[]}]` || string(data.Groups) != `{"8":0.5}` {
+		t.Fatalf("unexpected fallback: %+v, %v", data, err)
+	}
+	if len(calls) != 3 || calls[2] != "/mount/api/v1/groups/rates" {
+		t.Fatalf("pricing request called unexpected endpoints: %v", calls)
+	}
+}

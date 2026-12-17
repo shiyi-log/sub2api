@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"slices"
@@ -288,9 +289,10 @@ func (c *Client) legacyNewAPIModelCatalog(ctx context.Context, auth Auth) (map[s
 }
 
 type PricingData struct {
-	Raw    json.RawMessage
-	Status json.RawMessage
-	Groups json.RawMessage
+	Raw      json.RawMessage
+	Status   json.RawMessage
+	Groups   json.RawMessage
+	Channels json.RawMessage
 }
 
 func (c *Client) Pricing(ctx context.Context, auth Auth) (PricingData, error) {
@@ -299,8 +301,20 @@ func (c *Client) Pricing(ctx context.Context, auth Auth) (PricingData, error) {
 	switch c.kind {
 	case KindSub2API:
 		out.Raw, err = c.Call(ctx, auth, http.MethodGet, "/api/v1/model-plaza", nil)
+		if err != nil && auth.Token != "" {
+			var unsupported *Error
+			if !errors.As(err, &unsupported) || unsupported.Kind != "unsupported" {
+				return PricingData{}, err
+			}
+			out.Channels, err = c.Call(ctx, auth, http.MethodGet, "/api/v1/channels/available", nil)
+		}
 		if err == nil && auth.Token != "" {
 			out.Groups, err = c.Call(ctx, auth, http.MethodGet, "/api/v1/groups/rates", nil)
+			var unsupported *Error
+			if (len(out.Raw) != 0 || len(out.Channels) != 0) && errors.As(err, &unsupported) && unsupported.Kind == "unsupported" {
+				// 倍率表缺失时，广场只用明确的账号倍率，渠道报价始终仅供参考。
+				err = nil
+			}
 		}
 	case KindNewAPI:
 		out.Raw, err = c.newAPIPriceBody(ctx, auth)

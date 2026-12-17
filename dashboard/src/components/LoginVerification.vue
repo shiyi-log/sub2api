@@ -4,7 +4,7 @@ import { shallowRef, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api, segment } from '../api';
 
-const props = defineProps<{ siteId: string }>();
+const props = defineProps<{ siteId?: string }>();
 const turnstile = defineModel<string>({ required: true });
 const backendMode = shallowRef(false);
 const verification = shallowRef<'checking' | 'required' | 'disabled' | 'unknown'>('unknown');
@@ -12,6 +12,11 @@ const verification = shallowRef<'checking' | 'required' | 'disabled' | 'unknown'
 watch(() => props.siteId, async (id, previousId, onCleanup) => {
   backendMode.value = false;
   if (previousId !== undefined) turnstile.value = '';
+  // 通用网关首次添加面板时还没有可查询的站点编号，保留手工输入。
+  if (!id) {
+    verification.value = 'unknown';
+    return;
+  }
   const controller = new AbortController();
   onCleanup(() => controller.abort());
   verification.value = 'checking';

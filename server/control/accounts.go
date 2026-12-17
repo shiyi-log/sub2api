@@ -35,17 +35,18 @@ type AccountProfile struct {
 }
 
 type Account struct {
-	ID          string         `json:"id"`
-	SiteID      string         `json:"site_id"`
-	Name        string         `json:"name"`
-	RemoteID    string         `json:"remote_id"`
-	Profile     AccountProfile `json:"profile"`
-	Groups      []Group        `json:"groups"`
-	CheckedAt   *time.Time     `json:"checked_at,omitempty"`
-	CheckStatus string         `json:"check_status"`
-	CheckError  string         `json:"check_error,omitempty"`
-	PriceStatus string         `json:"price_status"`
-	KeysStatus  string         `json:"keys_status"`
+	ID             string         `json:"id"`
+	SiteID         string         `json:"site_id"`
+	Name           string         `json:"name"`
+	RemoteID       string         `json:"remote_id"`
+	Profile        AccountProfile `json:"profile"`
+	Groups         []Group        `json:"groups"`
+	CheckedAt      *time.Time     `json:"checked_at,omitempty"`
+	CheckStatus    string         `json:"check_status"`
+	CheckError     string         `json:"check_error,omitempty"`
+	PriceStatus    string         `json:"price_status"`
+	PriceCheckedAt *time.Time     `json:"price_checked_at,omitempty"`
+	KeysStatus     string         `json:"keys_status"`
 }
 
 type accountSecret struct {
