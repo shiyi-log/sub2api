@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+const scoreHalfLife = 1
+
 type scorePolicy struct {
 	Model      string  `json:"model"`
 	Metric     string  `json:"metric"`
@@ -67,7 +69,7 @@ func (p scorePolicy) evaluate(rows []scoreSample) (int, *int) {
 		if p.Metric == "duration_ms" || row.DurationFallback {
 			ms = row.DurationMS
 		}
-		weight := math.Exp2(-float64(i) / 5)
+		weight := math.Exp2(-float64(i) / scoreHalfLife)
 		timed, priced := ms != nil && *ms > 0, row.UpstreamRatio != nil && *row.UpstreamRatio >= 0
 		if timed {
 			speed += weight * 100 / (1 + float64(*ms)/(p.Target*1000))
@@ -93,10 +95,21 @@ func scorePriority(score int) int {
 	return (19 - min(19, max(0, score)/5)) * 500
 }
 
+func schedulerPriorityProfile(a managedAccount) string {
+	switch strings.TrimSpace(a.Name) {
+	case "过夜车":
+		return "overnight"
+	case "长效车":
+		return "long_term"
+	default:
+		return "ordinary"
+	}
+}
+
 func schedulerIdentity(a managedAccount) string {
 	ids := slices.Clone(a.GroupIDs)
 	slices.Sort(ids)
-	return adminSignature([]any{a.ID, a.Type, a.Platform, ids})
+	return adminSignature([]any{a.ID, a.Type, a.Platform, schedulerPriorityProfile(a), ids})
 }
 
 // 与网关 EffectiveLoadFactor 一致。缺少并发字段时无法核实默认值，不能猜测为 1。
