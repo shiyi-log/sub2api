@@ -3,7 +3,7 @@ WORKDIR /src
 COPY dashboard/ ./
 RUN corepack enable && pnpm install --frozen-lockfile && pnpm typecheck && pnpm build
 
-FROM golang:1.27.4-alpine AS server
+FROM golang:1.27.5-alpine AS server
 WORKDIR /src
 COPY server/go.mod server/go.sum ./
 RUN go mod download
