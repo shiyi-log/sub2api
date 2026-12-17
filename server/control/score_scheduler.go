@@ -195,7 +195,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
 				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+					if t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)
@@ -342,15 +342,8 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 		byID[strconv.FormatInt(account.ID, 10)] = account
 	}
 	for i := range targets {
-		if len(targets[i].GroupIDs) == 0 {
-			if account, ok := byID[targets[i].ID]; ok {
-				// 兼容旧状态，首次读取到完整账户后补齐身份和固定优先级规则。
-				updated := schedulerTarget(account.public())
-				targets[i].Identity = updated.Identity
-				targets[i].GroupIDs = updated.GroupIDs
-				targets[i].MinPriority = updated.MinPriority
-				targets[i].FixedPriority = updated.FixedPriority
-			}
+		if account, ok := byID[targets[i].ID]; ok {
+			targets[i].upgradePriority(account.public())
 		}
 	}
 	for _, target := range targets {
@@ -490,6 +483,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 			return err
 		}
 		current := native.public()
+		// 列表读取失败或未包含目标时，仍可用写入前的账户详情核对旧规则。
+		t.upgradePriority(current)
 		validRows := rows
 		if len(rows) > 0 {
 			validRows = make([]scoreSample, 0, len(rows))

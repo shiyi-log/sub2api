@@ -28,7 +28,7 @@ const props = defineProps<{ rows: LiveSample[]; policy: Omit<Policy, 'adjust_loa
 const endpoint = '/local/score-scheduler';
 const priorityBands = Array.from({ length: 20 }, (_, index) => {
   const min = 95 - index * 5;
-  return { min, max: index === 0 ? 100 : min + 4, priority: index * 500 };
+  return { min, max: index === 0 ? 100 : min + 4, priority: Math.max(1000, index * 500) };
 });
 const { busy, error, run } = useWork();
 const state = shallowRef<State>();
@@ -161,12 +161,12 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <p>{{ describe(preview.after.policy) }}</p>
       <p class="hint">确认后每分钟重新评分，同时调整所选本机账户的优先级和负载因子。两项设置对账户的所有模型和分组生效。</p>
       <details class="hint">
-        <summary>优先级分 20 档，每档相差 500，数值越小越优先。查看全部档位</summary>
+        <summary>普通渠道 85 分及以上的优先级均为 1000，低于 85 分后每档增加 500。查看各档</summary>
         <ul class="bands">
-          <li v-for="band in priorityBands" :key="band.priority">{{ band.min }}～{{ band.max }} 分 → {{ band.priority }}</li>
+          <li v-for="band in priorityBands" :key="band.min">{{ band.min }}～{{ band.max }} 分 → {{ band.priority }}</li>
         </ul>
       </details>
-      <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。同一账户和模型近 1 小时没有账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。已移除调度冷却，评分变化会在写前复核通过后立即生效。同档分差小于 5 分时保持不变，过夜车固定为最高优先级，长效车固定为第二档，普通渠道从 1000 档起。</p>
+      <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。同一账户和模型近 1 小时没有账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。优先级数值越小越优先。「过夜车」为 0～475，「长效车」为 500～975，普通渠道为 1000～9500，「自用」为 10000～10475。三个指定名称的账户每档相差 25。同档内仍按最新得分计算负载因子，两项都不变时跳过写入。</p>
       <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，未设置时取并发数，最低为 1。调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
