@@ -13,6 +13,8 @@ import (
 
 const schedulerKind = "score_scheduler"
 const schedulerID = "local-score-scheduler"
+const scoreExcluded = "已排除自动调度"
+const scoreApplied = "已应用"
 
 type scheduleState struct {
 	Next      int                `json:"next"`
@@ -55,6 +57,8 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
+	// 旧客户端可能省略或关闭负载选项。新预览必须明确展示两项，旧预览仍需重新确认。
+	p.AdjustLoad = true
 	if !p.valid() {
 		problem(w, invalidAdminInput())
 		return
@@ -101,13 +105,24 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		seen[account.ID] = true
-		a := account.public()
-		target := schedulerTarget(a)
-		if excluded[target.ID] || len(samples[target.ID]) == 0 {
+		id := strconv.FormatInt(account.ID, 10)
+		rows := samples[id]
+		if excluded[id] || len(rows) == 0 {
 			continue
 		}
+		a := account.public()
+		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
+		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable {
+			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
+			if err != nil || detail.ID != account.ID {
+				a.CanReadLoad = false
+			} else {
+				a = detail.public()
+			}
+		}
+		target := schedulerTarget(a)
 		state.Targets = append(state.Targets, target)
-		state.Decisions = append(state.Decisions, p.decide(target, a, samples[target.ID], page.ReadAt))
+		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
 	}
 	// 预览只保留调度字段与账户编号，确认时再从服务端取回规则和候选范围。
 	preview, err := s.storePreview(ctx, panel.site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(state)}})
@@ -177,6 +192,9 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
 				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
+					if d.Priority != scorePriority(*d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+						return stalePreview()
+					}
 					state.Targets = append(state.Targets, t)
 					state.Decisions = append(state.Decisions, d)
 				}
@@ -275,7 +293,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 					state.Decisions = append(state.Decisions, result)
 					state.Next = (i + 1) % len(state.Targets)
 					if offset+1 == len(state.Targets) {
-						state.Status = "检查完成"
+						state.Status = schedulerSummary(state.Decisions)
 					}
 				}
 			}
@@ -292,10 +310,26 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	}
 }
 
+func schedulerSummary(decisions []scheduleDecision) string {
+	applied, excluded := 0, 0
+	for _, d := range decisions {
+		switch d.Reason {
+		case scoreApplied:
+			applied++
+		case scoreExcluded:
+			excluded++
+		}
+	}
+	if excluded == len(decisions) {
+		return "所选账户均已排除，本轮未调整"
+	}
+	return fmt.Sprintf("检查完成，共 %d 个账户，已调整 %d 个", len(decisions), applied)
+}
+
 func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p scorePolicy, t *scheduleTarget, rows []scoreSample, now time.Time) scheduleDecision {
 	d := scheduleDecision{ID: t.ID, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
 	if _, err := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID); !errors.Is(err, ErrNotFound) {
-		d.Reason = "已排除自动调度"
+		d.Reason = scoreExcluded
 		if err != nil {
 			d.Reason = "无法核对排除规则，跳过调度"
 		}
@@ -305,9 +339,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		d.Reason = "写入待核对，请关闭后重新预览"
 		return d
 	}
-	if len(rows) < 5 {
-		d.Samples, d.Score = p.evaluate(rows)
-		d.Reason = "有效样本不足 5 次"
+	if len(rows) == 0 {
+		d.Reason = "最近一小时没有匹配账单"
 		return d
 	}
 	err := s.store.WithLock(ctx, "remote-bindings", func() error {
@@ -325,10 +358,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		if d.Reason != "" {
 			return nil
 		}
-		input := adminInput{Kind: "scheduler", ResourceID: t.ID, Priority: &d.Priority}
-		if p.AdjustLoad && loadValue(d.NextLoad) != loadValue(d.Load) {
-			input.LoadFactor = d.NextLoad
-		}
+		// 即使其中一项因取整或限幅保持不变，也要同一次写入并回读两项。
+		input := adminInput{Kind: "scheduler", ResourceID: t.ID, Priority: &d.Priority, LoadFactor: d.NextLoad}
 		stage, err := stageAdmin(ctx, panel.site, panel.client, panel.auth, input)
 		if err != nil {
 			return err
@@ -338,7 +369,11 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		}
 		status := "needs_review"
 		defer func() {
-			s.audit(ctx, "score.scheduler.apply", panel.site.ID, fmt.Sprintf("#%s · %d 分 · 优先级 %d → %d", t.ID, *d.Score, d.Before, d.Priority), status)
+			beforeLoad := strconv.Itoa(loadValue(d.Load))
+			if loadValue(d.Load) <= 0 {
+				beforeLoad = fmt.Sprintf("默认（%d）", loadValue(t.BaseLoad))
+			}
+			s.audit(ctx, "score.scheduler.apply", panel.site.ID, fmt.Sprintf("#%s · %d 分 · 优先级 %d → %d · 负载因子 %s → %d", t.ID, *d.Score, d.Before, d.Priority, beforeLoad, loadValue(d.NextLoad)), status)
 		}()
 		if err := stage.apply(); err != nil {
 			t.NeedsReview = remoteWriteIsUncertain(err)
@@ -350,7 +385,7 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		}
 		status = "succeeded"
 		t.Priority, t.Load, t.LastChange, t.LastScore = d.Priority, d.NextLoad, &now, d.Score
-		d.Reason = "已应用"
+		d.Reason = scoreApplied
 		return nil
 	})
 	if t.NeedsReview {

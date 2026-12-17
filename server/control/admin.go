@@ -57,11 +57,13 @@ type managedAccount struct {
 	Status        string   `json:"status"`
 	GroupIDs      []string `json:"group_ids"`
 	Priority      int      `json:"priority"`
+	Concurrency   *int     `json:"concurrency,omitempty"`
 	LoadFactor    *int     `json:"load_factor"`
 	Schedulable   bool     `json:"schedulable"`
 
-	Notes       string `json:"-"`
-	CanReadLoad bool   `json:"load_factor_available"`
+	PriorityMissing bool   `json:"priority_unavailable,omitempty"`
+	Notes           string `json:"-"`
+	CanReadLoad     bool   `json:"load_factor_available"`
 }
 
 type nativeGroup struct {
@@ -89,7 +91,8 @@ type nativeAccount struct {
 	Type        string          `json:"type"`
 	Status      string          `json:"status"`
 	GroupIDs    []int64         `json:"group_ids"`
-	Priority    int             `json:"priority"`
+	Priority    *int            `json:"priority"`
+	Concurrency *int            `json:"concurrency"`
 	LoadFactor  json.RawMessage `json:"load_factor"`
 	Schedulable bool            `json:"schedulable"`
 	UpdatedAt   *time.Time      `json:"updated_at"`
@@ -100,15 +103,23 @@ type nativeAccount struct {
 }
 
 func (v nativeAccount) public() managedAccount {
+	var priority int
+	if v.Priority != nil {
+		priority = *v.Priority
+	}
 	var loadFactor *int
-	_ = json.Unmarshal(v.LoadFactor, &loadFactor)
+	// 完整管理员接口会省略空负载，受限接口则返回 null。格式错误时不能按默认负载处理。
+	canReadLoad := v.UpdatedAt != nil
+	if len(v.LoadFactor) > 0 {
+		canReadLoad = json.Unmarshal(v.LoadFactor, &loadFactor) == nil
+	}
 	groupIDs := make([]string, 0, len(v.GroupIDs))
 	for _, id := range v.GroupIDs {
 		groupIDs = append(groupIDs, strconv.FormatInt(id, 10))
 	}
 	return managedAccount{ID: v.ID, Name: v.Name, Platform: v.Platform, Type: v.Type, Status: v.Status,
-		GroupIDs: groupIDs, Priority: v.Priority, LoadFactor: loadFactor, Schedulable: v.Schedulable,
-		Notes: v.Notes, CanReadLoad: len(v.LoadFactor) > 0 || v.UpdatedAt != nil}
+		GroupIDs: groupIDs, Priority: priority, PriorityMissing: v.Priority == nil, Concurrency: v.Concurrency, LoadFactor: loadFactor, Schedulable: v.Schedulable,
+		Notes: v.Notes, CanReadLoad: canReadLoad}
 }
 
 func (v nativeChannel) public() managedChannel {
@@ -513,6 +524,9 @@ func stageAdmin(ctx context.Context, site Site, c *remote.Client, auth remote.Au
 			return stage, err
 		}
 		before := native.public()
+		if input.Priority != nil && before.PriorityMissing {
+			return stage, issue(412, "priority_unavailable", "该站点未返回可核对的优先级")
+		}
 		if input.LoadFactor != nil && !before.CanReadLoad {
 			return stage, issue(412, "load_factor_unavailable", "该站点未返回可核对的负载因子，请升级自有站或检查管理凭证范围")
 		}
@@ -566,7 +580,7 @@ func stageAdmin(ctx context.Context, site Site, c *remote.Client, auth remote.Au
 		stage.check = func() (json.RawMessage, error) {
 			actualNative, err := adminRead[nativeAccount](ctx, c, auth, path)
 			actual := actualNative.public()
-			if err == nil && ((input.Priority != nil && actual.Priority != next.Priority) ||
+			if err == nil && ((input.Priority != nil && (actual.PriorityMissing || actual.Priority != next.Priority)) ||
 				(input.LoadFactor != nil && (!actual.CanReadLoad || loadValue(actual.LoadFactor) != loadValue(next.LoadFactor))) ||
 				(input.Schedulable != nil && actual.Schedulable != next.Schedulable)) {
 				err = errAdminReadback()
