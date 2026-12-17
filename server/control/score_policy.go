@@ -135,24 +135,38 @@ func schedulerLoad(a managedAccount) *int {
 }
 
 func schedulerTarget(a managedAccount) scheduleTarget {
-	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
-	switch strings.TrimSpace(a.Name) {
-	case "过夜车":
+	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	switch schedulerPriorityProfile(a) {
+	case "overnight":
 		t.MinPriority, t.PriorityStep = 0, 25
-	case "长效车":
+	case "long_term":
 		t.MinPriority, t.PriorityStep = 500, 25
-	case "自用":
+	case "self":
 		t.MinPriority, t.PriorityStep = 10000, 25
 	}
 	return t
 }
 
-func targetPriority(t scheduleTarget, score int) int {
-	band := 19 - min(19, max(0, score)/5)
-	if t.PriorityStep > 0 {
-		return max(0, t.MinPriority+band*t.PriorityStep)
+// 0.7.0 没有保存步长，且把「自用」归入普通渠道。只迁移一次，保留原有写入快照和负载基准。
+func (t *scheduleTarget) upgradePriority(a managedAccount) {
+	if t.PriorityStep != 0 || a.ID <= 0 || t.ID != strconv.FormatInt(a.ID, 10) {
+		return
 	}
-	return max(t.MinPriority, scorePriority(score))
+	updated := schedulerTarget(a)
+	if t.Identity != updated.Identity &&
+		!(schedulerPriorityProfile(a) == "self" && t.Identity == schedulerIdentityForProfile(a, "ordinary")) {
+		return
+	}
+	t.Identity, t.GroupIDs = updated.Identity, updated.GroupIDs
+	t.MinPriority, t.PriorityStep, t.FixedPriority = updated.MinPriority, updated.PriorityStep, nil
+}
+
+func targetPriority(t scheduleTarget, score int) int {
+	priority := scorePriority(score)
+	if t.PriorityStep == 25 {
+		return t.MinPriority + priority/500*t.PriorityStep
+	}
+	return max(t.MinPriority, priority)
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {
@@ -170,6 +184,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "写入待核对，请关闭后重新预览"
 	case a.ID <= 0 || schedulerIdentity(a) != target.Identity:
 		d.Reason = "账户或分组已变化"
+	case target.PriorityStep == 0 || target.FixedPriority != nil:
+		d.Reason = "优先级规则已变化，请重新预览"
 	case a.Status != "active" || !a.Schedulable:
 		d.Reason = "已暂停或不可调度"
 	case a.PriorityMissing:
@@ -185,10 +201,6 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "没有同时具备有效耗时和价格的账单"
 	default:
 		d.Priority = targetPriority(target, *d.Score)
-		if target.LastScore != nil && a.Priority == d.Priority && math.Abs(float64(*d.Score-*target.LastScore)) < 5 {
-			// 优先级同档时保留当前值，负载因子仍按最新得分计算。
-			d.Priority = a.Priority
-		}
 		// 每次都按开启时的基准缩放，避免把上轮结果再次放大或缩小。
 		next := int(min(10000, max(1, math.Round(float64(*target.BaseLoad)*float64(50+*d.Score)/100))))
 		d.NextLoad = &next

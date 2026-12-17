@@ -195,7 +195,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
 				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+					if t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)
@@ -343,26 +343,7 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 	}
 	for i := range targets {
 		if account, ok := byID[targets[i].ID]; ok {
-			public := account.public()
-			updated := schedulerTarget(public)
-			if len(targets[i].GroupIDs) == 0 {
-				// 兼容旧状态，首次读取到完整账户后补齐身份和优先级分层规则。
-				targets[i].Identity = updated.Identity
-				targets[i].GroupIDs = updated.GroupIDs
-				targets[i].MinPriority = updated.MinPriority
-				targets[i].PriorityStep = updated.PriorityStep
-				targets[i].FixedPriority = updated.FixedPriority
-			} else if targets[i].Identity == updated.Identity ||
-				(schedulerPriorityProfile(public) == "self" && targets[i].Identity == schedulerIdentityForProfile(public, "ordinary")) {
-				// 保留仍匹配身份的账户快照，并把已保存的固定档升级为动态分层。
-				targets[i].Identity = updated.Identity
-				if targets[i].FixedPriority != nil && account.Priority != nil && *account.Priority == *targets[i].FixedPriority {
-					targets[i].Priority = *account.Priority
-				}
-				targets[i].MinPriority = updated.MinPriority
-				targets[i].PriorityStep = updated.PriorityStep
-				targets[i].FixedPriority = nil
-			}
+			targets[i].upgradePriority(account.public())
 		}
 	}
 	for _, target := range targets {
@@ -502,6 +483,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 			return err
 		}
 		current := native.public()
+		// 列表读取失败或未包含目标时，仍可用写入前的账户详情核对旧规则。
+		t.upgradePriority(current)
 		validRows := rows
 		if len(rows) > 0 {
 			validRows = make([]scoreSample, 0, len(rows))
