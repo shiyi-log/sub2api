@@ -30,7 +30,7 @@ const props = defineProps<{ rows: LiveSample[]; showHistory?: boolean; policy: O
 const emit = defineEmits<{ stateChange: [state: State | undefined] }>();
 const endpoint = '/local/score-scheduler';
 const defaultPriorityTiers = (): PriorityTiers => ({ overnight: { min: 0, step: 25 }, long_term: { min: 500, step: 25 }, ordinary: { min: 1000, step: 500 }, self: { min: 11000, step: 25 } });
-const draft = reactive({ interval_seconds: props.policy.interval_seconds ?? 5, priority_tiers: props.policy.priority_tiers ?? defaultPriorityTiers() });
+const draft = reactive({ interval_seconds: props.policy.interval_seconds ?? 60, priority_tiers: props.policy.priority_tiers ?? defaultPriorityTiers() });
 const { busy, error, run } = useWork();
 const state = shallowRef<State>();
 const preview = shallowRef<Preview>();
@@ -70,7 +70,10 @@ async function load() {
 function describe(rule: Policy) {
   return [rule.model, rule.metric === 'first_token_ms' ? '首 Token' : '总耗时',
     rule.target + ' 秒', rule.price + '× 标准价', '速度 ' + rule.speed + '%', '价格 ' + (100 - rule.speed) + '%',
-    rule.adjust_load ? '优先级和负载因子' : '仅优先级', '每 ' + rule.interval_seconds + ' 秒'].join(' · ');
+    rule.adjust_load ? '优先级和负载因子' : '仅优先级', '每 ' + displayInterval(rule.interval_seconds) + ' 秒'].join(' · ');
+}
+function displayInterval(value?: number) {
+  return value && value >= 5 ? value : 60;
 }
 function loadChange(item: Decision, base?: number | null) {
   const fallback = base ? `默认（${base}）` : '沿用并发数';
@@ -149,7 +152,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
     <p v-if="state?.status" role="status" class="hint">{{ state.status }}<template v-if="state.checked"> · 最近检查 {{ localTime(state.checked) }}</template></p>
     <template v-if="enabled">
       <p v-if="!state?.policy.adjust_load" role="alert" class="feedback feedback-error">旧规则仅包含优先级。请关闭联动，重新预览并确认开启，才能同时调整负载因子。</p>
-      <p v-else class="hint">每 {{ state.policy.interval_seconds }} 秒按已保存的规则检查。页面筛选和权重调整不影响运行中的规则。关闭后停止写入，保留已应用的值。</p>
+      <p v-else class="hint">每 {{ displayInterval(state.policy.interval_seconds) }} 秒按已保存的规则检查。页面筛选和权重调整不影响运行中的规则。关闭后停止写入，保留已应用的值。</p>
       <ul v-if="props.showHistory !== false && state?.checked && history.length" class="history">
         <li v-for="{ target, item } in history" :key="target.id">
           {{ names.get(target.id) || '账户 #' + target.id }}
@@ -176,7 +179,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
   <PanelDialog v-if="preview" title="预览上游调度联动" wide :busy="busy" @close="close">
     <div class="form-stack">
       <p>{{ describe(preview.after.policy) }}</p>
-      <p class="hint">确认后每 {{ preview.after.policy.interval_seconds }} 秒重新评分，同时调整所选本机账户的优先级和负载因子。两项设置对账户的所有模型和分组生效。</p>
+      <p class="hint">确认后每 {{ displayInterval(preview.after.policy.interval_seconds) }} 秒重新评分，同时调整所选本机账户的优先级和负载因子。两项设置对账户的所有模型和分组生效。</p>
       <details class="hint">
         <summary>优先级区间由 API 请求中的 priority_tiers 配置。数值越小越优先。查看当前配置</summary>
         <ul class="bands"><li>过夜车 {{ preview.after.policy.priority_tiers.overnight.min }} 起，每档 {{ preview.after.policy.priority_tiers.overnight.step }}</li><li>长效车 {{ preview.after.policy.priority_tiers.long_term.min }} 起，每档 {{ preview.after.policy.priority_tiers.long_term.step }}</li><li>普通 {{ preview.after.policy.priority_tiers.ordinary.min }} 起，每档 {{ preview.after.policy.priority_tiers.ordinary.step }}</li><li>自用 {{ preview.after.policy.priority_tiers.self.min }} 起，每档 {{ preview.after.policy.priority_tiers.self.step }}</li></ul>

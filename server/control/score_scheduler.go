@@ -242,6 +242,10 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	if err != nil || !initial.Enabled {
 		return
 	}
+	// 在读取远端账单和账户列表前按保存的间隔限流，避免 worker 的唤醒周期造成额外远端请求。
+	if initial.Checked != nil && time.Since(*initial.Checked) < time.Duration(initial.Policy.resolvedIntervalSeconds())*time.Second {
+		return
+	}
 	// 拉取用量期间不持锁。关闭开关或切换规则会使这一轮采样失效。
 	page, readErr := s.recentScores(ctx)
 	if readErr == nil && page.Truncated {
