@@ -138,6 +138,9 @@ func TestBillingCacheWorkflow(t *testing.T) {
 			if p > 1 {
 				page = fetch(path+"&page="+strconv.Itoa(p)+"&snapshot="+url.QueryEscape(first.Snapshot), 200)
 			}
+			if path == report && (page.CacheID == "" || page.CacheID != first.CacheID || page.CacheParent != first.CacheParent) {
+				t.Fatal("消费汇总缺少一致的缓存版本信息")
+			}
 			if page.Snapshot != first.Snapshot || page.Page != p || page.Total != first.Total || len(page.Items) != min(500, n) {
 				t.Fatalf("第 %d 页与首页不一致", p)
 			}

@@ -5,7 +5,7 @@ export function useWork() {
   const error = shallowRef('');
   const notice = shallowRef('');
 
-  async function run(task: () => Promise<void>, message = ''): Promise<void> {
+  async function run(task: () => Promise<void | false>, message = ''): Promise<void> {
     if (busy.value) {
       return;
     }
@@ -13,8 +13,9 @@ export function useWork() {
     error.value = '';
     notice.value = '';
     try {
-      await task();
-      notice.value = message;
+      // 需要二次验证等后续步骤时，任务返回 false，不能提前显示成功。
+      if (await task() !== false) notice.value = message;
+      else notice.value = '';
     } catch (failure) {
       error.value = failure instanceof Error ? failure.message : '操作失败，请重试。';
     } finally {

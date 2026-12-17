@@ -141,6 +141,7 @@ func (s *Server) syncAccount(ctx context.Context, id string) (Account, error) {
 			return err
 		}
 		priceStatus, keyStatus := last.PriceStatus, last.KeysStatus
+		priceCheckedAt := last.PriceCheckedAt
 		var profile AccountProfile
 		var groups []Group
 		now := time.Now().UTC()
@@ -158,13 +159,11 @@ func (s *Server) syncAccount(ctx context.Context, id string) (Account, error) {
 				base.Groups = groups
 				keyStatus = syncStatus(s.syncAccountKeys(keyCtx, base, client, auth))
 				stopKeys()
-				priceCtx, stopPrices := context.WithTimeout(checkCtx, 12*time.Second)
-				pricing, priceErr := client.Pricing(priceCtx, auth)
-				if priceErr == nil {
-					priceErr = s.syncPricingData(priceCtx, base.SiteID, id, pricing)
+				pricing, status, priceErr := s.collectPrices(checkCtx, client, auth, base, site.Kind)
+				priceStatus, priceCheckedAt = status, &now
+				if priceErr != nil {
+					priceStatus = syncStatus(priceErr)
 				}
-				priceStatus = syncStatus(priceErr)
-				stopPrices()
 				attachCatalogModels(checkCtx, client, auth, site, groups, last.Groups, pricing)
 			}
 			if connectionErr == nil && (keyStatus != "ok" || !completeCatalog(groups)) {
@@ -184,6 +183,7 @@ func (s *Server) syncAccount(ctx context.Context, id string) (Account, error) {
 			}
 			result.CheckedAt, result.CheckStatus, result.CheckError = &now, checkStatus, checkError
 			result.KeysStatus, result.PriceStatus = keyStatus, priceStatus
+			result.PriceCheckedAt = priceCheckedAt
 			if connectionErr == nil {
 				result.Profile, result.Groups = profile, groups
 			}
@@ -231,6 +231,11 @@ func attachCatalogModels(ctx context.Context, client *remote.Client, auth remote
 	catalogCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	modelsByGroup := advertisedModels(site, groups, prices.Raw)
+	if site.Kind == remote.KindSub2API {
+		for id, models := range availableChannelModels(prices.Channels) {
+			modelsByGroup[id] = models
+		}
+	}
 	for i := range groups {
 		group := &groups[i]
 		var models []string
@@ -255,6 +260,38 @@ func attachCatalogModels(ctx context.Context, client *remote.Client, auth remote
 			group.Models = []string{}
 		}
 	}
+}
+
+func availableChannelModels(raw json.RawMessage) map[string][]string {
+	result := make(map[string][]string)
+	var channels []struct {
+		Platforms []struct {
+			Groups []struct {
+				ID int64 `json:"id"`
+			} `json:"groups"`
+			Models []struct {
+				Name string `json:"name"`
+			} `json:"supported_models"`
+		} `json:"platforms"`
+	}
+	if json.Unmarshal(raw, &channels) != nil {
+		return result
+	}
+	for _, channel := range channels {
+		for _, platform := range channel.Platforms {
+			for _, group := range platform.Groups {
+				id := strconv.FormatInt(group.ID, 10)
+				for _, model := range platform.Models {
+					result[id] = append(result[id], model.Name)
+				}
+			}
+		}
+	}
+	for id, models := range result {
+		slices.Sort(models)
+		result[id] = slices.Compact(models)
+	}
+	return result
 }
 
 func advertisedModels(site Site, groups []Group, raw json.RawMessage) map[string][]string {
