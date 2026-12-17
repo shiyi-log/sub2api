@@ -89,7 +89,7 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var unavailable, malformed, emptyCatalog atomic.Bool
+	var unavailable, missingRates, malformed, emptyCatalog atomic.Bool
 	var upstreamRequests atomic.Int64
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamRequests.Add(1)
@@ -124,6 +124,10 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 				}]
 			}]`)
 		case "/api/v1/groups/rates":
+			if missingRates.Load() {
+				http.NotFound(w, r)
+				return
+			}
 			if unavailable.Load() {
 				w.WriteHeader(http.StatusTooManyRequests)
 				return
@@ -236,6 +240,17 @@ func TestPriceRefreshPreservesEvidenceAcrossFailures(t *testing.T) {
 		t.Fatalf("无效目录覆盖了可用快照 %+v", invalid)
 	}
 	malformed.Store(false)
+
+	// 老站点缺少广场与倍率接口时，公开的渠道价可供参考，但不能作为账号价排名。
+	missingRates.Store(true)
+	var reference priceSource
+	invoke(http.MethodPost, refresh, "", &reference)
+	invoke(http.MethodPost, "/api/v1/prices/estimate", `{"model":"fixture-price-model","input_tokens":1000000}`, &result)
+	if reference.Status != "partial" || reference.ReferenceCount != 1 || reference.EstimableCount != 0 ||
+		len(result.Items) != 1 || result.Items[0].Rank != 0 || result.Items[0].Total == nil || *result.Items[0].Total != "2" {
+		t.Fatalf("缺少倍率接口时渠道参考价异常 %+v, %+v", reference, result.Items)
+	}
+	missingRates.Store(false)
 	emptyCatalog.Store(true)
 	var empty priceSource
 	invoke(http.MethodPost, refresh, "", &empty)
