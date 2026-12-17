@@ -46,32 +46,7 @@ clean_up() {
 trap clean_up EXIT
 cp --preserve=mode,ownership "$caddy" "$temporary/Caddyfile.original"
 cp --preserve=mode,ownership "$edge/sites.caddy" "$temporary/sites.original"
-python3 - "$temporary" <<'PY'
-import sys
-from pathlib import Path
-folder = Path(sys.argv[1])
-before = '	reverse_proxy manager:8098 {\n		header_up X-Real-IP {remote_host}\n	}\n'
-after = '''	@managerVersions path /versions /versions/*
-	handle @managerVersions {
-		reverse_proxy 172.28.90.1:9198 {
-			transport http {
-				response_header_timeout 12s
-			}
-		}
-	}
-	handle {
-		reverse_proxy manager:8098 {
-			header_up X-Real-IP {remote_host}
-		}
-	}
-'''
-for name in ('Caddyfile', 'sites'):
-    original = (folder / (name + '.original')).read_text()
-    marker = 'manager.example.invalid {\n'
-    if original.count(marker) != 1 or original.count(before) != 1 or before not in original.split(marker, 1)[1].split('\n}', 1)[0]:
-        raise SystemExit('现有 admin 入口与预期不同，未修改。')
-    (folder / (name + '.new')).write_text(original.replace(before, after))
-PY
+python3 -B "$source_dir/caddy_config.py" "$temporary"
 
 if ! getent passwd sub2api-versions >/dev/null; then
   useradd --system --user-group --no-create-home --shell /usr/sbin/nologin sub2api-versions
@@ -85,7 +60,7 @@ initialized=1
 systemctl daemon-reload
 systemctl enable --now sub2api-manager-versions.socket sub2api-manager-versions.service sub2api-manager-versions-web.service
 systemctl is-active --quiet sub2api-manager-versions-web.service sub2api-manager-versions.service
-if ! ufw show added | grep -Fq "comment 'sub2api version web Caddy only'"; then
+if ! ufw show added | grep -F "comment 'sub2api version web Caddy only'" >/dev/null; then
   result="$(LC_ALL=C ufw allow "${access[@]}" comment 'sub2api version web Caddy only')"
   if [[ "$result" == *"Rule added"* ]]; then firewall_added=1; fi
 fi
