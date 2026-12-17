@@ -70,7 +70,7 @@ func TestScorePriorityBands(t *testing.T) {
 	}
 }
 
-func TestNamedPriorityRules(t *testing.T) {
+func TestNamedPriorityTiersRemainDynamic(t *testing.T) {
 	now := time.Now().UTC()
 	ms, price := int64(1), 0.0
 	rows := []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}
@@ -78,17 +78,48 @@ func TestNamedPriorityRules(t *testing.T) {
 	load := 100
 	for _, tc := range []struct {
 		name string
-		want int
+		min  int
+		max  int
 	}{
-		{"过夜车", 0},
-		{"长效车", 500},
-		{"普通渠道", 1000},
+		{"过夜车", 0, 475},
+		{"长效车", 500, 975},
+		{"普通渠道", 1000, 9500},
+		{"自用", 10000, 10475},
 	} {
-		a := managedAccount{ID: 7, Name: tc.name, Status: "active", Schedulable: true, Priority: tc.want, LoadFactor: &load, CanReadLoad: true}
-		d := p.decide(schedulerTarget(a), a, rows, now)
-		if d.Priority != tc.want || tc.name != "普通渠道" && d.Reason != "固定优先级" {
-			t.Fatalf("%s 优先级规则错误 %+v", tc.name, d)
+		a := managedAccount{ID: 7, Name: tc.name, Status: "active", Schedulable: true, Priority: tc.min, LoadFactor: &load, CanReadLoad: true}
+		target := schedulerTarget(a)
+		d := p.decide(target, a, rows, now)
+		if d.Priority < tc.min || d.Priority > tc.max || loadValue(d.NextLoad) != 150 || d.Reason != "" {
+			t.Fatalf("%s 优先级分层或双项动态调整错误 %+v", tc.name, d)
 		}
+		if targetPriority(target, 80) >= targetPriority(target, 20) {
+			t.Fatalf("%s 评分提高后优先级没有随之提高", tc.name)
+		}
+	}
+	ordinary := managedAccount{ID: 7, Name: "普通渠道", GroupIDs: []string{"2"}}
+	self := managedAccount{ID: 7, Name: "自用", GroupIDs: []string{"2"}}
+	if schedulerIdentity(ordinary) == schedulerIdentity(self) {
+		t.Fatal("自用与普通渠道不应复用调度身份")
+	}
+}
+
+func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
+	load := 100
+	overnightPriority := 0
+	selfPriority := 50
+	accounts := []nativeAccount{
+		{ID: 7, Name: "过夜车", Status: "active", GroupIDs: []int64{2}, Priority: &overnightPriority, LoadFactor: json.RawMessage("100"), Schedulable: true},
+		{ID: 8, Name: "自用", Status: "active", GroupIDs: []int64{2}, Priority: &selfPriority, LoadFactor: json.RawMessage("100"), Schedulable: true},
+	}
+	targets := []scheduleTarget{
+		{ID: "7", GroupIDs: []string{"2"}, Priority: 0, MinPriority: 1000, FixedPriority: &overnightPriority, Load: &load, BaseLoad: &load, Identity: schedulerIdentity(accounts[0].public())},
+		{ID: "8", GroupIDs: []string{"2"}, Priority: 50, MinPriority: 1000, Load: &load, BaseLoad: &load, Identity: schedulerIdentityForProfile(accounts[1].public(), "ordinary")},
+	}
+	got := expandSchedulerTargets(targets, accounts, nil, nil)
+	if len(got) != 2 || got[0].MinPriority != 0 || got[0].PriorityStep != 25 || got[0].FixedPriority != nil ||
+		got[1].MinPriority != 10000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
+		got[1].Identity != schedulerIdentity(accounts[1].public()) {
+		t.Fatalf("旧目标未升级到评分优先级区间 %+v", got)
 	}
 }
 
@@ -153,8 +184,8 @@ func TestScoreDecision(t *testing.T) {
 	last := 34
 	a.Priority, target.Priority = 6500, 6500
 	target.LastScore = &last
-	if p.decide(target, a, rows, now.Add(6*time.Minute)).Reason != "分差小于 5" {
-		t.Fatal("未过滤小幅波动")
+	if d := p.decide(target, a, rows, now.Add(6*time.Minute)); d.Reason != "" || loadValue(d.NextLoad) != 82 {
+		t.Fatal("同档优先级未保留，或负载因子未继续动态调整", d)
 	}
 	a.Priority = 1000
 	target = schedulerTarget(a)

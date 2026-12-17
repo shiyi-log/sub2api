@@ -342,14 +342,26 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 		byID[strconv.FormatInt(account.ID, 10)] = account
 	}
 	for i := range targets {
-		if len(targets[i].GroupIDs) == 0 {
-			if account, ok := byID[targets[i].ID]; ok {
-				// 兼容旧状态，首次读取到完整账户后补齐身份和固定优先级规则。
-				updated := schedulerTarget(account.public())
+		if account, ok := byID[targets[i].ID]; ok {
+			public := account.public()
+			updated := schedulerTarget(public)
+			if len(targets[i].GroupIDs) == 0 {
+				// 兼容旧状态，首次读取到完整账户后补齐身份和优先级分层规则。
 				targets[i].Identity = updated.Identity
 				targets[i].GroupIDs = updated.GroupIDs
 				targets[i].MinPriority = updated.MinPriority
+				targets[i].PriorityStep = updated.PriorityStep
 				targets[i].FixedPriority = updated.FixedPriority
+			} else if targets[i].Identity == updated.Identity ||
+				(schedulerPriorityProfile(public) == "self" && targets[i].Identity == schedulerIdentityForProfile(public, "ordinary")) {
+				// 保留仍匹配身份的账户快照，并把已保存的固定档升级为动态分层。
+				targets[i].Identity = updated.Identity
+				if targets[i].FixedPriority != nil && account.Priority != nil && *account.Priority == *targets[i].FixedPriority {
+					targets[i].Priority = *account.Priority
+				}
+				targets[i].MinPriority = updated.MinPriority
+				targets[i].PriorityStep = updated.PriorityStep
+				targets[i].FixedPriority = nil
 			}
 		}
 	}
