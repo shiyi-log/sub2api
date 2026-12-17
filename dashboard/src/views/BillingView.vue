@@ -1,13 +1,8 @@
 <script setup lang="ts">
 import AdminPage from '../components/AdminPage.vue';
-import { api } from '../api';
-import type { Bill } from '../billing';
-import type { PageLoader, SamplePage } from '../requestSamples';
+import { loadBills } from '../loadBills';
 import ReportQuery from '../components/ReportQuery.vue';
 import BillingResults from '../components/BillingResults.vue';
-
-const loadBills: PageLoader<Bill> = (query, signal) =>
-  api<SamplePage<Bill>>(`/local/billing?${query}`, 'GET', undefined, signal);
 </script>
 
 <template>

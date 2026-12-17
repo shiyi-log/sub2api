@@ -128,6 +128,10 @@ func (s *Server) recentScores(ctx context.Context) (recentScorePage, error) {
 				continue
 			}
 			seen[row.ID] = true
+			// 已标记的补测账单仅在核实其账号、分组、密钥、模型与用量后参与评分。
+			if row.ProbeAttempt && !row.ProbeMatched {
+				continue
+			}
 			if row.CreatedAt.After(now) {
 				continue
 			}

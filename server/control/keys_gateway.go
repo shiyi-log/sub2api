@@ -169,6 +169,9 @@ func (s *Server) probeGatewayKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key, secret, err := s.resolveGatewayKey(ctx, r.PathValue("key_id"), func(k GatewayKey) error {
+		if k.awaitingProbeReview() {
+			return issue(409, "probe_pending", "请先核对定时补测的账单，避免重复计费")
+		}
 		return s.validateProbeModel(ctx, k, in.Model)
 	})
 	if err != nil {
@@ -180,7 +183,7 @@ func (s *Server) probeGatewayKey(w http.ResponseWriter, r *http.Request) {
 		keyIssue(w, http.StatusBadRequest, "invalid_gateway_protocol")
 		return
 	}
-	current, err := s.measureProbe(ctx, key, secret, ProbeSchedule{Protocol: protocol, Model: in.Model}, "manual")
+	current, err := s.measureManualProbe(ctx, key, secret, ProbeSchedule{Protocol: protocol, Model: in.Model})
 	if err != nil {
 		problem(w, err)
 		return

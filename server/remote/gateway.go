@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -134,12 +135,32 @@ func (c *Client) GatewayModels(ctx context.Context, key, protocol string) ([]str
 	return nil, &Error{Kind: "page_limit"}
 }
 
-// Probe sends one small protocol-specific text inference request. No prompt or
-// response text is returned to callers or included in errors.
+var probeMarker = regexp.MustCompile(`^sub2api-manager-probe/[0-9a-f]{32}$`)
+
+// 手动验证使用原网关，不能作为本机补测账单。
 func (c *Client) Probe(ctx context.Context, key, protocol, model string) error {
+	return c.probe(ctx, key, protocol, model, "")
+}
+
+// 定时补测只能使用本机面板同址的推理入口，唯一请求标记供异步核账。
+func (c *Client) ProbeLocal(ctx context.Context, token, protocol, model, marker string) error {
+	if c.kind != KindSub2API || !c.network.localOnly || c.gateway.String() != c.base.String() {
+		return &Error{Kind: "unsupported"}
+	}
+	if !probeMarker.MatchString(marker) {
+		return &Error{Kind: "invalid_input"}
+	}
+	return c.probe(ctx, token, protocol, model, marker)
+}
+
+// 每次只发起一条短文本请求，响应与错误均不回传推理内容。
+func (c *Client) probe(ctx context.Context, key, protocol, model, marker string) error {
 	spec, err := protocolHeaders(protocol, key)
 	if err != nil {
 		return err
+	}
+	if marker != "" {
+		spec.headers.Set("User-Agent", marker)
 	}
 	model = strings.TrimSpace(model)
 	if model == "" || len(model) > 256 || strings.ContainsAny(model, "\x00\r\n") {

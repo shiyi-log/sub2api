@@ -7,12 +7,12 @@ import { beijingDate, readStatement, sampleQuery, type PageLoader, type SampleId
 import { useWork } from '../workflow';
 import Feedback from './Feedback.vue';
 
-const props = defineProps<{ load: PageLoader<Row> }>();
+const props = defineProps<{ load: PageLoader<Row>; initialDays?: number }>();
 defineSlots<{ default(props: { statement: Statement<Row>; start: string; end: string }): unknown }>();
 const route = useRoute();
 const { busy, error, run } = useWork();
-const start = shallowRef(typeof route.query.start === 'string' ? route.query.start : beijingDate());
-const end = shallowRef(typeof route.query.end === 'string' ? route.query.end : start.value);
+const start = shallowRef(typeof route.query.start === 'string' ? route.query.start : beijingDate((props.initialDays ?? 1) - 1));
+const end = shallowRef(typeof route.query.end === 'string' ? route.query.end : typeof route.query.start === 'string' ? start.value : beijingDate());
 const progress = shallowRef('');
 const statement = shallowRef<Statement<Row>>();
 const readAt = shallowRef('');
@@ -90,7 +90,7 @@ onUnmounted(() => active.value?.abort());
       <Feedback :error="error || statement?.error" />
       <p v-if="statement && readAt" class="hint" role="status">
         北京时间 {{ readAt }} · 已读取 {{ statement.rows.length }}<template v-if="statement.error && statement.total !== undefined"> / {{ statement.total }}</template> 条
-        <template v-if="statement.error">，{{ route.name === 'billing' ? '仅显示已读明细' : '仅显示已读小计' }}。</template>
+        <template v-if="statement.error">，{{ route.name === 'prices' ? '账单不完整，暂停比价' : route.name === 'billing' ? '仅显示已读明细' : '仅显示已读小计' }}。</template>
       </p>
       <p v-if="statement && !statement.error && !statement.rows.length" class="empty">所选日期内没有消费记录。</p>
       <p v-else-if="!busy && !statement && !error" class="hint">条件已修改，请点击「查询」。</p>

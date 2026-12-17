@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from 'vue';
 import { Button } from '@vben-core/shadcn-ui';
-import { api, segment } from '../api';
+import { api, RequestError, segment } from '../api';
 import { protocols } from '../domain';
 import { recommendIdleKeys, type IdleKey } from '../idleProbes';
 import PanelDialog from './PanelDialog.vue';
@@ -31,12 +31,13 @@ async function save() {
         protocol: key.protocol, model: model.value, only_if_unset: true,
         expected_site: key.site_id ?? '', expected_group: key.group_id ?? '',
       });
-    } catch {
-      failed.push(key.site + ' / ' + key.name);
+    } catch (error) {
+      const reason = error instanceof RequestError ? error.message : '请刷新核对';
+      failed.push(key.site + ' / ' + key.name + '（' + reason + '）');
     }
   }
   result.value = '已保存 ' + (targets.length - failed.length) + ' 把。' +
-    (failed.length ? '以下密钥未确认，请刷新核对后单独配置：' + failed.join('、') : '');
+    (failed.length ? '以下密钥未确认。' + failed.join('、') : '');
   busy.value = false;
   emit('saved');
 }
@@ -47,7 +48,7 @@ async function save() {
     <div class="form-stack">
       <p v-if="result" role="status">{{ result }}</p>
       <template v-else>
-        <p class="hint">仅显示当前筛选中已开启巡检、已保存凭证、近 24 小时目录正常且没有测速计划的密钥。选定模型后每个站点账号的每个分组预选一把，未分组密钥需手动勾选。</p>
+        <p class="hint">仅显示已配置本机补测路由、已开启巡检、已保存凭证、近 24 小时目录正常且没有测速计划的密钥。选定模型后每个站点账号的每个分组预选一把。</p>
         <div class="form-grid">
           <label>最新文本模型<select v-model="model" :disabled="busy">
             <option value="">请选择模型</option><option v-for="name in models" :key="name">{{ name }}</option>
@@ -56,7 +57,7 @@ async function save() {
             <option v-for="n in [120,360,1440]" :key="n" :value="n">{{ n / 60 }} 小时</option>
           </select></label>
         </div>
-        <p v-if="!models.length" class="hint">暂无可批量配置的密钥，请检查巡检开关、密钥及模型目录。</p>
+        <p v-if="!models.length" class="hint">暂无可批量配置的密钥，请检查本机补测路由、巡检开关、密钥及模型目录。</p>
         <label class="checkrow"><input type="checkbox" v-model="follow" :disabled="busy" /> 同型号跟随新版，费用可能变化。关闭后旧模型暂停补测。</label>
         <div v-if="choices.length" class="table-scroll">
           <table class="data-table">
@@ -68,7 +69,7 @@ async function save() {
             </tr></tbody>
           </table>
         </div>
-        <p class="feedback status-warn">已选 {{ picked.length }} 把，每天最多 {{ picked.length * 1440 / minutes }} 次真实模型请求，可能产生费用。已空闲的密钥可能在下一轮立即补测。未绑定密钥无法完整识别其他客户端的调用。</p>
+        <p class="feedback status-warn">已选 {{ picked.length }} 把，每天最多 {{ picked.length * 1440 / minutes }} 次真实模型请求，可能产生费用。已空闲的密钥可能在下一轮立即补测。每次请求都会核对本地账单，待核账时不重发。</p>
       </template>
       <div class="form-actions">
         <Button variant="outline" :disabled="busy" @click="emit('close')">{{ result ? '完成' : '取消' }}</Button>

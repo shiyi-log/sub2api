@@ -547,6 +547,7 @@ func TestScorePageCompleteness(t *testing.T) {
 		{"末页部分重复", 4, []int{3, 2}, true, 3},
 		{"正常末页", 3, []int{2}, false, 3},
 		{"正常截止", 4, []int{2, 1}, false, 3},
+		{"正常末页补测", 4, []int{2, 1}, false, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Now().UTC()
@@ -564,7 +565,11 @@ func TestScorePageCompleteness(t *testing.T) {
 					if id == 1 {
 						ts = now.Add(-time.Hour - time.Second)
 					}
-					items = append(items, map[string]any{"id": id, "actual_cost": 1, "created_at": ts})
+					item := map[string]any{"id": id, "actual_cost": 1, "created_at": ts}
+					if id == 4 && tc.name == "正常末页补测" {
+						item["user_agent"] = "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
+					}
+					items = append(items, item)
 				}
 				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": items, "total": tc.total, "page_size": 2}})
 			}))
@@ -576,9 +581,19 @@ func TestScorePageCompleteness(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Delete(ctx, rec.Kind, rec.ID, rec.Version)
+			if tc.name == "正常末页补测" {
+				marker := "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
+				_, err = store.Insert(ctx, Record{Kind: probeAttemptKind, Scope: rec.ID, Key: marker, Data: jsonData(probeAttempt{Source: "idle"})})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			got, err := s.recentScores(ctx)
 			if err != nil || got.Truncated != tc.incomplete || len(got.Items) != tc.count {
 				t.Fatalf("记录数 %d，截断 %t，错误 %v", len(got.Items), got.Truncated, err)
+			}
+			if tc.name == "正常末页补测" && (got.Truncated || len(got.Items) != 2) {
+				t.Fatal("补测应保持分页完整性，同时不进入评分样本")
 			}
 		})
 	}

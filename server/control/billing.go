@@ -89,6 +89,9 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 		}
 		return billingPage{}, err
 	}
+	if err := s.labelProbeBills(ctx, site.ID, data.Items); err != nil {
+		return billingPage{}, err
+	}
 	return billingPage{BillingPage: data, Snapshot: snapshot, ReadAt: now}, nil
 }
 
