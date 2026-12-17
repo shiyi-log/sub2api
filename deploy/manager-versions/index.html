@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>版本管理 · Sub2API 管理台</title>
+  <link rel="stylesheet" href="/versions/page.css">
+  <script type="module" src="/versions/page.js"></script>
+</head>
+<body>
+  <main>
+    <nav><a href="/">← 返回开发版管理台</a></nav>
+    <header>
+      <h1>版本管理</h1>
+      <p>切换当前服务器上的 Sub2API 开发版管理台。</p>
+    </header>
+    <div class="card" id="login" hidden>
+      <h2>请先登录</h2>
+      <p>使用开发版管理台的管理员账号，登录后再打开此页。</p>
+      <a class="link-button" href="/">前往管理台登录</a>
+    </div>
+    <section class="card" id="status-card" aria-labelledby="status-title" hidden>
+      <div class="row">
+        <div>
+          <h2 id="status-title">当前运行</h2>
+          <strong class="current" id="current"></strong>
+        </div>
+        <button id="refresh" class="secondary" type="button">刷新状态</button>
+      </div>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p id="time" class="muted"></p>
+    </section>
+    <section class="card" id="versions" aria-labelledby="versions-title" hidden>
+      <h2 id="versions-title">可用版本</h2>
+      <p>切换前会备份开发版数据库。切换时管理台可能短暂不可用，原版网关继续运行。</p>
+      <ul id="list"></ul>
+    </section>
+    <p id="error" class="error" role="alert"></p>
+    <dialog id="confirm" aria-labelledby="confirm-title">
+      <form method="dialog">
+        <h2 id="confirm-title"></h2>
+        <p id="confirm-detail"></p>
+        <div class="actions">
+          <button class="secondary" value="cancel" autofocus>取消</button>
+          <button value="apply">确认切换</button>
+        </div>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>

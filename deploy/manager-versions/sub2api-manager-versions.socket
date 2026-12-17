@@ -1,0 +1,12 @@
+[Unit]
+Description=Sub2API manager version worker socket
+
+[Socket]
+ListenStream=/run/sub2api-manager-versions.sock
+SocketUser=root
+SocketGroup=sub2api-versions
+SocketMode=0660
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

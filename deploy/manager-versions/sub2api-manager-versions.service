@@ -1,0 +1,22 @@
+[Unit]
+Description=Sub2API manager version worker
+Requires=docker.service sub2api-manager-versions.socket
+After=docker.service sub2api-manager-versions.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /usr/local/lib/sub2api-manager-versions/versions.py worker
+UMask=0077
+StateDirectory=sub2api-manager-versions
+StateDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/sub2api/manager
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
