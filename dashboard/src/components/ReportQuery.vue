@@ -3,7 +3,16 @@ import { onMounted, onUnmounted, shallowRef, watch } from 'vue';
 import { RouterLink, useRoute } from 'vue-router';
 import { RefreshCw } from '@vben-core/icons';
 import { Button, Card } from '@vben-core/shadcn-ui';
-import { beijingDate, readStatement, sampleQuery, type PageLoader, type SampleIdentity, type Statement } from '../requestSamples';
+import {
+  beijingDate,
+  readStatement,
+  reusableStatement,
+  sampleQuery,
+  type CompletedStatement,
+  type PageLoader,
+  type SampleIdentity,
+  type Statement,
+} from '../requestSamples';
 import { useWork } from '../workflow';
 import Feedback from './Feedback.vue';
 
@@ -15,12 +24,15 @@ const start = shallowRef(typeof route.query.start === 'string' ? route.query.sta
 const end = shallowRef(typeof route.query.end === 'string' ? route.query.end : typeof route.query.start === 'string' ? start.value : beijingDate());
 const progress = shallowRef('');
 const statement = shallowRef<Statement<Row>>();
+const completed = shallowRef<CompletedStatement<Row>>();
 const readAt = shallowRef('');
 const active = shallowRef<AbortController>();
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false });
 
-watch([start, end], () => {
+watch([start, end, () => props.load], () => {
+  active.value?.abort();
   statement.value = undefined;
+  completed.value = undefined;
   error.value = '';
 }, { flush: 'sync' });
 
@@ -33,22 +45,30 @@ async function read() {
   }
   statement.value = undefined;
   readAt.value = '';
+  const load = props.load;
+  const previous = reusableStatement(completed.value, first, last, load);
+  completed.value = undefined;
   active.value = new AbortController();
   const { signal } = active.value;
   try {
     const result = await readStatement(
       async (page, snapshot) => {
-        const data = await props.load(sampleQuery(first, last, page, snapshot), signal);
+        const data = await load(sampleQuery(first, last, page, snapshot), signal);
         if (page === 1) readAt.value = clock.format(new Date(data.read_at));
         return data;
       },
-      (count, total) => { progress.value = `已读取 ${count} / ${total} 条`; },
+      (count, total, reused = 0) => {
+        progress.value = `已读取 ${count} / ${total} 条${reused ? ` · 复用 ${reused} 条` : ''}`;
+      },
+      previous,
     );
     if (signal.aborted) {
       error.value = '已停止读取。';
       return;
     }
+    if (start.value !== first || end.value !== last || props.load !== load) return;
     statement.value = result;
+    if (!result.error) completed.value = { statement: result, start: first, end: last, load };
   } finally {
     active.value = undefined;
     progress.value = '';

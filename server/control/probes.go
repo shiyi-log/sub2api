@@ -191,50 +191,63 @@ func probeDue(key GatewayKey, now time.Time) bool {
 }
 
 func (s *Server) scheduleProbe(ctx context.Context, id string) error {
+	_, err := s.runProbe(ctx, id, nil)
+	return err
+}
+
+func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe) (bool, error) {
 	row, err := s.store.Get(ctx, gatewayKeyKind, id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	key, err := keyRecord(row)
 	if err != nil {
-		return err
+		return false, err
+	}
+	now := time.Now().UTC()
+	if urgent != nil && !urgent.eligible(key, now) {
+		return false, nil
 	}
 	if key.ProbeAttemptID != "" && key.ProbeStatus == "billing_pending" {
-		return s.reconcileProbe(ctx, row, key)
+		return false, s.reconcileProbe(ctx, row, key)
 	}
 	if key.ProbeSchedule == nil || key.ProbeStatus == "billing_mismatch" && key.ProbeAttemptID != "" {
-		return nil
+		return false, nil
 	}
-	if len(row.Secret) == 0 || !probeDue(key, time.Now()) || key.IdleNextAt != nil && time.Now().Before(*key.IdleNextAt) {
-		return err
+	if urgent == nil && (len(row.Secret) == 0 || !probeDue(key, now) || key.IdleNextAt != nil && now.Before(*key.IdleNextAt)) {
+		return false, nil
 	}
 	siteName := "独立网关"
 	if key.SiteID != "" {
 		_, site, err := s.siteRecord(ctx, key.SiteID, anySite)
 		if err != nil || !site.Poll {
-			return err
+			return false, err
 		}
 		siteName = site.Name
 	}
 	source := "scheduled"
 	if key.ProbeSchedule.IdleOnly {
 		source = "idle"
-		if due := idleDueAt(key, row.CreatedAt); due != nil && time.Now().Before(*due) {
-			return nil
+		if due := idleDueAt(key, row.CreatedAt); urgent == nil && due != nil && now.Before(*due) {
+			return false, nil
 		}
 	}
 	catalog, err := s.probeCatalog(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	model := catalog.resolve(key)
-	if model == "" || !slices.Contains(key.Models, model) || !freshModels(key, time.Now()) {
-		return nil
+	if model == "" || urgent != nil && model != urgent.model || !slices.Contains(key.Models, model) || !freshModels(key, time.Now()) {
+		return false, nil
 	}
 	key.ProbeSchedule.Model = model
-	now := time.Now().UTC()
+	now = time.Now().UTC()
 	config := *key.ProbeSchedule
-	postpone := func(reason string, until time.Time) error {
+	postpone := func(reason string, until time.Time) (bool, error) {
+		if urgent != nil {
+			// 提前检查未通过时，不改变原计划的空闲检查时间、状态或下一次执行时间。
+			return false, nil
+		}
 		key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = &now, &until, reason
 		if !config.IdleOnly {
 			key.ProbeStatus, key.ProbeSource, key.ProbedModel, key.ProbedProtocol = reason, source, model, config.Protocol
@@ -242,17 +255,20 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		}
 		row.Data, row.Secret = jsonData(key), nil
 		_, err := s.store.Update(ctx, row)
-		return err
+		return false, err
 	}
 	panel, route, account, secret, err := s.loadProbeRoute(ctx, key, config.Protocol)
 	retry := now.Add(15 * time.Minute)
 	if err != nil {
 		return postpone("route_unavailable", retry)
 	}
+	if urgent != nil && route.AccountID != urgent.accountID {
+		return false, nil
+	}
 	if account.paused(now) {
 		return postpone("paused", retry)
 	}
-	if config.IdleOnly && account.LastUsedAt != nil {
+	if urgent == nil && config.IdleOnly && account.LastUsedAt != nil {
 		due := account.LastUsedAt.Add(time.Duration(config.IntervalMinutes) * time.Minute)
 		if now.Before(due) {
 			return postpone("active", due)
@@ -265,7 +281,7 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 	now = time.Now().UTC()
 	attempt, err := s.startProbe(ctx, panel, route, key, siteName, source, now)
 	if err != nil {
-		return err
+		return false, err
 	}
 	// 先按版本占用本轮并保存核账标识，重启后只查询正在等待的账单。
 	key.ProbeStartedAt, key.ProbeAttemptID, key.ProbeStatus = &now, attempt.ID, "billing_pending"
@@ -278,8 +294,16 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 	row.Data, row.Secret = jsonData(key), nil
 	if _, err = s.store.Update(ctx, row); err != nil {
 		_ = s.store.Delete(ctx, attempt.Kind, attempt.ID, attempt.Version)
-		return err
+		return false, err
 	}
+	action := "key.probe_scheduled"
+	if urgent != nil {
+		action = "key.probe_unscored"
+	} else if config.IdleOnly {
+		action = "key.probe_idle"
+	}
+	status := "billing_pending"
+	defer func() { s.audit(ctx, action, key.SiteID, key.ID, status) }()
 	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	start := time.Now()
 	callErr := panel.client.ProbeLocal(probeCtx, secret, config.Protocol, model, attempt.Key)
@@ -290,26 +314,21 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 	if callErr == nil {
 		var successful probeAttempt
 		if err = json.Unmarshal(attempt.Data, &successful); err != nil {
-			return err
+			return true, err
 		}
 		successful.InferenceSucceeded = true
 		attempt.Data = jsonData(successful)
 		updated, saveErr := s.store.Update(ctx, attempt)
 		if saveErr != nil {
-			return saveErr
+			return true, saveErr
 		}
 		attempt = updated
 	}
 	// 网关报错后也可能延迟扣费。未拿到账单前保留待核状态，后续只读查询。
 	receipt, status := s.probeReceiptFor(ctx, panel, attempt)
-	action := "key.probe_scheduled"
-	if config.IdleOnly {
-		action = "key.probe_idle"
-	}
-	s.audit(ctx, action, key.SiteID, key.ID, status)
 	currentRow, err := s.store.Get(ctx, gatewayKeyKind, key.ID)
 	if err != nil {
-		return err
+		return true, err
 	}
 	_, err = s.mergeGatewayKey(ctx, currentRow, func(current *GatewayKey) error {
 		if current.ProbeAttemptID != attempt.ID || current.ProbeSchedule == nil || *current.ProbeSchedule != config || current.Endpoint != key.Endpoint || current.GroupID != key.GroupID {
@@ -324,7 +343,7 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		}
 		return nil
 	})
-	return err
+	return true, err
 }
 
 func (s *Server) measureManualProbe(ctx context.Context, key GatewayKey, secret string, config ProbeSchedule) (GatewayKey, error) {

@@ -7,6 +7,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_started
+        required: false
     ports:
       - "127.0.0.1:${MANAGER_PORT:-8098}:8098"
     environment:
@@ -15,11 +18,19 @@ services:
       MANAGER_ADMIN_PASSWORD: "${MANAGER_ADMIN_PASSWORD:-}"
       MANAGER_ENCRYPTION_KEY: "${MANAGER_ENCRYPTION_KEY:?set MANAGER_ENCRYPTION_KEY}"
       MANAGER_LOCAL_SUB2API_URL: "${MANAGER_LOCAL_SUB2API_URL:-}"
+      MANAGER_REDIS_URL: "${MANAGER_REDIS_URL-redis://redis:6379/0}"
       MANAGER_ALLOW_PRIVATE_CIDRS: "${MANAGER_ALLOW_PRIVATE_CIDRS:-}"
       MANAGER_SECURE_COOKIES: "${MANAGER_SECURE_COOKIES:-true}"
     read_only: true
     security_opt:
       - no-new-privileges:true
+
+  redis:
+    image: redis:8-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    tmpfs:
+      - /data
 
   postgres:
     image: postgres:18-alpine
