@@ -2,6 +2,7 @@ package control
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -14,12 +15,17 @@ func activeGatewayKey(key GatewayKey, now time.Time) bool {
 	return key.Enabled && key.Status != "not_found" && (key.ExpiresAt == nil || key.ExpiresAt.After(now))
 }
 
+func (key GatewayKey) awaitingProbeReview() bool {
+	return key.ProbeAttemptID != "" && (key.ProbeStatus == "billing_pending" || key.ProbeStatus == "billing_mismatch")
+}
+
 func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		Enabled       *bool  `json:"enabled"`
-		OnlyIfUnset   bool   `json:"only_if_unset"`
-		ExpectedSite  string `json:"expected_site"`
-		ExpectedGroup string `json:"expected_group"`
+		ReviewedAttempt string `json:"reviewed_attempt"`
+		Enabled         *bool  `json:"enabled"`
+		OnlyIfUnset     bool   `json:"only_if_unset"`
+		ExpectedSite    string `json:"expected_site"`
+		ExpectedGroup   string `json:"expected_group"`
 		ProbeSchedule
 	}
 	if err := decode(r, &input); err != nil {
@@ -49,8 +55,28 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(409, "probe_config_changed", "密钥配置或目录已变化，请刷新后重试"))
 		return
 	}
+	// 关闭计划不能隐式放弃核账。手动确认须明确指定旧尝试，且不能同时启动新请求。
+	if input.ReviewedAttempt != "" {
+		if *input.Enabled || key.ProbeSchedule != nil || !key.awaitingProbeReview() || input.ReviewedAttempt != key.ProbeAttemptID || key.ProbeStartedAt == nil || time.Since(*key.ProbeStartedAt) < 5*time.Minute {
+			problem(w, issue(409, "probe_pending", "请关闭任务，确认请求发出已满 5 分钟，刷新并核对原站后再处理"))
+			return
+		}
+		key.ProbeAttemptID, key.ProbeStatus = "", "reviewed"
+		row.Data, row.Secret = jsonData(key), nil
+		if _, err = s.store.Update(ctx, row); err != nil {
+			problem(w, err)
+			return
+		}
+		s.audit(ctx, "key.probe_review", key.SiteID, key.ID, "reviewed")
+		reply(w, 200, key)
+		return
+	}
 	state := "disabled"
 	key.ProbeSchedule = nil
+	if *input.Enabled && key.awaitingProbeReview() {
+		problem(w, issue(409, "probe_pending", "本次补测尚待核对，请先查看本地账单"))
+		return
+	}
 	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
 	if *input.Enabled {
 		input.Model = strings.TrimSpace(input.Model)
@@ -91,6 +117,10 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 			problem(w, err)
 			return
 		}
+		if _, _, _, _, err = s.loadProbeRoute(ctx, key, input.Protocol); err != nil {
+			problem(w, err)
+			return
+		}
 		key.ProbeSchedule = &input.ProbeSchedule
 		if input.IdleOnly {
 			key.IdleNextAt = idleDueAt(key, row.CreatedAt)
@@ -104,6 +134,12 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audit(ctx, "key.probe_schedule", key.SiteID, key.ID, state)
+	if panel, e := s.localPanel(ctx); e == nil {
+		rec, routeErr := s.store.GetByKey(ctx, probeRouteKind, panel.site.ID, key.ID)
+		var route probeRoute
+		key.ProbeRouteConfigured = routeErr == nil
+		key.ProbeRouteReady = routeErr == nil && json.Unmarshal(rec.Data, &route) == nil && route.matches(key)
+	}
 	reply(w, 200, key)
 }
 
@@ -111,7 +147,7 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 	// 每分钟只取已配置的密钥编号，执行前再查最新配置，避免把全部模型目录和凭证载入内存。
 	rows, err := s.store.db.QueryContext(ctx, `
 		SELECT id FROM manager_records
-		WHERE kind=$1 AND secret IS NOT NULL AND data ? 'probe_schedule'
+		WHERE kind=$1 AND ((secret IS NOT NULL AND data ? 'probe_schedule') OR (data->>'probe_status'='billing_pending' AND data ? 'probe_attempt_id'))
 		ORDER BY created_at, id`, gatewayKeyKind)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -137,7 +173,7 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.scheduleProbe(ctx, id); err != nil && ctx.Err() == nil && !errors.Is(err, ErrConflict) {
+		if err := s.store.WithLock(ctx, "probe:"+id, func() error { return s.scheduleProbe(ctx, id) }); err != nil && ctx.Err() == nil && !errors.Is(err, ErrConflict) {
 			slog.Warn("定时测速未完成", "key_id", id, "code", asIssue(err).Code)
 		}
 	}
@@ -160,35 +196,31 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		return err
 	}
 	key, err := keyRecord(row)
-	if err != nil || len(row.Secret) == 0 || !probeDue(key, time.Now()) {
+	if err != nil {
 		return err
 	}
+	if key.ProbeAttemptID != "" && key.ProbeStatus == "billing_pending" {
+		return s.reconcileProbe(ctx, row, key)
+	}
+	if key.ProbeSchedule == nil || key.ProbeStatus == "billing_mismatch" && key.ProbeAttemptID != "" {
+		return nil
+	}
+	if len(row.Secret) == 0 || !probeDue(key, time.Now()) || key.IdleNextAt != nil && time.Now().Before(*key.IdleNextAt) {
+		return err
+	}
+	siteName := "独立网关"
 	if key.SiteID != "" {
 		_, site, err := s.siteRecord(ctx, key.SiteID, anySite)
 		if err != nil || !site.Poll {
 			return err
 		}
+		siteName = site.Name
 	}
 	source := "scheduled"
 	if key.ProbeSchedule.IdleOnly {
 		source = "idle"
-		now := time.Now().UTC()
-		if due := idleDueAt(key, row.CreatedAt); due != nil && now.Before(*due) {
+		if due := idleDueAt(key, row.CreatedAt); due != nil && time.Now().Before(*due) {
 			return nil
-		}
-		next, reason, err := s.checkIdleActivity(ctx, key, now)
-		if err != nil {
-			retry := now.Add(15 * time.Minute)
-			next, reason = &retry, "unavailable"
-		}
-		key.IdleCheckedAt, key.IdleStatus, key.IdleNextAt = &now, reason, next
-		if next != nil {
-			row.Data, row.Secret = jsonData(key), nil
-			_, saveErr := s.store.Update(ctx, row)
-			if saveErr != nil {
-				return saveErr
-			}
-			return err
 		}
 	}
 	catalog, err := s.probeCatalog(ctx)
@@ -200,26 +232,102 @@ func (s *Server) scheduleProbe(ctx context.Context, id string) error {
 		return nil
 	}
 	key.ProbeSchedule.Model = model
-	secret, err := s.store.OpenSecret(row)
+	now := time.Now().UTC()
+	config := *key.ProbeSchedule
+	postpone := func(reason string, until time.Time) error {
+		key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = &now, &until, reason
+		if !config.IdleOnly {
+			key.ProbeStatus, key.ProbeSource, key.ProbedModel, key.ProbedProtocol = reason, source, model, config.Protocol
+			key.ProbeLatencyMS, key.ProbedAt, key.probeReceipt = nil, &now, probeReceipt{}
+		}
+		row.Data, row.Secret = jsonData(key), nil
+		_, err := s.store.Update(ctx, row)
+		return err
+	}
+	panel, route, account, secret, err := s.loadProbeRoute(ctx, key, config.Protocol)
+	retry := now.Add(15 * time.Minute)
+	if err != nil {
+		return postpone("route_unavailable", retry)
+	}
+	if account.paused(now) {
+		return postpone("paused", retry)
+	}
+	if config.IdleOnly && account.LastUsedAt != nil {
+		due := account.LastUsedAt.Add(time.Duration(config.IntervalMinutes) * time.Minute)
+		if now.Before(due) {
+			return postpone("active", due)
+		}
+	}
+	// 不能读取账单时不要产生新的、无法核验的调用。
+	if _, err = panel.client.ProbeBills(ctx, panel.auth, probeBillingQuery(now), route.APIKeyID); err != nil {
+		return postpone("billing_unavailable", retry)
+	}
+	now = time.Now().UTC()
+	attempt, err := s.startProbe(ctx, panel, route, key, siteName, source, now)
 	if err != nil {
 		return err
 	}
-	// 用版本号先占用本轮，避免多个进程或重启后重复发出可能计费的请求。
-	now := time.Now().UTC()
-	key.ProbeStartedAt = &now
-	if source == "idle" {
+	// 先按版本占用本轮并保存核账标识，重启后只查询正在等待的账单。
+	key.ProbeStartedAt, key.ProbeAttemptID, key.ProbeStatus = &now, attempt.ID, "billing_pending"
+	key.probeReceipt, key.ProbeLatencyMS = probeReceipt{}, nil
+	key.IdleNextAt = nil
+	if config.IdleOnly {
+		key.IdleStatus, key.IdleCheckedAt = "running", &now
 		key.IdleNextAt = idleDueAt(key, row.CreatedAt)
-		key.IdleStatus = "running"
 	}
 	row.Data, row.Secret = jsonData(key), nil
 	if _, err = s.store.Update(ctx, row); err != nil {
+		_ = s.store.Delete(ctx, attempt.Kind, attempt.ID, attempt.Version)
 		return err
 	}
-	_, err = s.measureProbe(ctx, key, string(secret), *key.ProbeSchedule, source)
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	start := time.Now()
+	callErr := panel.client.ProbeLocal(probeCtx, secret, config.Protocol, model, attempt.Key)
+	elapsed := time.Since(start).Milliseconds()
+	cancel()
+	finished := time.Now().UTC()
+	// 先保存响应完整性，再核对账单。写入失败时仍保留实际账单，但排除动态评分。
+	if callErr == nil {
+		var successful probeAttempt
+		if err = json.Unmarshal(attempt.Data, &successful); err != nil {
+			return err
+		}
+		successful.InferenceSucceeded = true
+		attempt.Data = jsonData(successful)
+		updated, saveErr := s.store.Update(ctx, attempt)
+		if saveErr != nil {
+			return saveErr
+		}
+		attempt = updated
+	}
+	// 网关报错后也可能延迟扣费。未拿到账单前保留待核状态，后续只读查询。
+	receipt, status := s.probeReceiptFor(ctx, panel, attempt)
+	action := "key.probe_scheduled"
+	if config.IdleOnly {
+		action = "key.probe_idle"
+	}
+	s.audit(ctx, action, key.SiteID, key.ID, status)
+	currentRow, err := s.store.Get(ctx, gatewayKeyKind, key.ID)
+	if err != nil {
+		return err
+	}
+	_, err = s.mergeGatewayKey(ctx, currentRow, func(current *GatewayKey) error {
+		if current.ProbeAttemptID != attempt.ID || current.ProbeSchedule == nil || *current.ProbeSchedule != config || current.Endpoint != key.Endpoint || current.GroupID != key.GroupID {
+			return ErrConflict
+		}
+		current.ProbeStatus, current.ProbedModel, current.ProbedAt = status, model, &finished
+		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = &elapsed, config.Protocol, source
+		current.probeReceipt = receipt
+		if config.IdleOnly {
+			current.IdleStatus = status
+			current.IdleNextAt = idleDueAt(*current, currentRow.CreatedAt)
+		}
+		return nil
+	})
 	return err
 }
 
-func (s *Server) measureProbe(ctx context.Context, key GatewayKey, secret string, config ProbeSchedule, source string) (GatewayKey, error) {
+func (s *Server) measureManualProbe(ctx context.Context, key GatewayKey, secret string, config ProbeSchedule) (GatewayKey, error) {
 	var latency *int64
 	client, err := s.keyGateway(key)
 	if err == nil {
@@ -234,22 +342,14 @@ func (s *Server) measureProbe(ctx context.Context, key GatewayKey, secret string
 	if err != nil {
 		status = keyErrorKind(err)
 	}
-	// 即使执行期间用户关闭了任务，已发出的调用也应留下记录。
-	action := "key.probe"
-	if source == "idle" {
-		action = "key.probe_idle"
-	} else if source == "scheduled" {
-		action = "key.probe_scheduled"
-	}
-	defer s.audit(ctx, action, key.SiteID, key.ID, status)
+	defer s.audit(ctx, "key.probe", key.SiteID, key.ID, status)
 	now := time.Now().UTC()
 	row, err := s.store.Get(ctx, gatewayKeyKind, key.ID)
 	if err != nil {
 		return GatewayKey{}, err
 	}
 	return s.mergeGatewayKey(ctx, row, func(current *GatewayKey) error {
-		if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID ||
-			(source != "manual" && (current.ProbeSchedule == nil || *current.ProbeSchedule != config)) {
+		if current.Endpoint != key.Endpoint || current.GroupID != key.GroupID || current.awaitingProbeReview() {
 			return issue(409, "key_changed_during_probe", keyIssueMessage("key_changed_during_probe"))
 		}
 		if current.ProbedAt != nil && current.ProbedAt.After(now) {
@@ -257,12 +357,10 @@ func (s *Server) measureProbe(ctx context.Context, key GatewayKey, secret string
 		}
 		if current.ProbeSchedule != nil && current.ProbeSchedule.IdleOnly {
 			current.IdleStatus = "waiting"
-			if source == "idle" {
-				current.IdleStatus = status
-			}
 		}
 		current.ProbeStatus, current.ProbedModel, current.ProbedAt = status, config.Model, &now
-		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = latency, config.Protocol, source
+		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = latency, config.Protocol, "manual"
+		current.probeReceipt, current.ProbeAttemptID = probeReceipt{}, ""
 		if current.ProbeSchedule != nil && current.ProbeSchedule.IdleOnly {
 			current.IdleNextAt = idleDueAt(*current, row.CreatedAt)
 		}

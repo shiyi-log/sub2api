@@ -4,18 +4,15 @@ import { RouterLink } from 'vue-router';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { api } from '../api';
 import { localTime } from '../domain';
-import { idleCandidates, type IdleProbe } from '../idleProbes';
+import { idleCandidates, idleLabels, type IdleProbe } from '../idleProbes';
 import Feedback from './Feedback.vue';
-import StatusTag from './StatusTag.vue';
+import ProbeOutcome from './ProbeOutcome.vue';
 import { useWork } from '../workflow';
 
 const props = defineProps<{ model: string; target: number; priceTarget: number; speedWeight: number }>();
 const rows = shallowRef<IdleProbe[]>([]);
 const { busy, error, run } = useWork();
 const candidates = computed(() => idleCandidates(rows.value, props.model, props.target, props.priceTarget, props.speedWeight));
-const labels: Record<string, string> = {
-  active: '近期有调用', paused: '暂停补测', unavailable: '状态待核对', running: '补测中', waiting: '等待空闲',
-};
 const controller = new AbortController();
 let timer: number | undefined;
 
@@ -37,9 +34,10 @@ onUnmounted(() => {
     <header class="section-heading">
       <div>
         <h2>空闲密钥补测 <span class="tag">{{ candidates.length }} 把</span></h2>
-        <p class="hint">同模型按参考分排序。补测计入本地账单后，与普通调用按相同规则参与评分和调度。参考分本身不会触发调度。</p>
+<p class="hint">已核对本地账单的补测可独立比较。账单写入后与普通调用按同一规则参与正式评分与调度，参考分不会单独触发调度。</p>
       </div>
       <div class="button-group">
+        <Button size="sm" variant="outline" as-child><RouterLink :to="{ name: 'billing', query: { probe: '1' } }">今日补测账单</RouterLink></Button>
         <Button size="sm" variant="outline" :disabled="busy" @click="run(refresh)">刷新结果</Button>
         <Button size="sm" as-child><RouterLink to="/keys">配置密钥测速</RouterLink></Button>
       </div>
@@ -47,16 +45,16 @@ onUnmounted(() => {
     <Feedback :error="error" />
     <div v-if="candidates.length && !error" class="table-scroll">
       <table class="data-table">
-        <thead><tr><th>模型 / 密钥</th><th>站点 / 分组</th><th>参考分</th><th>完整响应</th><th>分组倍率</th><th>最近补测</th><th>下次检查</th></tr></thead>
+        <thead><tr><th>模型 / 密钥</th><th>站点 / 分组</th><th>最近补测 / 本地账单</th><th>参考分</th><th>完整响应</th><th>分组倍率</th><th>下次检查</th></tr></thead>
         <tbody>
           <tr v-for="row in candidates" :key="row.id">
             <td class="small-break">{{ row.model }}<span class="subtext">{{ row.name }}</span></td>
             <td class="small-break">{{ row.site }}<span class="subtext">{{ row.group || '未指定分组' }}</span></td>
+            <td><ProbeOutcome :bill="row" :result="row.result" /><span class="subtext">{{ localTime(row.at) }}</span></td>
             <td><strong>{{ row.score ?? '—' }}</strong></td>
             <td class="nonwrap">{{ row.latency != null ? row.latency + ' ms' : '—' }}</td>
             <td>{{ row.ratio == null ? '缺价' : row.ratio + '×' }}</td>
-            <td><StatusTag :value="row.result || 'unchecked'" /><span class="subtext">{{ localTime(row.at) }}</span></td>
-            <td>{{ labels[row.status] || '等待下轮' }}<span class="subtext">{{ localTime(row.next) }}</span></td>
+            <td class="compact">{{ idleLabels[row.status] || '等待下轮' }}<span v-if="row.next && row.status !== 'billing_pending'" class="subtext">{{ localTime(row.next) }}</span></td>
           </tr>
         </tbody>
       </table>

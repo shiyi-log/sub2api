@@ -27,7 +27,7 @@ func TestSubBilling(t *testing.T) {
 		 {"id":9007199254740993,"created_at":"2025-02-01T15:59:59.999Z","model":"request","response_model":"response",
 		  "request_id":"private","api_key":{"key":"private"},"ip_address":"private","user_id":777,"account_id":123,"api_key_id":654,"group":{"name":"fast"},"account":{"name":"west","credentials":"private"},
 		  "group_id":19,"rate_multiplier":0.05,"input_tokens":40,"output_tokens":9,"cache_read_tokens":32,
-		  "cache_creation_tokens":2,"duration_ms":900,"first_token_ms":40,"billing_type":0,"total_cost":2,"actual_cost":0.1000000001},
+		  "cache_creation_tokens":2,"duration_ms":900,"first_token_ms":40,"billing_type":0,"billing_mode":"token","total_cost":2,"account_rate_multiplier":0.25,"actual_cost":0.1000000001},
 		 {"id":2,"created_at":"2025-01-30T16:00:00Z","billing_type":1,"actual_cost":1e-10},
 		 {"id":1,"created_at":"2025-01-30T16:00:00Z","actual_cost":0}
 		]}}`)
@@ -45,6 +45,10 @@ func TestSubBilling(t *testing.T) {
 		t.Fatalf("账单映射错误: %+v", result)
 	}
 	raw, _ := json.Marshal(result)
+	if !strings.Contains(string(raw), `"base_cost":2`) || !strings.Contains(string(raw), `"upstream_ratio":0.25`) ||
+		row.BillingMode != "token" || result.Items[1].BaseCost != nil || result.Items[1].UpstreamRatio != nil {
+		t.Fatal("账单比价应保留标准费用和上游相对价，缺价不能按零处理")
+	}
 	if strings.Contains(string(raw), "private") || row.UserID != "777" || row.AccountID != "123" || row.AccountName != "west" || row.APIKeyID != "654" || row.GroupName != "fast" {
 		t.Fatal("账单包含无关的上游私有字段")
 	}
@@ -99,5 +103,12 @@ func TestScorePriceRatio(t *testing.T) {
 		if err != nil || tc.want < 0 && row.UpstreamRatio != nil || tc.want >= 0 && (row.UpstreamRatio == nil || *row.UpstreamRatio != tc.want) {
 			t.Fatalf("相对价格不正确 %s", tc.fields)
 		}
+	}
+}
+
+func TestActualResponseModel(t *testing.T) {
+	row, err := subBill([]byte(`{"id":811,"created_at":"2026-01-01T00:00:00Z","actual_cost":0.001,"model":"a","response_model":"a","upstream_response_model":"b"}`))
+	if err != nil || row.Model != "a" || row.ResponseModel != "b" {
+		t.Fatal("没有区分请求与上游实际响应模型")
 	}
 }

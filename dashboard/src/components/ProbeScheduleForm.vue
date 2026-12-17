@@ -61,7 +61,7 @@ function save(): void {
     <label class="checkrow">
       <Switch v-model="draft.idle_only" aria-label="仅空闲时补测" :disabled="busy || !!blockedReason" /> 仅空闲时补测
     </label>
-    <p class="hint" v-if="draft.idle_only">按这把密钥的累计用量变化、上次测速和已绑定本机账户的最近调用判断。目录刷新不计入。未绑定的密钥无法识别管理台以外的所有调用。</p>
+    <p class="hint" v-if="draft.idle_only">按密钥累计用量变化、上次测速和本机上游的最近调用判断空闲时间。目录刷新不计入。</p>
     <label>调用协议
       <select v-model="draft.protocol" required :disabled="busy || !!blockedReason">
         <option v-for="item in protocols" :key="item.value" :value="item.value">{{ item.label }}</option>
@@ -88,7 +88,8 @@ function save(): void {
       {{ nextDue ? '按所选间隔，下次到期时间为 ' + nextDue + '，已到期的任务将在下一轮执行。' : '首次开启后将在下一轮执行。' }}
     </p>
     <p v-if="!blockedReason" class="feedback status-warn">
-      每次测速会向模型发送一次真实请求，可能产生费用。按当前间隔，每天最多定时调用 {{ 1440 / draft.interval_minutes }} 次。
+      每次通过本机专用路由发送一条真实请求，可能产生费用。每天最多调用 {{ 1440 / draft.interval_minutes }} 次。
+      核对上游与本地账单后才显示已入账。待核账时不重发。
     </p>
     <div class="form-actions">
       <VbenButton v-if="schedule" type="button" variant="outline" :disabled="busy" @click="emit('save', { enabled: false })">关闭定时测速</VbenButton>

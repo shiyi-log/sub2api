@@ -31,7 +31,16 @@ type BillingPage struct {
 // 只返回对账和统计所需的字段。金额保留十进制原值，不将额度换算成现金。
 type BillingItem struct {
 	Stream           *bool     `json:"-"`
-	UpstreamRatio    *float64  `json:"-"`
+	ProbeSite        string    `json:"probe_site,omitempty"`
+	ProbeGroup       string    `json:"probe_group,omitempty"`
+	ProbeSource      string    `json:"probe_source,omitempty"`
+	ProbeMarker      string    `json:"-"`
+	ProbeAttempt     bool      `json:"-"`
+	ProbeMatched     bool      `json:"-"`
+	ProbeUnverified  bool      `json:"probe_unverified,omitempty"`
+	UpstreamRatio    *float64  `json:"upstream_ratio"`
+	BaseCost         *float64  `json:"base_cost"`
+	BillingMode      string    `json:"billing_mode,omitempty"`
 	AccountID        string    `json:"account_id,omitempty"`
 	AccountName      string    `json:"account_name,omitempty"`
 	APIKeyID         string    `json:"api_key_id,omitempty"`
@@ -53,54 +62,114 @@ type BillingItem struct {
 	Cost             string    `json:"cost"`
 }
 
+// 仅核账时读取完整请求标识，不能经管理台接口透传客户端信息。
+type ProbeBill struct {
+	BillingItem
+	UserAgent string `json:"-"`
+}
+
+type usagePage struct {
+	Items    []json.RawMessage `json:"items"`
+	Total    *int              `json:"total"`
+	Page     int               `json:"page"`
+	PageSize int               `json:"page_size"`
+}
+
 func (c *Client) Billing(ctx context.Context, auth Auth, q BillingQuery) (BillingPage, error) {
+	data, err := c.usagePage(ctx, auth, q, 0)
+	if err != nil {
+		return BillingPage{}, err
+	}
+	out := BillingPage{Page: q.Page, PageSize: data.PageSize, Total: *data.Total, Items: make([]BillingItem, 0, len(data.Items))}
+	for _, rawItem := range data.Items {
+		item, err := subBill(rawItem)
+		if err != nil || item.CreatedAt.Before(q.Start) || !item.CreatedAt.Before(q.End) {
+			return BillingPage{}, &Error{Kind: "malformed"}
+		}
+		out.Items = append(out.Items, item.BillingItem)
+	}
+	return out, nil
+}
+
+const maxProbeBillPages = 20
+
+func (c *Client) ProbeBills(ctx context.Context, auth Auth, q BillingQuery, keyID int64) ([]ProbeBill, error) {
+	if keyID <= 0 || q.Page < 1 || q.Page > 10000 {
+		return nil, &Error{Kind: "invalid_input"}
+	}
+	// 原站按整日筛选。即使首页已命中标记，也要读完其余页才能排除重复计费。
+	rows := make([]ProbeBill, 0)
+	seen := make(map[string]bool)
+	wantKey := strconv.FormatInt(keyID, 10)
+	total := 0
+	for q.Page = 1; q.Page <= maxProbeBillPages; q.Page++ {
+		data, err := c.usagePage(ctx, auth, q, keyID)
+		if err != nil {
+			return nil, err
+		}
+		if q.Page == 1 {
+			total, q.PageSize = *data.Total, data.PageSize
+			if total > maxProbeBillPages*q.PageSize {
+				return nil, &Error{Kind: "page_limit"}
+			}
+		}
+		// 分页期间新增记录、缺页或页长变化都会使本轮结果不可靠，交由下轮重新核账。
+		if *data.Total != total || data.PageSize != q.PageSize || len(data.Items) != min(q.PageSize, total-len(seen)) {
+			return nil, &Error{Kind: "malformed"}
+		}
+		for _, raw := range data.Items {
+			row, err := subBill(raw)
+			if err != nil || row.APIKeyID != wantKey || seen[row.ID] {
+				return nil, &Error{Kind: "malformed"}
+			}
+			seen[row.ID] = true
+			if !row.CreatedAt.Before(q.Start) && row.CreatedAt.Before(q.End) {
+				rows = append(rows, row)
+			}
+		}
+		if len(seen) == total {
+			return rows, nil
+		}
+	}
+	return nil, &Error{Kind: "page_limit"}
+}
+
+func (c *Client) usagePage(ctx context.Context, auth Auth, q BillingQuery, keyID int64) (usagePage, error) {
 	if !auth.AdminKey || auth.Token == "" || c.kind != KindSub2API || !c.network.localOnly {
-		return BillingPage{}, &Error{Kind: "unsupported"}
+		return usagePage{}, &Error{Kind: "unsupported"}
 	}
 	if q.Page < 1 || q.Page > 10000 || q.PageSize < 1 || q.PageSize > 500 ||
 		!q.Start.Before(q.End) || q.End.Sub(q.Start) > 31*24*time.Hour {
-		return BillingPage{}, &Error{Kind: "invalid_input"}
+		return usagePage{}, &Error{Kind: "invalid_input"}
 	}
 	const path = "/api/v1/admin/usage"
 	query := url.Values{
 		"page": {strconv.Itoa(q.Page)}, "timezone": {BillingZone.String()},
 		"start_date": {q.Start.In(BillingZone).Format(time.DateOnly)},
-		"end_date":   {q.End.Add(-time.Second).In(BillingZone).Format(time.DateOnly)},
+		"end_date":   {q.End.Add(-time.Nanosecond).In(BillingZone).Format(time.DateOnly)},
 		"sort_by":    {"created_at"}, "sort_order": {"desc"}, "exact_total": {"true"},
+	}
+	if keyID > 0 {
+		query.Set("api_key_id", strconv.FormatInt(keyID, 10))
 	}
 	query.Set("page_size", strconv.Itoa(q.PageSize))
 	raw, err := c.Call(ctx, auth, http.MethodGet, path+"?"+query.Encode(), nil)
 	if err != nil {
-		return BillingPage{}, err
+		return usagePage{}, err
 	}
-	var data struct {
-		Items    []json.RawMessage `json:"items"`
-		Total    *int              `json:"total"`
-		Page     int               `json:"page"`
-		PageSize int               `json:"page_size"`
-	}
+	var data usagePage
 	if json.Unmarshal(raw, &data) != nil || data.Total == nil || *data.Total < 0 ||
 		data.Items == nil && *data.Total != 0 || data.Page != 0 && data.Page != q.Page ||
 		data.PageSize < 0 || data.PageSize > q.PageSize {
-		return BillingPage{}, &Error{Kind: "malformed"}
+		return usagePage{}, &Error{Kind: "malformed"}
 	}
-	if data.PageSize > 0 {
-		q.PageSize = data.PageSize
+	if data.PageSize == 0 {
+		data.PageSize = q.PageSize
 	}
-	if len(data.Items) > q.PageSize || len(data.Items) > *data.Total {
-		return BillingPage{}, &Error{Kind: "malformed"}
+	if len(data.Items) > data.PageSize || len(data.Items) > *data.Total {
+		return usagePage{}, &Error{Kind: "malformed"}
 	}
-	out := BillingPage{Page: q.Page, PageSize: q.PageSize, Total: *data.Total, Items: make([]BillingItem, 0, len(data.Items))}
-	for _, rawItem := range data.Items {
-		item, err := subBill(rawItem)
-		if err != nil || item.CreatedAt.Before(q.Start) || !item.CreatedAt.Before(q.End) ||
-			item.InputTokens < 0 || item.OutputTokens < 0 || len(item.Model) > 256 ||
-			len(item.ResponseModel) > 256 || len(item.GroupID) > 256 {
-			return BillingPage{}, &Error{Kind: "malformed"}
-		}
-		out.Items = append(out.Items, item)
-	}
-	return out, nil
+	return data, nil
 }
 
 var billAmount = regexp.MustCompile(`^[0-9]{1,18}(\.[0-9]{1,18})?([Ee][+-]?[0-9]{1,2})?$`)
@@ -134,44 +203,48 @@ func upstreamRatio(total, stats, multiplier *float64) *float64 {
 	return &ratio
 }
 
-func subBill(raw json.RawMessage) (BillingItem, error) {
+func subBill(raw json.RawMessage) (ProbeBill, error) {
 	var row struct {
-		Stream    *bool `json:"stream"`
-		AccountID int64 `json:"account_id"`
-		UserID    int64 `json:"user_id"`
-		APIKeyID  int64 `json:"api_key_id"`
+		UserAgent string `json:"user_agent"`
+		Stream    *bool  `json:"stream"`
+		AccountID int64  `json:"account_id"`
+		UserID    int64  `json:"user_id"`
+		APIKeyID  int64  `json:"api_key_id"`
 		Account   struct {
 			Name string `json:"name"`
 		} `json:"account"`
 		Group struct {
 			Name string `json:"name"`
 		} `json:"group"`
-		ID                int64       `json:"id"`
-		CreatedAt         time.Time   `json:"created_at"`
-		GroupID           *int64      `json:"group_id"`
-		Model             string      `json:"model"`
-		ResponseModel     string      `json:"response_model"`
-		InputTokens       int64       `json:"input_tokens"`
-		OutputTokens      int64       `json:"output_tokens"`
-		CacheReadTokens   *int64      `json:"cache_read_tokens"`
-		CacheWriteTokens  *int64      `json:"cache_creation_tokens"`
-		DurationMS        *int64      `json:"duration_ms"`
-		FirstTokenMS      *int64      `json:"first_token_ms"`
-		RateMultiplier    *float64    `json:"rate_multiplier"`
-		BillingType       *int        `json:"billing_type"`
-		TotalCost         *float64    `json:"total_cost"`
-		AccountStatsCost  *float64    `json:"account_stats_cost"`
-		AccountMultiplier *float64    `json:"account_rate_multiplier"`
-		ActualCost        json.Number `json:"actual_cost"`
+		ID                    int64       `json:"id"`
+		CreatedAt             time.Time   `json:"created_at"`
+		GroupID               *int64      `json:"group_id"`
+		Model                 string      `json:"model"`
+		ResponseModel         string      `json:"response_model"`
+		UpstreamResponseModel string      `json:"upstream_response_model"`
+		InputTokens           int64       `json:"input_tokens"`
+		OutputTokens          int64       `json:"output_tokens"`
+		CacheReadTokens       *int64      `json:"cache_read_tokens"`
+		CacheWriteTokens      *int64      `json:"cache_creation_tokens"`
+		DurationMS            *int64      `json:"duration_ms"`
+		FirstTokenMS          *int64      `json:"first_token_ms"`
+		RateMultiplier        *float64    `json:"rate_multiplier"`
+		BillingType           *int        `json:"billing_type"`
+		BillingMode           string      `json:"billing_mode"`
+		TotalCost             *float64    `json:"total_cost"`
+		AccountStatsCost      *float64    `json:"account_stats_cost"`
+		AccountMultiplier     *float64    `json:"account_rate_multiplier"`
+		ActualCost            json.Number `json:"actual_cost"`
 	}
 	if json.Unmarshal(raw, &row) != nil || row.ID <= 0 || row.CreatedAt.IsZero() ||
+		row.InputTokens < 0 || row.OutputTokens < 0 || len(row.Model) > 256 || len(row.ResponseModel) > 256 || len(row.UpstreamResponseModel) > 256 ||
 		row.CacheReadTokens != nil && *row.CacheReadTokens < 0 ||
 		row.CacheWriteTokens != nil && *row.CacheWriteTokens < 0 {
-		return BillingItem{}, &Error{Kind: "malformed"}
+		return ProbeBill{}, &Error{Kind: "malformed"}
 	}
 	cost, ok := decimalCost(row.ActualCost)
 	if !ok {
-		return BillingItem{}, &Error{Kind: "malformed"}
+		return ProbeBill{}, &Error{Kind: "malformed"}
 	}
 	unit := "unknown"
 	if row.BillingType != nil {
@@ -182,8 +255,11 @@ func subBill(raw json.RawMessage) (BillingItem, error) {
 			unit = "subscription"
 		}
 	}
+	if row.UpstreamResponseModel != "" {
+		row.ResponseModel = row.UpstreamResponseModel
+	}
 	item := BillingItem{
-		Stream:        row.Stream,
+		BaseCost: row.TotalCost, BillingMode: row.BillingMode, Stream: row.Stream,
 		UpstreamRatio: upstreamRatio(row.TotalCost, row.AccountStatsCost, row.AccountMultiplier),
 		ID:            strconv.FormatInt(row.ID, 10), CreatedAt: row.CreatedAt, Model: row.Model, ResponseModel: row.ResponseModel,
 		InputTokens: row.InputTokens, OutputTokens: row.OutputTokens, CacheReadTokens: row.CacheReadTokens,
@@ -204,5 +280,8 @@ func subBill(raw json.RawMessage) (BillingItem, error) {
 		item.GroupName = row.Group.Name
 		item.GroupID = strconv.FormatInt(*row.GroupID, 10)
 	}
-	return item, nil
+	if probeMarker.MatchString(row.UserAgent) {
+		item.ProbeMarker = row.UserAgent
+	}
+	return ProbeBill{BillingItem: item, UserAgent: row.UserAgent}, nil
 }

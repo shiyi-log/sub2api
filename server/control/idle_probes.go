@@ -1,8 +1,6 @@
 package control
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
 	"time"
 )
@@ -25,68 +23,8 @@ func idleDueAt(key GatewayKey, created time.Time) *time.Time {
 	return &next
 }
 
-// 仅检查与该密钥关联的本机原生账户，不将下游 API Key 编号当成上游密钥编号。
-func (s *Server) checkIdleActivity(ctx context.Context, key GatewayKey, now time.Time) (*time.Time, string, error) {
-	rows, err := s.store.List(ctx, bindingKind, "")
-	if err != nil {
-		return nil, "", err
-	}
-	var local *localPanel
-	var latest time.Time
-	for _, r := range rows {
-		b, err := decodeBinding(r)
-		if err != nil {
-			return nil, "", err
-		}
-		if b.KeyID != key.ID {
-			continue
-		}
-		if local == nil {
-			panel, err := s.localPanel(ctx)
-			if err != nil {
-				return nil, "", err
-			}
-			local = &panel
-		}
-		if b.SiteID != local.site.ID || b.Status != "bound" {
-			return nil, "", invalidAdminTarget()
-		}
-		id, err := numericID(b.AccountID)
-		if err != nil {
-			return nil, "", err
-		}
-		a, err := adminRead[struct {
-			ID          int64           `json:"id"`
-			Status      string          `json:"status"`
-			Schedulable bool            `json:"schedulable"`
-			LastUsedAt  json.RawMessage `json:"last_used_at"`
-		}](ctx, local.client, local.auth, subAccountsPath+"/"+b.AccountID)
-		if err != nil {
-			return nil, "", err
-		}
-		if a.ID != id {
-			return nil, "", invalidAdminTarget()
-		}
-		if a.Status != "active" || !a.Schedulable {
-			retry := now.Add(15 * time.Minute)
-			return &retry, "paused", nil
-		}
-		var used *time.Time
-		if json.Unmarshal(a.LastUsedAt, &used) != nil {
-			return nil, "", invalidAdminTarget()
-		}
-		if used != nil && used.After(latest) {
-			latest = *used
-		}
-	}
-	due := latest.Add(time.Duration(key.ProbeSchedule.IntervalMinutes) * time.Minute)
-	if now.Before(due) {
-		return &due, "active", nil
-	}
-	return nil, "", nil
-}
-
 type idleProbeResult struct {
+	probeReceipt
 	ID       string     `json:"id"`
 	Name     string     `json:"name"`
 	Site     string     `json:"site"`
@@ -129,8 +67,8 @@ func (s *Server) listIdleProbes(w http.ResponseWriter, r *http.Request) {
 		}
 		item := idleProbeResult{ID: k.ID, Name: k.Name, Site: "独立网关", Group: k.GroupID, Model: p.Model, Interval: p.IntervalMinutes, Status: k.IdleStatus, Next: idleDueAt(k, row.CreatedAt)}
 		if k.ProbeSource == "idle" && k.ProbedModel == p.Model && k.ProbedProtocol == p.Protocol && k.ProbedAt != nil {
-			item.At, item.Result = k.ProbedAt, k.ProbeStatus
-			if k.ProbeStatus == "ok" && item.Next != nil && now.Before(k.ProbedAt.Add(time.Duration(p.IntervalMinutes)*time.Minute)) {
+			item.At, item.Result, item.probeReceipt = k.ProbedAt, k.ProbeStatus, k.probeReceipt
+			if k.ProbeStatus == "ok" && k.ProbeBillID != "" && item.Next != nil && now.Before(k.ProbedAt.Add(time.Duration(p.IntervalMinutes)*time.Minute)) {
 				item.Latency = k.ProbeLatencyMS
 			}
 		}
@@ -182,7 +120,7 @@ func (s *Server) listIdleProbes(w http.ResponseWriter, r *http.Request) {
 		if model := catalog.resolve(k); model != "" {
 			if model != p.Model {
 				item.Model = model
-				item.Latency, item.At, item.Result = nil, nil, ""
+				item.Latency, item.At, item.Result, item.probeReceipt = nil, nil, "", probeReceipt{}
 			}
 		} else {
 			item.Status = "paused"
