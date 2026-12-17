@@ -1,0 +1,66 @@
+package control
+
+import (
+	"context"
+	"slices"
+	"strconv"
+	"time"
+)
+
+type unscoredProbe struct {
+	accountID int64
+	model     string
+}
+
+func (u unscoredProbe) eligible(k GatewayKey, now time.Time) bool {
+	p := k.ProbeSchedule
+	if p == nil || !p.IdleOnly || !protocolAllowed(p.Protocol) || !k.StoredSecret || !freshModels(k, now) ||
+		(p.IntervalMinutes != 120 && p.IntervalMinutes != 360 && p.IntervalMinutes != 1440) ||
+		!slices.Contains(k.Models, u.model) || (!p.FollowLatest && p.Model != u.model) {
+		return false
+	}
+	switch k.ProbeStatus {
+	case "billing_pending", "billing_mismatch", "paused":
+		return false
+	}
+	// 本机核账标识与发起时间在请求前一起保存，重启或同一分钟重复执行也不能再次扣费。
+	return k.IdleStatus != "paused" && (k.ProbeStartedAt == nil || now.Sub(*k.ProbeStartedAt) >= time.Hour)
+}
+
+// 调用方持有评分调度锁并选定未评分的目标。先跳过不合格计划，拿锁后再按当前配置判断。
+// 返回 true 表示已持久化本次尝试，即使之后网关超时或核账失败，本轮也不能再发请求。
+func (s *Server) probeUnscored(ctx context.Context, keyID, model string, accountID int64) (bool, error) {
+	if keyID == "" || model == "" || accountID <= 0 {
+		return false, nil
+	}
+	row, err := s.store.Get(ctx, gatewayKeyKind, keyID)
+	if err != nil {
+		return false, err
+	}
+	u := unscoredProbe{accountID: accountID, model: model}
+	k, err := keyRecord(row)
+	if err != nil || !u.eligible(k, time.Now()) {
+		return false, err
+	}
+	var reserved bool
+	err = s.store.withLocks(ctx, []string{"probe:" + keyID, "remote-bindings"}, func() error {
+		// 与配置专属路由的加锁顺序保持一致。双向唯一，避免换绑时尝试另一个账户。
+		panel, err := s.localPanel(ctx)
+		if err != nil {
+			return err
+		}
+		var unique bool
+		err = s.store.db.QueryRowContext(ctx, `
+			SELECT count(*)=1 AND count(*) FILTER (
+			    WHERE data->>'key_id'=$3 AND data->>'account_id'=$4 AND data->>'status'='bound'
+			)=1
+			FROM manager_records WHERE kind=$1 AND scope=$2 AND (data->>'key_id'=$3 OR data->>'account_id'=$4)`,
+			bindingKind, panel.site.ID, keyID, strconv.FormatInt(accountID, 10)).Scan(&unique)
+		if err != nil || !unique {
+			return err
+		}
+		reserved, err = s.runProbe(ctx, keyID, &u)
+		return err
+	})
+	return reserved, err
+}

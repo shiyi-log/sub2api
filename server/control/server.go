@@ -9,16 +9,22 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"sync"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"sub2api-manager/server/remote"
 )
 
 type Server struct {
-	store           *Store
-	auth            *Auth
-	allowPrivate    []netip.Prefix
-	localBillingURL string
+	store            *Store
+	auth             *Auth
+	allowPrivate     []netip.Prefix
+	localBillingURL  string
+	billingCacheMu   sync.RWMutex
+	billingCache     *redis.Client
+	billingRefreshMu sync.Mutex
 }
 
 func New(store *Store, auth *Auth, allowPrivate []netip.Prefix) *Server {
@@ -94,8 +100,6 @@ func asIssue(err error) *apiIssue {
 		switch upstream.Kind {
 		case "timeout":
 			return &apiIssue{504, "timeout", "远端站点响应超时，请稍后重试"}
-		case "backend_mode":
-			return &apiIssue{403, upstream.Kind, "外站已启用后台模式，普通用户暂时无法登录或同步账号，请联系站点管理员。"}
 		case "turnstile_required":
 			return &apiIssue{422, upstream.Kind, "该站点要求 Turnstile 人机验证，尚未向外站提交密码。"}
 		case "turnstile_failed":

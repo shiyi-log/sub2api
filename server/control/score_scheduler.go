@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -192,7 +195,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
 				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if d.Priority != scorePriority(*d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+					if d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)
@@ -243,6 +246,27 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 		readErr = issue(409, "incomplete_scores", "样本未读全，暂停本轮调度")
 	}
 	samples := initial.Policy.samples(page)
+	if readErr == nil {
+		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
+			if accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page"); accountsErr == nil {
+				if excluded, excludedErr := s.scoreExclusions(ctx, panel.site.ID); excludedErr == nil {
+					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, samples)
+					_ = s.store.WithLock(ctx, schedulerKind, func() error {
+						rec, state, err := s.scoreState(ctx)
+						if err != nil || !state.Enabled || state.Revision != initial.Revision {
+							return err
+						}
+						state.Targets = initial.Targets
+						rec.Data = jsonData(state)
+						if _, err = s.store.Update(ctx, rec); err != nil {
+							return err
+						}
+						return s.triggerUnscoredProbes(ctx, panel, initial.Policy, initial.Targets, samples)
+					})
+				}
+			}
+		}
+	}
 	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
 	var cycle time.Time
 	for offset := range initial.Targets {
@@ -310,6 +334,116 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	}
 }
 
+func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, samples map[string][]scoreSample) []scheduleTarget {
+	groups := map[string]bool{}
+	seen := map[string]bool{}
+	byID := make(map[string]nativeAccount, len(accounts))
+	for _, account := range accounts {
+		byID[strconv.FormatInt(account.ID, 10)] = account
+	}
+	for i := range targets {
+		if len(targets[i].GroupIDs) == 0 {
+			if account, ok := byID[targets[i].ID]; ok {
+				updated := schedulerTarget(account.public())
+				targets[i].GroupIDs = updated.GroupIDs
+				targets[i].MinPriority = updated.MinPriority
+				targets[i].FixedPriority = updated.FixedPriority
+			}
+		}
+	}
+	for _, target := range targets {
+		seen[target.ID] = true
+		for _, groupID := range target.GroupIDs {
+			groups[groupID] = true
+		}
+	}
+	for _, account := range accounts {
+		id := strconv.FormatInt(account.ID, 10)
+		if seen[id] || account.ID <= 0 || excluded[id] || account.Status != "active" || !account.Schedulable {
+			continue
+		}
+		belongs := false
+		for _, groupID := range account.GroupIDs {
+			if groups[strconv.FormatInt(groupID, 10)] {
+				belongs = true
+				break
+			}
+		}
+		if !belongs {
+			continue
+		}
+		a := account.public()
+		targets = append(targets, schedulerTarget(a))
+		seen[id] = true
+	}
+	slices.SortFunc(targets, func(a, b scheduleTarget) int { return strings.Compare(a.ID, b.ID) })
+	return targets
+}
+
+// 当本轮没有超过 50 分的渠道时，只对已有专用限额路由的未评分账户发起一次主动补测。
+func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample) error {
+	unscored := map[string]bool{}
+	for _, target := range targets {
+		paired, score := p.evaluate(samples[target.ID])
+		if paired > 0 && score != nil && *score > 50 {
+			return nil
+		}
+		if score == nil {
+			unscored[target.ID] = true
+		}
+	}
+	if len(unscored) == 0 {
+		return nil
+	}
+	routes, err := s.store.List(ctx, probeRouteKind, panel.site.ID)
+	if err != nil {
+		return err
+	}
+	type candidate struct{ keyID, accountID string }
+	candidates := make([]candidate, 0, len(routes))
+	seen := map[string]bool{}
+	for _, row := range routes {
+		var route probeRoute
+		if json.Unmarshal(row.Data, &route) != nil {
+			continue
+		}
+		accountID := strconv.FormatInt(route.AccountID, 10)
+		if row.Key == "" || !unscored[accountID] || seen[row.Key] {
+			continue
+		}
+		seen[row.Key] = true
+		candidates = append(candidates, candidate{keyID: row.Key, accountID: accountID})
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 8)
+	for _, item := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		item := item
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			if _, err := s.probeUnscored(ctx, item.keyID, p.Model, mustInt64(item.accountID)); err != nil && ctx.Err() == nil {
+				slog.Warn("未评分渠道主动补测失败", "account_id", item.accountID, "code", asIssue(err).Code)
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+func mustInt64(raw string) int64 {
+	id, _ := strconv.ParseInt(raw, 10, 64)
+	return id
+}
+
 func schedulerSummary(decisions []scheduleDecision) string {
 	applied, excluded := 0, 0
 	for _, d := range decisions {
@@ -354,7 +488,17 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 			return err
 		}
 		current := native.public()
-		d = p.decide(*t, current, rows, now)
+		validRows := rows
+		if len(rows) > 0 {
+			validRows = make([]scoreSample, 0, len(rows))
+			for _, row := range rows {
+				if row.ProbeValidUntil != nil && !s.retainedScoreValid(ctx, panel, row, now) {
+					continue
+				}
+				validRows = append(validRows, row)
+			}
+		}
+		d = p.decide(*t, current, validRows, now)
 		if d.Reason != "" {
 			return nil
 		}

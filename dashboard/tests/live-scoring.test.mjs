@@ -18,6 +18,35 @@ test('跨午夜只取最近一小时，按时间和大整数 ID 降序，去重�
   assert.deepEqual(recentSamples(rows, now).map(r => r.id), ['9007199254740993','9007199254740992','1','3599']);
 });
 
+test('只沿用服务端标记且仍有效的旧补测，保留真实时间，到期即失效', () => {
+  const probe = row(7200, {probe_valid_until: new Date(now + 500).toISOString(), duration_fallback:true, first_token_ms:null});
+  const invalid = [
+    row(3601), row(-1, {probe_valid_until:probe.probe_valid_until}),
+    row(7201, {probe_valid_until:'bad'}), row(7202, {probe_valid_until:new Date(now).toISOString()}),
+    row(7203, {probe_valid_until:new Date(now - 1).toISOString()}),
+    row(7204, {probe_valid_until:probe.probe_valid_until, account_id:'',account_name:'同名'}),
+  ];
+  assert.deepEqual(recentSamples(invalid, now), []);
+  assert.deepEqual(recentSamples([...invalid,probe],now+499), [probe]);
+  assert.deepEqual(recentSamples([probe],now+500), []);
+  assert.equal(score([probe])[0].paired,1);
+  assert.equal(score([probe])[0].first.created_at,new Date(now-7200000).toISOString());
+});
+
+test('同账户同模型优先使用近期账单，跨组也只沿用最新一条，其他账户或模型独立保留', () => {
+  const valid = {probe_valid_until:new Date(now + 60000).toISOString()};
+  const probe = row(7200, valid);
+  const older = row(7500, {...valid,group_id:'2'});
+  const otherAccount = row(1, {account_id:'2',id:probe.id});
+  const otherModel = row(2, {model:'m2',id:probe.id});
+  const expired = row(7000, {probe_valid_until:new Date(now).toISOString()});
+  const bills = [older,probe,otherModel,otherAccount,probe,expired];
+  assert.deepEqual(recentSamples(bills,now), [otherAccount,otherModel,probe]);
+  const fresh = row(3600,{group_id:'2',upstream_ratio:null});
+  assert.deepEqual(recentSamples([...bills,fresh],now), [otherAccount,otherModel,fresh]);
+  assert.equal(score([fresh,probe])[0].stats.score,null);
+});
+
 test('每个账户独立截取最新 20 条，较早的低价高速样本不改变得分', () => {
   const current = batch({},20);
   const older = batch({ upstream_ratio: 0, first_token_ms: 1 },100).slice(20);
@@ -34,7 +63,22 @@ test('最新样本影响更大，新增慢请求或涨价会即时扣分', () =>
   for (const fields of [slow,expensive]) {
     const newest = score([row(0,fields), ...current.slice(1)])[0];
     const oldest = score([...current.slice(0,4),row(4,fields)])[0];
-    assert.ok(newest.stats.score < oldest.stats.score && oldest.stats.score < 50);
+    const metric = fields === slow ? 'speedScore' : 'priceScore';
+    assert.deepEqual([newest[metric], oldest[metric]], [29, 49]);
+    assert.deepEqual([newest.stats.score, oldest.stats.score], [40, 50]);
+  }
+});
+
+test('速度和价格从最新账单逐条减半，20 条中最新一条约占一半，最近三条约占 87.5%', () => {
+  const fast = {first_token_ms:500,upstream_ratio:0.025};
+  const slow = {first_token_ms:8000,upstream_ratio:0.4};
+  const [pair] = score([row(1,slow),row(0,fast)]);
+  assert.deepEqual([pair.speedScore,pair.priceScore,pair.stats.score], [60,60,60]);
+  for (const [count,expected,share] of [[1,50,0.5],[3,73,0.875]]) {
+    const rows = Array.from({length:20},(_,i) => row(i,i<count ? fast : slow));
+    const [route] = score(rows);
+    assert.deepEqual([route.speedScore,route.priceScore,route.stats.score], [expected,expected,expected]);
+    assert.ok(Math.abs((slow.upstream_ratio - route.ratio)/(slow.upstream_ratio - fast.upstream_ratio) - share) < 0.000001);
   }
 });
 
