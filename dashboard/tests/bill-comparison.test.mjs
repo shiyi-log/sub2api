@@ -35,7 +35,7 @@ test('相同本机倍率的补测允许跨专用分组比价，与业务账单�
   assert.deepEqual(compareBills([base, other, a, b], a).map(item => item.row), [b, a]);
   assert.deepEqual(compareBills([a, b], base), []);
   const incompatible = [
-    {rate_multiplier:null}, {rate_multiplier:0.5}, {model:'n'}, {response_model:'n'},
+    {probe_unverified:true}, {rate_multiplier:null}, {rate_multiplier:0.5}, {model:'n'}, {response_model:'n'},
     {unit:'subscription'}, {billing_mode:'image'}, {probe_source:'manual'}, {group_id:''},
   ];
   assert.deepEqual(compareBills(incompatible.map(fields => ({...b, ...fields})), a), []);

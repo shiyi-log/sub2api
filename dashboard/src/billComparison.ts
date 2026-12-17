@@ -6,6 +6,7 @@ export function newestFirst(a: Bill, b: Bill) {
 }
 
 function sameBasis(a: Bill, b: Bill) {
+  if (a.probe_unverified || b.probe_unverified) return false;
   if (a.model !== b.model || (a.response_model || a.model) !== (b.response_model || b.model)
     || a.unit !== b.unit || a.billing_mode !== b.billing_mode) return false;
   // 每个补测上游独占一个本机分组。仅核对过的补测可以按相同分组倍率跨组比价。

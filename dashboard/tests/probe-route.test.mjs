@@ -11,10 +11,10 @@ test('路由只提交正整数编号，防止科学计数或大整数丢失精�
   }
 });
 
-test('仅开启计划且待核账或账单不符时阻止手动验证', () => {
+test('关闭计划也不能绕过待核账或账单不符保护', () => {
   for (const probe_status of ['billing_pending', 'billing_mismatch']) {
     assert.equal(manualProbeBlocked({ probe_status, probe_schedule: {} }), true);
-    assert.equal(manualProbeBlocked({ probe_status }), false);
+    assert.equal(manualProbeBlocked({ probe_status }), true);
   }
   for (const probe_status of ['ok', 'network', 'route_unavailable', 'billing_unavailable', undefined]) {
     assert.equal(manualProbeBlocked({ probe_status, probe_schedule: {} }), false);

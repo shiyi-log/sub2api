@@ -279,6 +279,16 @@ func TestIdleProbeWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	review := func() {
+		t.Helper()
+		attempt := read().ProbeAttemptID
+		set(60, false, 409)
+		put("/probe-schedule", map[string]any{"enabled": false, "reviewed_attempt": "stale"}, 409)
+		if _, err = db.Exec("UPDATE manager_records SET data=jsonb_set(data,'{probe_started_at}',to_jsonb(now()-interval '10 minutes')) WHERE id=$1", k.ID); err != nil {
+			t.Fatal(err)
+		}
+		put("/probe-schedule", map[string]any{"enabled": false, "reviewed_attempt": attempt}, 200)
+	}
 	set(60, true, 400)
 	set(120, true, 409)
 	route := map[string]any{"account_id": 7, "api_key_id": 90, "group_id": 41, "token": "another-key"}
@@ -351,7 +361,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	set(0, false, 200)
 	close(release)
 	wg.Wait()
-	if calls.Load() != 2 || read().ProbeSchedule != nil || read().ProbeSource == "scheduled" {
+	if calls.Load() != 2 || read().ProbeSchedule != nil || (read().ProbeSource == "scheduled" && read().ProbeBillID != "102") {
 		t.Fatal("固定任务重复调用或已关闭的任务覆盖了原结果")
 	}
 	audits, err := st.List(ctx, "audit", "")
@@ -369,6 +379,10 @@ func TestIdleProbeWorkflow(t *testing.T) {
 		t.Fatalf("已发出的请求应恰好记录一次审计，实际 %d 条", scheduledAudit)
 	}
 
+	s.runScheduledProbes(ctx)
+	if got := read(); got.ProbeSchedule != nil || got.ProbeBillID != "102" || calls.Load() != 2 {
+		t.Fatal("关闭后仍需只读核对已经发出的请求")
+	}
 	due()
 	mode.Store(normal)
 	set(60, false, 200)
@@ -409,6 +423,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	}
 	mode.Store(normal)
 	set(0, false, 200)
+	review()
 	due()
 	set(120, true, 200)
 	mode.Store(failed)
@@ -421,6 +436,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	if read().ProbeSchedule != nil || read().IdleNextAt != nil {
 		t.Fatal("关闭后未清除任务")
 	}
+	review()
 	due()
 	set(60, false, 200)
 	mode.Store(billedError)
@@ -454,9 +470,11 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	if got := read(); got.ProbeStatus != "billing_pending" || got.ProbeAttemptID == "" || calls.Load() != beforeDelayed+1 {
 		t.Fatalf("502 与首次缺账后必须保持待核且不得重发，状态=%s，次数=%d，标记=%t，读取=%d", got.ProbeStatus, calls.Load(), got.ProbeAttemptID != "", delayedBillReads.Load())
 	}
+	set(0, false, 200)
+	set(60, false, 409)
 	mode.Store(normal)
 	s.runScheduledProbes(ctx)
-	if got := read(); got.ProbeStatus != "inference_unconfirmed" || got.ProbeBillID == "" || calls.Load() != beforeDelayed+1 {
+	if got := read(); got.ProbeSchedule != nil || got.ProbeStatus != "inference_unconfirmed" || got.ProbeBillID == "" || calls.Load() != beforeDelayed+1 {
 		t.Fatal("延迟账单到账后只核账并保留错误状态，不得当作成功或重发")
 	}
 	page, e = s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))

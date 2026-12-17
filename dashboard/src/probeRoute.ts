@@ -1,5 +1,5 @@
 export function manualProbeBlocked(key: { probe_schedule?: unknown; probe_status?: string }) {
-  return !!key.probe_schedule && (key.probe_status === 'billing_pending' || key.probe_status === 'billing_mismatch');
+  return key.probe_status === 'billing_pending' || key.probe_status === 'billing_mismatch';
 }
 
 // 路由编号须作为 JSON 整数提交，不能把超出精度的输入舍入成另一个上游。

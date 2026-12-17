@@ -17,7 +17,7 @@ const initial = requested ? sorted.value.find(row => row.id === requested) : und
 const model = shallowRef(initial?.model ?? models.value[0] ?? '');
 const selected = shallowRef(requested);
 const matching = computed(() => sorted.value.filter(row => row.model === model.value));
-const latestProbe = computed(() => matching.value.find(isProbeBill));
+const latestProbe = computed(() => matching.value.find(row => isProbeBill(row) && !row.probe_unverified));
 const latestBusiness = computed(() => matching.value.find(row => !isProbeBill(row)));
 const base = computed(() => selected.value ? matching.value.find(row => row.id === selected.value) : matching.value[0]);
 const choices = computed(() => {

@@ -72,6 +72,7 @@ func (s *Server) labelProbeBills(ctx context.Context, siteID string, items []rem
 			// 即使本轮路由或响应核验失败，原始标记仍要让账单行显示为补测，便于查账。
 			b.ProbeSource, b.ProbeSite, b.ProbeGroup = a.Source, a.Site, a.Group
 			b.ProbeMatched = a.matches(*b) && a.InferenceSucceeded
+			b.ProbeUnverified = !b.ProbeMatched
 		}
 	}
 	return nil
@@ -80,7 +81,9 @@ func (s *Server) labelProbeBills(ctx context.Context, siteID string, items []rem
 func (s *Server) startProbe(ctx context.Context, panel localPanel, p probeRoute, k GatewayKey, site, source string, now time.Time) (Record, error) {
 	a := probeAttempt{Site: site, Group: k.GroupID, Source: source, Model: k.ProbeSchedule.Model, Protocol: k.ProbeSchedule.Protocol, Started: now, AccountID: strconv.FormatInt(p.AccountID, 10), GroupID: strconv.FormatInt(p.GroupID, 10), APIKeyID: p.APIKeyID}
 	var nonce [16]byte
-	rand.Read(nonce[:])
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return Record{}, err
+	}
 	return s.store.Insert(ctx, Record{Kind: probeAttemptKind, Scope: panel.site.ID, Key: "sub2api-manager-probe/" + hex.EncodeToString(nonce[:]), Data: jsonData(a)})
 }
 
@@ -143,7 +146,7 @@ func (s *Server) reconcileProbe(ctx context.Context, row Record, k GatewayKey) e
 			k.ProbedAt = receipt.ProbeBillAt
 		}
 	}
-	if k.ProbeSchedule.IdleOnly {
+	if k.ProbeSchedule != nil && k.ProbeSchedule.IdleOnly {
 		k.IdleStatus = status
 		k.IdleNextAt = idleDueAt(k, row.CreatedAt)
 	}

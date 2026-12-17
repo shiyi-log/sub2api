@@ -49,6 +49,7 @@ type GatewayKey = ProbeBill & {
   idle_next_at?: string;
   probed_protocol?: string;
   probe_started_at?: string;
+  probe_attempt_id?: string;
   probe_schedule?: ProbeSchedule;
   stored_secret: boolean;
   probe_status?: string;
@@ -415,6 +416,7 @@ function openConnection(mode: 'check' | 'probe' | 'schedule' | 'export' | 'model
 }
 
 function scheduleBlock(key: GatewayKey): string {
+  if (manualProbeBlocked(key)) return '本轮账单尚待核对，系统不会重复调用。关闭任务后仍会查账。';
   if (!key.enabled || key.status === 'not_found') return '密钥未启用，已暂停测速。';
   if (key.expires_at && Date.parse(key.expires_at) <= Date.now()) return '密钥已过期，已暂停测速。';
   if (key.site_id && !siteMap.value.get(key.site_id)?.poll) return '所属站点未开启巡检，已暂停测速。';
@@ -434,6 +436,17 @@ async function routeUpdated(configured: boolean) {
     const refreshed = keys.value.find(item => item.id === key.id);
     if (refreshed) editingKey.value = refreshed;
     else closeDialog();
+  });
+}
+
+async function reviewAttempt(key: GatewayKey) {
+  if (key.probe_schedule || !key.probe_attempt_id || busy.value || savingRoute.value) return;
+  if (!window.confirm('已在本机原站核实这次调用及扣费情况？确认后停止追查该笔账单，任务保持关闭。重新开启可能产生新费用。')) return;
+  await perform(async () => {
+    const saved = await api<GatewayKey>(keyPath(key) + '/probe-schedule', 'PUT', { enabled: false, reviewed_attempt: key.probe_attempt_id });
+    replaceKey(saved);
+    closeDialog();
+    notice.value = '已记录人工核对结果。定时测速仍关闭。';
   });
 }
 
@@ -724,6 +737,10 @@ watch(siteFilter, () => {
           :busy="busy" v-model:saving="savingRoute" @updated="routeUpdated"
         />
         <Feedback :notice="routeNotice" />
+        <div v-if="!editingKey.probe_schedule && manualProbeBlocked(editingKey) && editingKey.probe_attempt_id" class="form-stack">
+          <p>请在本机原站核对 {{ localTime(editingKey.probe_started_at) }} 发出的请求。若已确认结果，可在发出满 5 分钟后结束核账。</p>
+          <VbenButton type="button" variant="outline" :disabled="busy || savingRoute" @click="reviewAttempt(editingKey)">已人工核对，结束查账</VbenButton>
+        </div>
         <ProbeScheduleForm
           :schedule="editingKey.probe_schedule" :started-at="editingKey.probe_started_at"
           :default-protocol="editingKey.probed_protocol || connection.protocol"
