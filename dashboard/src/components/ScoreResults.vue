@@ -32,7 +32,7 @@ const visiblePending = computed(() => {
 });
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
 const probeTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false });
-const schedulerState = shallowRef<{ enabled: boolean; status: string; checked?: string; policy: { interval_seconds: number; adjust_load: boolean }; targets: { id: string; priority: number; load: number | null; last_change?: string; last_score?: number }[] | null; decisions: { id: string; samples: number; score?: number; before: number; priority: number; load?: number | null; next_load?: number | null; reason: string }[] | null }>();
+const schedulerState = shallowRef<{ enabled: boolean; status: string; checked?: string; policy: { interval_seconds?: number; adjust_load: boolean }; targets: { id: string; priority: number; load: number | null; last_change?: string; last_score?: number }[] | null; decisions: { id: string; samples: number; score?: number; before: number; priority: number; load?: number | null; next_load?: number | null; reason: string }[] | null }>();
 const schedulerHistory = computed(() => {
   const state = schedulerState.value;
   if (!state?.enabled || !state.targets) return [];
@@ -43,6 +43,9 @@ const schedulerNames = computed(() => new Map(props.rows.map(row => [row.account
 function schedulerLoadText(item: { load?: number | null; next_load?: number | null }, target: { load: number | null }) {
   const base = target.load ? `默认（${target.load}）` : '沿用并发数';
   return `${item.load ?? base} → ${item.next_load ?? base}`;
+}
+function schedulerInterval(value?: number) {
+  return value && value >= 5 ? value : 60;
 }
 
 watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
@@ -177,7 +180,7 @@ function label(row: LiveSample) {
       </footer>
       <section v-if="schedulerState?.enabled" class="scheduler-summary" aria-label="上游调度联动状态">
         <div class="scheduler-summary-heading">
-          <div><h3>上游调度联动</h3><p class="hint">每 {{ schedulerState.policy.interval_seconds }} 秒检查 · {{ schedulerState.status }}</p></div>
+          <div><h3>上游调度联动</h3><p class="hint">每 {{ schedulerInterval(schedulerState.policy.interval_seconds) }} 秒检查 · {{ schedulerState.status }}</p></div>
           <span class="tag">{{ schedulerHistory.length }} 个账户有状态</span>
         </div>
         <ul v-if="schedulerHistory.length" class="scheduler-history">
