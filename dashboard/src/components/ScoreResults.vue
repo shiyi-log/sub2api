@@ -2,7 +2,7 @@
 import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
-import { groupCoverage, minimumSamples, scoreGroupDirectory, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
+import { minimumSamples, rankingAccounts, scoreGroupDirectory, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, externalSiteName, groupName, seconds } from '../reportDisplay';
@@ -14,8 +14,7 @@ const metric = shallowRef<Metric>('first_token_ms');
 const target = shallowRef(2);
 const priceTarget = shallowRef(0.1);
 const speedWeight = shallowRef(50);
-const page = shallowRef(1);
-const pageSize = 12;
+const selectedGroup = shallowRef('');
 const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
 const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
 const allGroups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
@@ -25,20 +24,11 @@ const groups = computed(() => allGroups.value.filter(group => {
 }));
 const ranked = computed(() => groups.value.filter(group => group.stats.score !== null).length);
 const groupDirectory = computed(() => scope.value === 'group' ? scoreGroupDirectory(allGroups.value, props.directory) : []);
-const selectedGroup = shallowRef('');
-const filteredDirectory = computed(() => selectedGroup.value
+const filteredDirectory = computed(() => scope.value === 'group' && selectedGroup.value
   ? props.directory?.filter(group => group.id === selectedGroup.value)
   : props.directory);
-const coverage = computed(() => scope.value === 'group' && props.ready
-  ? groupCoverage(groups.value, filteredDirectory.value) : undefined);
-const pending = computed(() => coverage.value?.pending ?? []);
-const pages = computed(() => Math.max(1, Math.ceil((groups.value.length + pending.value.length) / pageSize)));
-const offset = computed(() => (page.value - 1) * pageSize);
-const visible = computed(() => groups.value.slice(offset.value, offset.value + pageSize));
-const visiblePending = computed(() => {
-  const start = Math.max(0, offset.value - groups.value.length);
-  return pending.value.slice(start, start + pageSize - visible.value.length);
-});
+const coverage = computed(() => filteredDirectory.value && rankingAccounts(groups.value, filteredDirectory.value, scope.value));
+const directoryNames = computed(() => new Map(props.directory?.map(group => [group.id, group.name])));
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
 const probeTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false });
 const schedulerState = shallowRef<{ enabled: boolean; status: string; checked?: string; policy: { interval_seconds?: number; adjust_load: boolean }; targets: { id: string; priority: number; load: number | null; last_change?: string; last_score?: number }[] | null; decisions: { id: string; samples: number; score?: number; before: number; priority: number; load?: number | null; next_load?: number | null; reason: string }[] | null }>();
@@ -68,15 +58,13 @@ function schedulerInterval(value?: number) {
   return value && value >= 5 ? value : 60;
 }
 
-watch([model, metric, target, speedWeight, priceTarget, scope, selectedGroup], () => { page.value = 1; });
-watch(pages, value => { page.value = Math.min(value, page.value); });
 watch(metric, value => { target.value = value === 'duration_ms' ? 10 : 2; });
 
 function ratio(value: number | null) {
   return value === null ? '缺少价格' : Number(value.toPrecision(4)) + '×';
 }
 function label(row: LiveSample) {
-  const name = props.directory?.find(group => group.id === row.group_id)?.name;
+  const name = directoryNames.value.get(row.group_id);
   return groupName({ group_id: row.group_id, group_name: name || row.group_name });
 }
 </script>
@@ -144,14 +132,15 @@ function label(row: LiveSample) {
       <header class="section-heading">
         <div>
           <h2>实时排名
-            <span v-if="coverage && directory" class="tag">{{ coverage.scored }} / {{ coverage.total }} 个分组可评分</span>
+            <span v-if="coverage && ready" class="tag">{{ coverage.scored }} / {{ coverage.total }} 个账户可评分</span>
+            <span v-else-if="coverage" class="tag">{{ coverage.total }} 个账户 · 等待读取样本</span>
             <span v-else class="tag">{{ ranked }} / {{ groups.length }} 项可评分</span>
           </h2>
-          <p v-if="scope === 'group'" class="hint">
-            {{ groups.length }} 个排名项<template v-if="pending.length"> · {{ pending.length }} 个分组暂无匹配调用</template>。
-            同一分组按模型、上游账户和计费方式分别排名。
+          <p v-if="coverage && ready" class="hint">
+            {{ groups.length }} 个排名项 · {{ coverage.missing }} 个账户暂无匹配调用<template v-if="coverage.incomplete"> · {{ coverage.incomplete }} 个账户样本不完整</template>。
+            账户按编号去重，{{ scope === 'group' ? '按分组、模型和计费方式分别排名。' : '同一模型内按综合分排序。' }}
           </p>
-          <p v-else class="hint">同一模型内按综合分排序，分数越高越好</p>
+          <p v-else-if="!coverage" class="hint">{{ directoryFailure || '正在读取账户目录…' }}</p>
           <p v-if="scope === 'group' && selectedGroup" role="status" class="hint">仅显示分组 #{{ selectedGroup }} 的排名项</p>
         </div>
         <div class="tabs">
@@ -159,24 +148,24 @@ function label(row: LiveSample) {
           <button type="button" :aria-pressed="scope === 'account'" @click="scope = 'account'">按账户</button>
         </div>
       </header>
-      <div v-if="visible.length || visiblePending.length" class="table-scroll">
+      <div v-if="groups.length || coverage?.pending.length" class="table-scroll ranking-scroll" tabindex="0" role="region" aria-label="实时排名账户列表">
         <table class="data-table">
           <thead><tr>
-            <th>模型 / 外部网站 / 分组</th><th v-if="scope === 'group'">计费</th>
+            <th>模型 / 上游账户 / 外部网站 / 分组</th><th v-if="scope === 'group'">计费</th>
             <th>综合分</th><th>速度分</th><th>价格分</th>
             <th>中位耗时 / P95</th><th>上游相对价</th><th>有效 / 总样本</th><th>最新调用（北京时间）</th>
           </tr></thead>
           <tbody>
-            <tr v-for="group in visible" :key="group.key">
+            <tr v-for="group in groups" :key="group.key" :data-account-id="group.first.account_id">
               <td class="wide-cell">
                 <strong>{{ group.first.model }}</strong>
-                <span class="subtext">{{ accountName(group.first) }}</span>
+                <span class="subtext">{{ group.first.account_id && schedulerNames.get(group.first.account_id) || accountName(group.first) }}</span>
                 <span class="subtext source-name">{{ externalSiteName(group.first) }}</span>
                 <span class="subtext group-name">{{ label(group.first) }}</span>
               </td>
               <td v-if="scope === 'group'" class="small-break">
                 <span>{{ unitLabels[group.first.unit] }}
-                  <template v-if="directory && group.first.group_id && !coverage?.configured.has(group.first.group_id)"> · 不在当前目录</template>
+                  <template v-if="directory && group.first.group_id && !directoryNames.has(group.first.group_id)"> · 不在当前目录</template>
                 </span>
               </td>
               <td class="nonwrap">
@@ -205,25 +194,23 @@ function label(row: LiveSample) {
                 <template v-else>{{ clock.format(new Date(group.first.created_at)) }}</template>
               </td>
             </tr>
-            <tr v-for="group in visiblePending" :key="'pending-' + group.id">
-              <td class="wide-cell">—
-                <span class="subtext group-name">{{ groupName({ group_id: group.id, group_name: group.name }) }}</span>
+            <tr v-for="entry in coverage?.pending" :key="'pending-' + entry.key" :data-account-id="entry.account.id" class="pending-account">
+              <td class="wide-cell">
+                <strong>{{ schedulerNames.get(entry.account.id) }}</strong>
+                <span class="subtext group-name">{{ entry.groups.map(g => groupName({ group_id: g.id, group_name: g.name })).join('、') }}</span>
               </td>
-              <td class="small-break">
-                <span class="subtext">{{ group.platform }}<template v-if="group.status === 'inactive' || group.status === 'disabled'"> · 已停用</template></span>
+              <td v-if="scope === 'group'" class="hint-cell">—</td>
+              <td class="nonwrap"><span class="tag">{{ ready ? '待评分' : '等待读取' }}</span></td>
+              <td colspan="6" class="hint-cell">
+                <template v-if="entry.account.status === 'error'">账户异常 · </template>
+                <template v-else-if="entry.account.status !== 'active' || entry.account.schedulable === false">账户已暂停 · </template>
+                {{ ready ? (model ? '本轮未读到 ' + model + ' 的匹配调用' : '本轮未读到匹配调用') : '等待最新样本' }}
               </td>
-              <td class="nonwrap"><span class="tag">待评分</span></td>
-              <td colspan="6">本轮未读到{{ model ? '该模型的' : '' }}匹配调用</td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else class="empty">{{ ready ? '暂无符合条件的近期账单或可沿用的补测。' : '等待读取最新调用。' }}</p>
-      <div v-if="pages > 1" class="pager">
-        <Button variant="outline" size="sm" :disabled="page <= 1" @click="page--">上一页</Button>
-        {{ page }} / {{ pages }}
-        <Button variant="outline" size="sm" :disabled="page >= pages" @click="page++">下一页</Button>
-      </div>
       <footer class="hint">
         <p>有 {{ minimumSamples }} 条账单同时包含有效耗时和上游相对价即可评分。非流式调用缺少首 Token 耗时时使用总耗时。两项都达到目标时综合分为 50。越快、越便宜，得分越高。</p>
         <details>
@@ -275,7 +262,7 @@ function label(row: LiveSample) {
 .filters { display: grid; grid-template-columns: minmax(160px, 1.5fr) repeat(3, minmax(115px, 1fr)) minmax(170px, 1.4fr); gap: 16px; align-items: end; }
 .filters .field, .weight { font-size: 13px; font-weight: 500; min-width: 0; }
 .field select { display: block; margin-top: 7px; }
-.weight span, .pager { display: flex; align-items: center; justify-content: space-between; }
+.weight span { display: flex; align-items: center; justify-content: space-between; }
 .weight b:first-child { color: var(--action); }
 .weight b:last-child { color: #4661ba; }
 .weight input { display: block; width: 100%; margin: 7px 0 0; height: 36px; accent-color: var(--action); }
@@ -289,14 +276,17 @@ function label(row: LiveSample) {
 .price i { background: #5877cf; }
 .wide-cell { overflow-wrap: anywhere; }
 .source-name, .group-name { display: block; overflow-wrap: anywhere; white-space: normal; }
-.pager, footer.hint { margin: 0; padding: 13px 16px; border-top: 1px solid var(--line); }
+footer.hint { margin: 0; padding: 13px 16px; border-top: 1px solid var(--line); }
 .scheduler-summary { border-top: 1px solid var(--line); padding: 16px; }
 .scheduler-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .scheduler-summary-heading h3 { margin: 0; font-size: 16px; }
 .scheduler-summary-heading p { margin: 4px 0 0; }
 .scheduler-history { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 16px; margin: 12px 0 0; padding: 0; list-style: none; }
 .scheduler-history li { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.pager { justify-content: flex-end; gap: 14px; }
+.ranking-scroll { max-height: min(72vh, 900px); }
+.ranking-scroll th { position: sticky; top: 0; z-index: 1; }
+.pending-account { font-size: 13px; }
+.hint-cell { color: var(--ink-muted); }
 summary { cursor: pointer; color: var(--action); margin-top: 4px; }
 details p { margin-top: 6px; }
 @media(max-width: 1100px) { .filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } .weight { grid-column: 1/-1; } }

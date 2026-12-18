@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { groupCoverage, recentSamples, scoreGroupDirectory, scoreRoutes } from '../src/scoring.ts';
+import { rankingAccounts, recentSamples, scoreGroupDirectory, scoreRoutes } from '../src/scoring.ts';
 
 const now = Date.parse('2026-12-16T00:05:00+08:00');
 function row(i, fields = {}) {
@@ -132,41 +132,50 @@ const directory = [
   { id: '9007199254740993', name: '停用组', status: 'inactive', platform: 'openai', accounts: [] },
 ];
 
-test('全部分组动态参与，空记录、同名、停用和超大编号均按原始编号补齐', () => {
-  const routes = score([]);
-  const coverage = groupCoverage(routes, [...directory, directory[1]]);
-  assert.deepEqual(coverage.pending, directory);
-  assert.equal(coverage.total, 3);
-  assert.equal(coverage.scored, 0);
-  assert.equal(routes.length, 0);
-  assert.equal(groupCoverage(routes, directory.slice(1)).total, 2);
+function member(id) {
+  return { id: String(id), name: '同名账户', platform: 'openai', status: 'active', type: 'apikey' };
+}
+
+test('实时排名按全部账户统计，五组只有一组产生四个排名项，仍补齐另外五十二个账户', () => {
+  let next = 0;
+  const groups = [8,41,3,3,1].map((count,i) => ({...directory[0], id:String(i+1),
+    accounts:Array.from({length:count},()=>member(++next))}));
+  const routes = score([9,11,17,28].map(id=>row(id,{account_id:String(id),group_id:'2'})));
+  for (const scope of ['group','account']) {
+    const all = rankingAccounts(routes, groups, scope);
+    assert.deepEqual([all.scored,all.total,all.missing,all.pending.length],[4,56,52,52]);
+    assert.equal(new Set([...routes.map(r=>r.first.account_id),...all.pending.map(r=>r.account.id)]).size,56);
+    assert.equal(all.pending.some(r=>r.account.id==='56'),true);
+  }
+  const filtered = rankingAccounts(routes,[groups[1]],'group');
+  assert.deepEqual([filtered.total,filtered.pending.length],[41,37]);
+  groups[1].accounts.push(member(57));
+  assert.equal(rankingAccounts(routes,groups,'group').total,57);
+  assert.equal(rankingAccounts([],groups,'account').pending.length,57);
 });
 
-test('同组不同账户、模型和计费方式保留独立排名，按组只计一次，筛选后补齐未出现的组', () => {
-  const rows = [...batch(), ...batch({account_id:'2'}).map((r,i) => ({...r,id:String(10+i)})),
-    row(40, {unit:'subscription'}), row(41, {model:'other'}), row(42, {group_id:directory[1].id,model:'other'})];
-  const routes = score(rows);
-  const all = groupCoverage(routes,directory);
-  assert.equal(routes.length, 5);
-  assert.equal(all.scored, 2);
-  assert.equal(all.total, 3);
-  assert.deepEqual(all.pending, [directory[2]]);
-  const filtered = groupCoverage(score(rows.filter(r=>r.model==='m')),directory);
-  assert.deepEqual(filtered.pending, directory.slice(1));
-  assert.equal(filtered.scored, 1);
+test('多模型、计费方式和跨组共享账户按编号去重，缺价样本与无调用账户分开', () => {
+  const a = member('9007199254740992'), b = member('9007199254740993');
+  const groups = [{...directory[0],accounts:[a,b]}, {...directory[1],accounts:[a,b]}];
+  const rows = [row(1,{account_id:a.id}), row(2,{account_id:a.id,unit:'subscription'}),
+    row(3,{account_id:a.id,model:'other'}),row(4,{account_id:b.id,upstream_ratio:null})];
+  const byGroup = rankingAccounts(score(rows),groups,'group');
+  assert.deepEqual([byGroup.scored,byGroup.total,byGroup.missing,byGroup.incomplete],[1,2,0,1]);
+  assert.deepEqual(byGroup.pending.map(r=>r.groups[0].id),[groups[1].id,groups[1].id]);
+  assert.equal(rankingAccounts(score(rows,50,'account'),groups,'account').pending.length,0);
+  assert.equal(rankingAccounts([],groups,'account').pending.length,2);
+  const filtered = rankingAccounts(score(rows.filter(r=>r.model==='other')),groups,'account');
+  assert.deepEqual(filtered.pending.map(r=>r.account.id),[b.id]);
 });
 
-test('历史分组保留评分，未标注调用仅保留排名，目录读取失败也不移除真实样本', () => {
-  const routes = score([...batch({group_id:'88'}),row(14,{group_id:''})]);
+test('空组、停用组和历史样本仍可查看，已移出目录的账号不占用现有账户的名额', () => {
+  const groups = [{...directory[0],accounts:[member(1)]},directory[1],directory[2]];
+  const routes = score([row(1,{group_id:'88',account_id:'2'}),row(2,{group_id:'',account_id:'3'})]);
   const before = structuredClone(routes);
-  const all = groupCoverage(routes, directory);
-  assert.equal(all.scored, 1);
-  assert.equal(all.total, 4);
-  assert.deepEqual(all.pending, directory);
-  const fallback = groupCoverage(routes);
-  assert.equal(fallback.scored, 1);
-  assert.equal(fallback.total, 1);
-  assert.deepEqual(fallback.pending, []);
+  const all = rankingAccounts(routes,groups,'group');
+  assert.deepEqual([all.total,all.scored,all.pending.length],[1,0,1]);
+  assert.equal(scoreGroupDirectory(routes,[...groups,groups[0]]).length,4);
+  assert.equal(scoreGroupDirectory(routes).length,1);
   assert.deepEqual(routes,before);
 });
 
