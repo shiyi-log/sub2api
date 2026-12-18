@@ -33,7 +33,7 @@ func TestBillingReports(t *testing.T) {
 	}
 	s := New(store, nil, nil)
 	siteID := randomID(12)
-	now := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 18, 8, 0, 0, 999, time.UTC)
 	type entry struct {
 		remote.BillingItem
 		Marker string `json:"marker,omitempty"`
@@ -200,16 +200,42 @@ func TestBillingReports(t *testing.T) {
 			t.Fatal(err)
 		}
 		hot := []storedBill{fresh, stored(bill("3", "10", time.Minute).BillingItem)}
-		v := billingView{SiteID: siteID, SQL: billingViewSQL, ReadAt: now, Args: []any{
+		v := billingView{SiteID: siteID, SQL: billingViewSQL, ReadAt: now, anchor: billingAnchor{Total: 2}, Args: []any{
 			siteID, p.billingScope(), now.Add(-time.Hour), now.Add(time.Hour), jsonData(hot), fresh.CreatedAt, int64(2),
 		}}
 		summary, err := s.aggregateConsumption(ctx, v)
-		if err != nil || summary.Total != 2 || len(summary.Items) != 2 || summary.Items[0].ID != "2" || summary.Items[0].Cost != "0.1" {
+		if err != nil || summary.Syncing || summary.Total != 2 || len(summary.Items) != 2 || summary.Items[0].ID != "2" || summary.Items[0].Cost != "0.1" {
 			t.Fatalf("跨层汇总未正确排重、隔离或应用时间边界: %+v %v", summary, err)
 		}
 		got, err := s.compareBilling(ctx, v, "1", "")
 		if err != nil || got.BaseID != "1" || len(got.Items) != 2 || got.Items[0].ID != "2" || got.Items[0].Cost != "0.1" {
 			t.Fatalf("未能使用数据库中的基准单与热账单比价: %+v %v", got, err)
+		}
+		v.anchor.Total = 3
+		if partial, err := s.aggregateConsumption(ctx, v); err != nil || !partial.Syncing {
+			t.Fatal("查询期间账单数变化时不能把分组小计标为完整账单", err)
+		}
+	})
+	t.Run("Redis停用时可定位刚翻到的第一百一十笔热账单", func(t *testing.T) {
+		p := localPanel{site: Site{ID: randomID(12)}, auth: remote.Auth{Token: "report-offline"}}
+		defer db.ExecContext(ctx, "DELETE FROM manager_billing_records WHERE site_id=$1", p.site.ID)
+		var recent []remote.BillingItem
+		for i := 1; i <= 120; i++ {
+			recent = append(recent, bill(strconv.Itoa(i), "7", time.Duration(i)*time.Second).BillingItem)
+		}
+		if _, err := s.ingestBills(ctx, p, recent[100:], now); err != nil {
+			t.Fatal(err)
+		}
+		hot := make([]storedBill, 100)
+		for i := range hot {
+			hot[i] = stored(recent[i])
+		}
+		v := billingView{SiteID: p.site.ID, SQL: billingViewSQL, ReadAt: now, anchor: billingAnchor{Total: 120}, Args: []any{
+			p.site.ID, p.billingScope(), now.Add(-time.Hour), now.Add(time.Hour), jsonData(hot), now, int64(200),
+		}}
+		got, err := s.compareBilling(ctx, v, "110", "")
+		if err != nil || got.BaseID != "110" || len(got.Items) != 2 {
+			t.Fatalf("第六页基准单丢失: %s %v", got.BaseID, err)
 		}
 	})
 	t.Run("空区间返回数组", func(t *testing.T) {

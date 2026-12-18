@@ -5,7 +5,7 @@
 ## 启动
 
 1. 复制 `.env.example` 为 `.env`。生成数据库密码（`openssl rand -hex 24`）和加密密钥（`openssl rand -base64 32`），设置初始管理员密码。
-2. 运行 `docker compose up -d --build`。管理台默认监听宿主机 `127.0.0.1:8098`，PostgreSQL 和默认启用的 Redis 只在 Compose 网络中可访问。Redis 用于临时账单缓存，不持久化数据。设置 `MANAGER_REDIS_URL=` 可关闭缓存。
+2. 运行 `docker compose up -d --build`。管理台默认监听宿主机 `127.0.0.1:8098`，PostgreSQL 和默认启用的 Redis 只在 Compose 网络中可访问。Redis 用于临时账单缓存，不持久化数据。设置 `MANAGER_REDIS_URL=` 可关闭缓存。关闭或无法写入 Redis 时，已读账单直接存入管理库，以便翻页后仍能定位比价基准。
 3. 本机 HTTP 验收时设置 `MANAGER_SECURE_COOKIES=false`，打开 [本地管理台](http://127.0.0.1:8098)。对外访问时由反向代理终止 HTTPS，保留 `MANAGER_SECURE_COOKIES=true`。首次启动写入管理员凭证，之后重启继续使用数据库中的管理员账号。
 
 单独运行后端时，设置 `MANAGER_DATABASE_URL`、`MANAGER_ENCRYPTION_KEY` 和适用的管理员变量。构建界面用 `cd dashboard && pnpm install --frozen-lockfile && pnpm build`，从仓库根目录启动后端时使用已构建的 `dashboard/dist`，或通过 `MANAGER_WEB_DIR` 指定产物路径。后端使用 Go 1.27.5，前端使用 Node 24 和项目锁定的 pnpm。

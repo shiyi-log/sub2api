@@ -44,7 +44,8 @@ type storedBill struct {
 }
 
 func stored(item remote.BillingItem) storedBill {
-	return storedBill{item.ID, item.CreatedAt, item, item.ProbeMarker}
+	// PostgreSQL 的文本时间会四舍五入，驱动参数则截断到微秒，统一精度以免首页首条越过快照边界。
+	return storedBill{item.ID, item.CreatedAt.Truncate(time.Microsecond), item, item.ProbeMarker}
 }
 
 const billingColumns = " AS b(id bigint, created_at timestamptz, item jsonb, marker text)"
@@ -104,8 +105,14 @@ func (s *Server) ingestBills(ctx context.Context, p localPanel, items []remote.B
 			pipe.Expire(ctx, rows, 2*billingHotWindow)
 			return nil
 		})
-		if err != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err == nil {
+			return hot, nil
+		}
+	}
+	// 缓存停用或故障时提前持久化已读记录，跨页选择的比价基准仍可按编号找回。
+	if len(hot) > 0 {
+		if err := s.saveArchived(ctx, p, hot); err != nil {
+			return nil, err
 		}
 	}
 	return hot, nil
@@ -127,7 +134,7 @@ func hotBills(ctx context.Context, cache *redis.Client, p localPanel, rng redis.
 	for i, value := range values {
 		var row storedBill
 		raw, ok := value.(string)
-		if !ok || json.Unmarshal([]byte(raw), &row) != nil || row.ID != ids[i] || row.Item.ID != row.ID || !row.Item.CreatedAt.Equal(row.CreatedAt) {
+		if !ok || json.Unmarshal([]byte(raw), &row) != nil || row.ID != ids[i] || row.Item.ID != row.ID || !row.Item.CreatedAt.Truncate(time.Microsecond).Equal(row.CreatedAt) {
 			continue
 		}
 		bills = append(bills, row)
@@ -216,8 +223,9 @@ func (s *Server) fillBillingDay(ctx context.Context, p localPanel, q remote.Bill
 	if q.Page == 1 || len(fresh) > 0 {
 		var archived int
 		if err := s.store.db.QueryRowContext(ctx, `
-   SELECT count(*) FROM manager_billing_records WHERE site_id=$1 AND credential_hash=$2 AND visible AND created_at >= $3 AND created_at < $4`,
-			p.site.ID, p.billingScope(), q.Start, q.End).Scan(&archived); err != nil {
+   SELECT count(*) FROM manager_billing_records WHERE site_id=$1 AND credential_hash=$2 AND visible
+   AND created_at >= $3 AND created_at < $4 AND created_at <= $5`,
+			p.site.ID, p.billingScope(), q.Start, q.End, now.Add(-billingHotWindow)).Scan(&archived); err != nil {
 			return false, err
 		}
 		hot := len(fresh)

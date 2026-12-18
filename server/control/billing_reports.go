@@ -88,7 +88,8 @@ const billingComparisonSQL = `
 		SELECT item->>'model', NULL, '', false, false, false, max(created_at), NULL
 		FROM bills WHERE item->>'model'<>'' GROUP BY item->>'model'
 	)
-	SELECT model, item, marker, is_base, is_choice, is_latest FROM results ORDER BY created_at DESC, id DESC, model`
+	SELECT model, item, marker, is_base, is_choice, is_latest, (SELECT count(*) FROM bills)
+	FROM results ORDER BY created_at DESC, id DESC, model`
 
 func (s *Server) compareBilling(ctx context.Context, view billingView, billID, model string) (billingComparisonPage, error) {
 	var requested *int64
@@ -117,11 +118,12 @@ func (s *Server) compareBilling(ctx context.Context, view billingView, billID, m
 	var items []remote.BillingItem
 	type role struct{ base, choice, latest bool }
 	var roles []role
+	var available int
 	for rows.Next() {
 		var name, marker string
 		var raw []byte
 		var flags role
-		if err := rows.Scan(&name, &raw, &marker, &flags.base, &flags.choice, &flags.latest); err != nil {
+		if err := rows.Scan(&name, &raw, &marker, &flags.base, &flags.choice, &flags.latest, &available); err != nil {
 			return billingComparisonPage{}, err
 		}
 		if name != "" {
@@ -138,6 +140,9 @@ func (s *Server) compareBilling(ctx context.Context, view billingView, billID, m
 	}
 	if err := rows.Err(); err != nil {
 		return billingComparisonPage{}, err
+	}
+	if available != view.anchor.Total {
+		result.Syncing = true
 	}
 	if err := s.labelProbeBills(ctx, view.SiteID, items); err != nil {
 		return billingComparisonPage{}, err

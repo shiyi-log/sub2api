@@ -104,5 +104,8 @@ func (s *Server) aggregateConsumption(ctx context.Context, view billingView) (co
 		result.Items = append(result.Items, row)
 	}
 	result.PageSize = len(result.Items)
+	if view.anchor.Total != result.Total {
+		result.Syncing = true
+	}
 	return result, rows.Err()
 }

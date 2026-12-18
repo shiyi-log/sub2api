@@ -48,7 +48,7 @@ func TestBillingCacheWorkflow(t *testing.T) {
 	)
 	start := time.Date(2024, 1, 1, 8, 0, 0, 0, remote.BillingZone)
 	var reads, total, lastSize atomic.Int32
-	var forbidden, burst atomic.Bool
+	var forbidden, burst, late atomic.Bool
 	total.Store(1103)
 	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reads.Add(1)
@@ -72,8 +72,12 @@ func TestBillingCacheWorkflow(t *testing.T) {
 			spacing = 250 * time.Millisecond
 		}
 		for i := n - (page-1)*size; i > max(n-page*size, 0); i-- {
+			sequence := i
+			if late.Load() {
+				sequence--
+			}
 			row := map[string]any{
-				"id": baseID + int64(i), "created_at": start.Add(time.Duration(i) * spacing),
+				"id": baseID + int64(sequence), "created_at": start.Add(time.Duration(sequence) * spacing),
 				"account_id": 7, "group_id": 3, "api_key_id": 42, "user_id": 90, "model": "m",
 				"input_tokens": 100, "cache_read_tokens": 24, "actual_cost": json.Number("0.000000000000000001"),
 			}
@@ -145,6 +149,9 @@ func TestBillingCacheWorkflow(t *testing.T) {
 	}
 	countRows(20)
 	total.Add(1)
+	late.Store(true)
+	fetch(bills+"&page_size=20&page=2&snapshot="+url.QueryEscape(first.Snapshot), 409)
+	late.Store(false)
 	next := fetch(bills+"&page_size=20&page=2&snapshot="+url.QueryEscape(first.Snapshot), 200)
 	if len(next.Items) != 20 || next.Items[0].ID != strconv.FormatInt(baseID+1083, 10) || next.Items[19].ID != strconv.FormatInt(baseID+1064, 10) || next.Total != 1103 || next.Snapshot != first.Snapshot {
 		t.Fatal("新单挤占了原有分页")
@@ -154,11 +161,12 @@ func TestBillingCacheWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	var queue billingQueue
-	if len(app.billingWindows) != 2 {
+	if len(app.billingWindows) < 2 {
 		t.Fatal("历史补齐请求未入队")
 	}
-	queue.add(<-app.billingWindows)
-	queue.add(<-app.billingWindows)
+	for len(app.billingWindows) > 0 {
+		queue.add(<-app.billingWindows)
+	}
 	if len(queue) != 1 || queue[0].Page != 1 || queue[0].PageSize != 500 {
 		t.Fatal("历史补齐必须从首批第一页开始，且不可重复排队")
 	}

@@ -66,7 +66,7 @@ function tokens(value: number | null) { return value?.toLocaleString('zh-CN') ??
       </label>
       <label class="field bill-select">基准请求（北京时间）
         <select aria-label="基准请求" :value="selection.bill" @change="choose(($event.target as HTMLSelectElement).value)">
-          <option v-if="selection.bill && !base" :value="selection.bill">未找到所选账单</option>
+          <option v-if="selection.bill && !base" :value="selection.bill">{{ comparison.syncing ? '等待读取所选账单' : '未找到所选账单' }}</option>
           <option value="">最新一笔</option>
           <option v-for="bill in comparison.choices" :key="bill.id" :value="bill.id">
             {{ isProbeBill(bill) ? '补测 · ' : '' }}{{ time.format(new Date(bill.created_at)) }} · {{ accountName(bill) }} · {{ bill.cost }} · #{{ bill.id }}
@@ -89,7 +89,7 @@ function tokens(value: number | null) { return value?.toLocaleString('zh-CN') ??
         <div><dt>本地实际扣费</dt><dd>{{ base.cost }}</dd></div>
       </dl>
     </template>
-    <p v-else class="empty">{{ selection.bill ? '所选日期内未找到指定账单。' : '所选日期内暂无可比价的账单。' }}</p>
+    <p v-else-if="!comparison.syncing" class="empty">{{ selection.bill ? '所选日期内未找到指定账单。' : '所选日期内暂无可比价的账单。' }}</p>
   </Card>
   <Card v-if="base" class="table-card">
     <div class="section-heading">

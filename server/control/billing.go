@@ -46,8 +46,8 @@ func billingQuery(values url.Values, now time.Time) (remote.BillingQuery, error)
 	if values.Has("page_size") {
 		q.PageSize, _ = strconv.Atoi(values.Get("page_size"))
 	}
-	if q.Page < 1 || q.Page > 10000 || q.PageSize < 1 || q.PageSize > 500 {
-		return remote.BillingQuery{}, issue(400, "invalid_billing_page", "账单页码应为 1 至 10000，每页最多 500 条")
+	if q.Page < 1 || q.PageSize < 1 || q.PageSize > 500 || q.Page > 2_147_483_647/q.PageSize {
+		return remote.BillingQuery{}, issue(400, "invalid_billing_page", "账单页码超出范围，每页最多 500 条")
 	}
 	return q, nil
 }
@@ -204,7 +204,7 @@ func (s *Server) billingView(r *http.Request) (billingView, error) {
 	resumed := v.Get("snapshot") != ""
 	request := q
 	// 每次访问都向原站重新核实授权。完整历史翻页只核实一条，不再下载原站整页。
-	if resumed && a.Known == a.Total {
+	if resumed && (a.Known == a.Total || q.Page > 10_000) {
 		request.Page, request.PageSize = 1, 1
 	}
 	page, err := upstreamBill(ctx, p, request)
@@ -234,7 +234,7 @@ func (s *Server) billingView(r *http.Request) (billingView, error) {
 	}
 	hot = s.recentBills(ctx, p, now, hot)
 	view := billingView{Query: q, ReadAt: now, SiteID: p.site.ID, SQL: billingViewSQL, panel: p, fetched: page,
-		Args: []any{p.site.ID, p.billingScope(), q.Start, q.End, jsonData(hot), a.At, a.ID}}
+		Args: []any{p.site.ID, p.billingScope(), q.Start, q.End, jsonData(hot), a.At.Truncate(time.Microsecond), a.ID}}
 	var known int
 	if err = s.store.db.QueryRowContext(ctx, view.SQL+" SELECT count(*) FROM bills", view.Args...).Scan(&known); err != nil {
 		return billingView{}, err
@@ -288,7 +288,28 @@ func (s *Server) requestedBills(ctx context.Context, v billingView) ([]remote.Bi
 		return []remote.BillingItem{}, nil
 	}
 	total := page.Total
-	pos := offset + (total - v.anchor.Total)
+	delta := total - v.anchor.Total
+	// 网关按创建时间倒序。只有原首条恰好后移了新增笔数时，才能修正翻页偏移。
+	if delta > 0 {
+		head := q
+		head.Page = 1 + delta/q.PageSize
+		if head.Page > 10_000 {
+			return nil, changedBill()
+		}
+		anchor, err := upstreamBill(ctx, v.panel, head)
+		if err != nil {
+			return nil, err
+		}
+		i := delta % q.PageSize
+		if anchor.Total != total || anchor.PageSize != q.PageSize || i >= len(anchor.Items) ||
+			anchor.Items[i].ID != strconv.FormatInt(v.anchor.ID, 10) || !anchor.Items[i].CreatedAt.Equal(v.anchor.At) {
+			return nil, changedBill()
+		}
+	}
+	pos := offset + delta
+	if (pos+count-1)/q.PageSize >= 10_000 {
+		return nil, issue(503, "billing_syncing", "该页历史账单正在同步，请稍后重新查询或缩小日期范围。")
+	}
 	q.Page = 1 + pos/q.PageSize
 	skip := pos % q.PageSize
 	items := make([]remote.BillingItem, 0, count)
@@ -416,6 +437,9 @@ func (s *Server) readLocalBill(r *http.Request) (billingPage, error) {
 		}
 		if err = rows.Err(); err != nil {
 			return billingPage{}, err
+		}
+		if len(result.Items) != min(q.PageSize, max(0, result.Total-(q.Page-1)*q.PageSize)) {
+			return billingPage{}, changedBill()
 		}
 	}
 	if err = s.labelProbeBills(ctx, view.SiteID, result.Items); err != nil {
