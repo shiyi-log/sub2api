@@ -83,9 +83,10 @@ func billingCacheBypassed(ctx context.Context) bool {
 }
 
 type localPanel struct {
-	site   Site
-	client *remote.Client
-	auth   remote.Auth
+	site        Site
+	client      *remote.Client
+	auth        remote.Auth
+	snapshotKey []byte
 }
 
 func (s *Server) localPanel(ctx context.Context) (localPanel, error) {
@@ -114,7 +115,7 @@ func (s *Server) localPanel(ctx context.Context) (localPanel, error) {
 	if err != nil {
 		return localPanel{}, err
 	}
-	return localPanel{site, client, auth}, nil
+	return localPanel{site: site, client: client, auth: auth, snapshotKey: s.store.billingSnapshotKey}, nil
 }
 
 // 同一账单按本机站点和当前管理凭证隔离。热数据与转存后的副本重叠时只返回一次。
@@ -151,8 +152,8 @@ type billingAnchor struct {
 
 func (p localPanel) snapshot(q remote.BillingQuery, values url.Values, a billingAnchor) string {
 	payload := base64.RawURLEncoding.EncodeToString(jsonData(a))
-	mac := hmac.New(sha256.New, []byte(p.auth.Token))
-	mac.Write(jsonData([]any{p.site.ID, p.site.BaseURL, q.Start, q.End, q.PageSize, values.Get("model"), values.Get("source"), values.Get("record"), payload}))
+	mac := hmac.New(sha256.New, p.snapshotKey)
+	mac.Write(jsonData([]any{p.billingScope(), q.Start, q.End, q.PageSize, values.Get("model"), values.Get("source"), values.Get("record"), payload}))
 	return payload + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
@@ -458,7 +459,7 @@ func (s *Server) liveScoreBills(r *http.Request) (billingPage, error) {
 	if err != nil {
 		return billingPage{}, err
 	}
-	token := p.snapshot(q, nil, billingAnchor{})
+	token := p.snapshot(q, url.Values{}, billingAnchor{})
 	if q.Page > 1 && r.URL.Query().Get("snapshot") != token {
 		return billingPage{}, changedBill()
 	}

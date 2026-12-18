@@ -1,14 +1,20 @@
 package control
 
 import (
+	"database/sql"
 	"net/url"
-	"sub2api-manager/server/remote"
 	"testing"
 	"time"
+
+	"sub2api-manager/server/remote"
 )
 
 func TestBillingSnapshotScope(t *testing.T) {
-	p := localPanel{site: Site{ID: "a", BaseURL: "https://site.test"}, auth: remote.Auth{Token: "test-key"}}
+	store, err := NewStore(&sql.DB{}, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := localPanel{site: Site{ID: "a", BaseURL: "https://site.test"}, auth: remote.Auth{Token: "test-key"}, snapshotKey: store.billingSnapshotKey}
 	q := remote.BillingQuery{Start: time.Now(), End: time.Now().Add(time.Hour), Page: 2, PageSize: 20}
 	v := url.Values{"model": {"m"}}
 	a := billingAnchor{Total: 9, ID: 99, At: q.Start, Known: 2}
@@ -22,6 +28,11 @@ func TestBillingSnapshotScope(t *testing.T) {
 		if _, err := p.anchor(q, changed); err == nil {
 			t.Fatal("错误接受了变化的筛选条件", field)
 		}
+	}
+	other := p
+	other.snapshotKey = []byte(p.auth.Token)
+	if _, err := other.anchor(q, v); err == nil {
+		t.Fatal("网关凭证不能作为管理台快照签名密钥")
 	}
 	p.auth.Token = "changed"
 	if _, err := p.anchor(q, v); err == nil {
