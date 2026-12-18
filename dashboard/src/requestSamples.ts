@@ -4,6 +4,7 @@ export type SampleIdentity = {
   model: string;
   account_id?: string;
   account_name?: string;
+  source_site_name?: string;
   group_id: string;
   group_name?: string;
   rate_multiplier: number | null;

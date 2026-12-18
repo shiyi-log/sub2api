@@ -13,6 +13,10 @@ function displayName(name: string | undefined, id: string | undefined, fallback:
 export function accountName(row: SampleIdentity) {
   return displayName(row.account_name, row.account_id, '上游账户');
 }
+export function externalSiteName(row: SampleIdentity) {
+  if (row.source_site_name?.trim()) return row.source_site_name.trim();
+  return '本机原生账户';
+}
 export function groupName(row: Pick<SampleIdentity, 'group_id' | 'group_name'>) {
   return displayName(row.group_name, row.group_id, '分组');
 }

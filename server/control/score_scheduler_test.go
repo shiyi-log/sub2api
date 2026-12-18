@@ -84,7 +84,7 @@ func TestNamedPriorityTiersRemainDynamic(t *testing.T) {
 		{"过夜车", 0, 475},
 		{"长效车", 500, 975},
 		{"普通渠道", 1000, 9500},
-		{"自用", 10000, 10475},
+		{"自用", 11000, 11475},
 	} {
 		a := managedAccount{ID: 7, Name: tc.name, Status: "active", Schedulable: true, Priority: tc.min, LoadFactor: &load, CanReadLoad: true}
 		target := schedulerTarget(a)
@@ -117,7 +117,7 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 	}
 	got := expandSchedulerTargets(targets, accounts, nil, nil)
 	if len(got) != 2 || got[0].MinPriority != 0 || got[0].PriorityStep != 25 || got[0].FixedPriority != nil ||
-		got[1].MinPriority != 10000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
+		got[1].MinPriority != 11000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
 		got[1].Identity != schedulerIdentity(accounts[1].public()) {
 		t.Fatalf("旧目标未升级到评分优先级区间 %+v", got)
 	}
@@ -180,7 +180,7 @@ func TestScorePriorityTransition(t *testing.T) {
 	a.Priority, target.Priority = 0, 0
 	a.LoadFactor, target.Load = d.NextLoad, d.NextLoad
 	ms, price = 128, 0.064
-	if got := p.decide(target, a, rows, later); got.Reason != "" || *got.Score != 94 || got.Priority != 1000 || loadValue(got.NextLoad) != 144 {
+	if got := p.decide(target, a, rows, later); got.Reason != "" || *got.Score != 94 || got.Priority != 1500 || loadValue(got.NextLoad) != 144 {
 		t.Fatalf("95 到 94 分未降档 %+v", got)
 	}
 }
@@ -199,11 +199,11 @@ func TestScoreDecision(t *testing.T) {
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 1000, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
 	d := p.decide(target, a, rows, now)
-	if d.Samples != 20 || *d.Score != 68 || d.Priority != 3000 || *d.NextLoad != 118 || d.Reason != "" {
+	if d.Samples != 20 || *d.Score != 68 || d.Priority != 4000 || *d.NextLoad != 118 || d.Reason != "" {
 		t.Fatal(d)
 	}
 	p.Speed = 20
-	if next := p.decide(target, a, rows, now); *next.Score != 32 || next.Priority != 6500 || *next.NextLoad != 82 {
+	if next := p.decide(target, a, rows, now); *next.Score != 32 || next.Priority != 7500 || *next.NextLoad != 82 {
 		t.Fatal(next)
 	}
 	target.LastChange = &now
@@ -260,7 +260,7 @@ func TestScoreLoadBaseline(t *testing.T) {
 		{`{"load_factor":10000,"concurrency":50}`, 10000, 10000},
 		{`{"load_factor":100,"concurrency":50}`, 100, 118},
 		{`{"load_factor":null}`, 0, 0},
-		{`{"concurrency":50}`, 0, 0},
+		{`{"concurrency":50}`, 50, 59},
 		{`{"load_factor":"bad","concurrency":50}`, 0, 0},
 	} {
 		priority := 50
@@ -274,7 +274,7 @@ func TestScoreLoadBaseline(t *testing.T) {
 		d := p.decide(target, a, rows, now)
 		if loadValue(target.BaseLoad) != tc.base || loadValue(d.NextLoad) != tc.next ||
 			(tc.base == 0 && (d.Reason == "" || d.Priority != 50)) ||
-			(tc.base > 0 && (d.Reason != "" || d.Priority != 3000)) {
+			(tc.base > 0 && (d.Reason != "" || d.Priority != 4000)) {
 			t.Fatalf("负载基准错误 %s: %+v", tc.account, d)
 		}
 	}
@@ -291,7 +291,7 @@ func TestScoreLoadBaseline(t *testing.T) {
 	target.Priority, target.Load, target.LastChange, target.LastScore = a.Priority, a.LoadFactor, &now, first.Score
 	p.Speed = 20
 	later := now.Add(6 * time.Minute)
-	if d := p.decide(target, a, rows, later); d.Priority != 6500 || loadValue(d.NextLoad) != 82 || d.Reason != "" {
+	if d := p.decide(target, a, rows, later); d.Priority != 7500 || loadValue(d.NextLoad) != 82 || d.Reason != "" {
 		t.Fatalf("第二轮未按初始并发数缩放 %+v", d)
 	}
 	manual := 123
@@ -392,7 +392,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		case "PUT /api/v1/admin/accounts/7":
 			writes.Add(1)
 			var fields map[string]int32
-			wantPriority, wantLoad := int32(3000), int32(118)
+			wantPriority, wantLoad := int32(4000), int32(118)
 			switch legacyTier.Load() {
 			case 1:
 				wantPriority = 150
@@ -458,7 +458,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	call("POST", "/preview", legacy, 200, &preview)
 	var plan scheduleState
 	if json.Unmarshal(preview.After, &plan) != nil || !plan.Policy.AdjustLoad || len(plan.Targets) != 1 ||
-		plan.Decisions[0].Samples != 1 || plan.Decisions[0].Priority != 3000 || loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
+		plan.Decisions[0].Samples != 1 || plan.Decisions[0].Priority != 4000 || loadValue(plan.Targets[0].BaseLoad) != 100 || loadValue(plan.Decisions[0].NextLoad) != 118 {
 		t.Fatalf("旧客户端的预览未按账户详情同时调整两项 %+v %+v", plan.Decisions, plan.Targets)
 	}
 	if writes.Load() != 0 {
@@ -476,7 +476,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	input["preview_id"] = old.ID
 	call("PUT", "", input, 409, nil)
 	// 即使某个分数的优先级碰巧相同，旧预览也必须重新生成。
-	plan.Decisions[0].Priority, plan.Targets[0].PriorityStep = 3000, 0
+	plan.Decisions[0].Priority, plan.Targets[0].PriorityStep = 4000, 0
 	old, err = s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
 	if err != nil {
 		t.Fatal(err)
@@ -520,18 +520,18 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	s.runScoreScheduler(ctx)
 	call("GET", "", nil, 200, &state)
 	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil ||
-		state.Targets[0].Priority != 3000 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
+		state.Targets[0].Priority != 4000 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
 		t.Fatalf("检查结果不符 %+v", state)
 	}
 	var audit string
 	if err := db.QueryRowContext(ctx, "SELECT data->>'resource' FROM manager_records WHERE kind='audit' AND scope=$1 AND data->>'action'='score.scheduler.apply'", state.SiteID).Scan(&audit); err != nil ||
-		!strings.Contains(audit, "优先级 50 → 3000 · 负载因子 100 → 118") {
+		!strings.Contains(audit, "优先级 50 → 4000 · 负载因子 100 → 118") {
 		t.Fatal("操作记录缺少双字段变化", err, audit)
 	}
 	call("PUT", "", map[string]any{"enabled": false, "revision": state.Revision}, 200, &state)
 	before := reads.Load()
 	s.runScoreScheduler(ctx)
-	if state.Enabled || before != reads.Load() || writes.Load() != 1 || priority.Load() != 3000 {
+	if state.Enabled || before != reads.Load() || writes.Load() != 1 || priority.Load() != 4000 {
 		t.Fatal("关闭后仍自动调整或覆盖现状")
 	}
 

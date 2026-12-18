@@ -5,7 +5,7 @@ import { unitLabels } from '../requestSamples';
 import { groupCoverage, minimumSamples, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
-import { accountName, groupName, seconds } from '../reportDisplay';
+import { accountName, externalSiteName, groupName, seconds } from '../reportDisplay';
 
 const props = defineProps<{ rows: LiveSample[]; ready: boolean; directory?: ScoreGroup[]; directoryFailure: string }>();
 const model = shallowRef('');
@@ -32,6 +32,21 @@ const visiblePending = computed(() => {
 });
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', timeStyle: 'medium', hour12: false });
 const probeTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'medium', hour12: false });
+const schedulerState = shallowRef<{ enabled: boolean; status: string; checked?: string; policy: { interval_seconds?: number; adjust_load: boolean }; targets: { id: string; priority: number; load: number | null; last_change?: string; last_score?: number }[] | null; decisions: { id: string; samples: number; score?: number; before: number; priority: number; load?: number | null; next_load?: number | null; reason: string }[] | null }>();
+const schedulerHistory = computed(() => {
+  const state = schedulerState.value;
+  if (!state?.enabled || !state.targets) return [];
+  const decisions = new Map(state.decisions?.map(item => [item.id, item]));
+  return state.targets.filter(target => target.last_change || decisions.has(target.id)).map(target => ({ target, item: decisions.get(target.id) }));
+});
+const schedulerNames = computed(() => new Map(props.rows.map(row => [row.account_id, accountName(row)])));
+function schedulerLoadText(item: { load?: number | null; next_load?: number | null }, target: { load: number | null }) {
+  const base = target.load ? `默认（${target.load}）` : '沿用并发数';
+  return `${item.load ?? base} → ${item.next_load ?? base}`;
+}
+function schedulerInterval(value?: number) {
+  return value && value >= 5 ? value : 60;
+}
 
 watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
 watch(pages, value => { page.value = Math.min(value, page.value); });
@@ -73,7 +88,7 @@ function label(row: LiveSample) {
       </div>
     </Card>
 
-    <ScoreScheduler :rows="rows" :policy="{ model, metric, target, price: priceTarget, speed: speedWeight }" />
+    <ScoreScheduler :rows="rows" :show-history="false" :policy="{ model, metric, target, price: priceTarget, speed: speedWeight }" @state-change="schedulerState = $event" />
     <Card class="table-card">
       <header class="section-heading">
         <div>
@@ -102,7 +117,11 @@ function label(row: LiveSample) {
           </tr></thead>
           <tbody>
             <tr v-for="group in visible" :key="group.key">
-              <td class="wide-cell"><strong>{{ group.first.model }}</strong><span class="subtext">{{ accountName(group.first) }}</span></td>
+              <td class="wide-cell">
+                <strong>{{ group.first.model }}</strong>
+                <span class="subtext source-name">{{ externalSiteName(group.first) }}</span>
+                <span class="subtext group-name">{{ groupName(group.first) }}</span>
+              </td>
               <td v-if="scope === 'group'" class="small-break">{{ label(group.first) }}
                 <span class="subtext">{{ unitLabels[group.first.unit] }}
                   <template v-if="directory && group.first.group_id && !coverage?.configured.has(group.first.group_id)"> · 不在当前目录</template>
@@ -159,6 +178,21 @@ function label(row: LiveSample) {
           <p>上游相对价为账户统计费用与标准费用的比值，按新旧加权。采用本机倍率快照，不能据此确认外站实际采购价。缺失数据不补零，仅统计已出账的调用。</p>
         </details>
       </footer>
+      <section v-if="schedulerState?.enabled" class="scheduler-summary" aria-label="上游调度联动状态">
+        <div class="scheduler-summary-heading">
+          <div><h3>上游调度联动</h3><p class="hint">每 {{ schedulerInterval(schedulerState.policy.interval_seconds) }} 秒检查 · {{ schedulerState.status }}</p></div>
+          <span class="tag">{{ schedulerHistory.length }} 个账户有状态</span>
+        </div>
+        <ul v-if="schedulerHistory.length" class="scheduler-history">
+          <li v-for="{ target, item } in schedulerHistory" :key="target.id">
+            <strong>{{ schedulerNames.get(target.id) || '账户 #' + target.id }}</strong>
+            <span v-if="item?.score != null">本轮 {{ item.score }} 分 · {{ item.samples }} 条有效样本</span>
+            <span v-if="item?.score != null">优先级 {{ item.before }} → {{ item.priority }} · 负载因子 {{ schedulerLoadText(item, target) }}</span>
+            <span>{{ item?.reason || '已应用' }}</span>
+          </li>
+        </ul>
+        <p v-else class="hint">当前没有需要展示的联动账户状态。</p>
+      </section>
     </Card>
     <IdleProbeResults :model="model" :price-target="priceTarget" :speed-weight="speedWeight" :target="metric === 'duration_ms' ? target : 10" />
   </div>
@@ -182,7 +216,14 @@ function label(row: LiveSample) {
 .meter i { display: block; background: var(--action); height: 100%; border-radius: inherit; }
 .price i { background: #5877cf; }
 .wide-cell { overflow-wrap: anywhere; }
+.source-name, .group-name { display: block; overflow-wrap: anywhere; white-space: normal; }
 .pager, footer.hint { margin: 0; padding: 13px 16px; border-top: 1px solid var(--line); }
+.scheduler-summary { border-top: 1px solid var(--line); padding: 16px; }
+.scheduler-summary-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.scheduler-summary-heading h3 { margin: 0; font-size: 16px; }
+.scheduler-summary-heading p { margin: 4px 0 0; }
+.scheduler-history { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px 16px; margin: 12px 0 0; padding: 0; list-style: none; }
+.scheduler-history li { display: flex; flex-direction: column; gap: 2px; min-width: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .pager { justify-content: flex-end; gap: 14px; }
 summary { cursor: pointer; color: var(--action); margin-top: 4px; }
 details p { margin-top: 6px; }

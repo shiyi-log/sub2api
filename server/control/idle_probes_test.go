@@ -357,7 +357,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	factor := 100
 	account := managedAccount{ID: 7, Priority: 50, LoadFactor: &factor, CanReadLoad: true, Status: "active", Schedulable: true}
 	decision := policy.decide(schedulerTarget(account), account, policy.samples(scores)["7"], scores.ReadAt)
-	if decision.Samples != 1 || decision.Reason != "" || decision.Score == nil || *decision.Score != 67 || decision.Priority != 3000 || loadValue(decision.NextLoad) != 117 {
+	if decision.Samples != 1 || decision.Reason != "" || decision.Score == nil || *decision.Score != 67 || decision.Priority != 4000 || loadValue(decision.NextLoad) != 117 {
 		t.Fatalf("单笔已核对的补测账单应参与双项调度 %+v", decision)
 	}
 

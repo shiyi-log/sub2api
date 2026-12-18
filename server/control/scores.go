@@ -26,6 +26,7 @@ type scoreSample struct {
 	UpstreamRatio    *float64   `json:"upstream_ratio"`
 	AccountID        string     `json:"account_id,omitempty"`
 	AccountName      string     `json:"account_name,omitempty"`
+	SourceSiteName   string     `json:"source_site_name,omitempty"`
 	GroupName        string     `json:"group_name,omitempty"`
 	ID               string     `json:"id"`
 	Model            string     `json:"model"`
@@ -70,7 +71,47 @@ func (s *Server) localScoreSamples(w http.ResponseWriter, r *http.Request) {
 	for i, row := range page.Items {
 		result.Items[i] = scoreRow(row)
 	}
+	if panel, panelErr := s.localPanel(r.Context()); panelErr == nil {
+		_ = s.attachScoreSourceSites(r.Context(), panel.site.ID, result.Items)
+	}
 	reply(w, http.StatusOK, result)
+}
+
+func (s *Server) scoreSourceSites(ctx context.Context, siteID string) (map[string]string, error) {
+	bindings, err := s.store.List(ctx, bindingKind, siteID)
+	if err != nil {
+		return nil, err
+	}
+	sites, err := s.sites(ctx)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(sites))
+	for _, site := range sites {
+		names[site.ID] = site.Name
+	}
+	result := make(map[string]string)
+	for _, row := range bindings {
+		binding, err := decodeBinding(row)
+		if err != nil || binding.Status != "bound" || binding.AccountID == "" || binding.SourceSiteID == "" {
+			continue
+		}
+		if name := names[binding.SourceSiteID]; name != "" {
+			result[binding.AccountID] = name
+		}
+	}
+	return result, nil
+}
+
+func (s *Server) attachScoreSourceSites(ctx context.Context, siteID string, items []scoreSample) error {
+	names, err := s.scoreSourceSites(ctx, siteID)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		items[i].SourceSiteName = names[items[i].AccountID]
+	}
+	return nil
 }
 
 func scoreRow(row remote.BillingItem) scoreSample {
@@ -165,6 +206,9 @@ func (s *Server) recentScores(ctx context.Context) (recentScorePage, error) {
 	}
 	if !result.Truncated {
 		s.appendRetainedScores(ctx, &result, latest)
+		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
+			_ = s.attachScoreSourceSites(ctx, panel.site.ID, result.Items)
+		}
 	}
 	return result, nil
 }
