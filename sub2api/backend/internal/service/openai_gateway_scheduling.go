@@ -1070,6 +1070,9 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if compositePoolPlatformDenied(ctx, account.Platform) {
 		return nil
 	}
+	if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
+		return nil
+	}
 
 	// 检查账号是否需要清理粘性会话
 	// Check if sticky session should be cleared
@@ -1178,6 +1181,9 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		a, b := eligible[i], eligible[j]
 		if requireCompact && compactTiers[a.ID] != compactTiers[b.ID] {
 			return compactTiers[a.ID] > compactTiers[b.ID]
+		}
+		if priorityCmp := compareOpenAIAccountSchedulingPriority(a, b); priorityCmp != 0 {
+			return priorityCmp < 0
 		}
 		if rateCmp := rateOrder.compare(a, b); rateCmp != 0 {
 			return rateCmp < 0
@@ -1307,7 +1313,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if accountID > 0 && !isExcluded(accountID) {
 			account, err := s.getSchedulableAccount(ctx, accountID)
 			// 保持旧 nil 降级语义：(nil, nil) 与 sticky miss 等价，直接落 Layer 2。
-			if err == nil && account != nil && !compositePoolPlatformDenied(ctx, account.Platform) {
+			if err == nil && account != nil && !compositePoolPlatformDenied(ctx, account.Platform) && s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
 				// composite pool denied 平台：sticky 账号暂时排除——不 delete、
 				// 不计 spillover，直接落 Layer 2。
 				clearSticky := shouldClearStickySession(account, requestedModel)
@@ -1461,6 +1467,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		shuffleWithinSortGroups(available)
 		if rateOrder.enabled {
 			sort.SliceStable(available, func(i, j int) bool {
+				if priorityCmp := compareOpenAIAccountSchedulingPriority(available[i].account, available[j].account); priorityCmp != 0 {
+					return priorityCmp < 0
+				}
 				return rateOrder.compare(available[i].account, available[j].account) < 0
 			})
 		}
@@ -1517,6 +1526,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		sortAccountsByPriorityAndLastUsed(ordered, false)
 		if rateOrder.enabled {
 			sort.SliceStable(ordered, func(i, j int) bool {
+				if priorityCmp := compareOpenAIAccountSchedulingPriority(ordered[i], ordered[j]); priorityCmp != 0 {
+					return priorityCmp < 0
+				}
 				return rateOrder.compare(ordered[i], ordered[j]) < 0
 			})
 		}
@@ -1567,6 +1579,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	sortAccountsByPriorityAndLastUsed(candidates, false)
 	if rateOrder.enabled {
 		sort.SliceStable(candidates, func(i, j int) bool {
+			if priorityCmp := compareOpenAIAccountSchedulingPriority(candidates[i], candidates[j]); priorityCmp != 0 {
+				return priorityCmp < 0
+			}
 			return rateOrder.compare(candidates[i], candidates[j]) < 0
 		})
 	}
@@ -1604,7 +1619,7 @@ func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, grou
 	if err != nil {
 		return accounts, err
 	}
-	return applyNamedQuotaGate(ctx, groupID, platform, accounts), nil
+	return s.applyNamedQuotaGate(ctx, groupID, platform, accounts), nil
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccountsRaw(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
@@ -1625,12 +1640,30 @@ func (s *OpenAIGatewayService) namedQuotaGateAllowsSelection(ctx context.Context
 	if err != nil {
 		return false
 	}
-	for _, account := range applyNamedQuotaGate(ctx, groupID, platform, accounts) {
+	for _, account := range s.applyNamedQuotaGate(ctx, groupID, platform, accounts) {
 		if account.ID == accountID {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *OpenAIGatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	gated := applyNamedQuotaGate(ctx, groupID, platform, accounts)
+	if !namedQuotaGateNeedsDirectory(groupID, platform, accounts) {
+		return gated
+	}
+	if s == nil || s.accountRepo == nil {
+		return nil
+	}
+	directory, err, panicked := loadNamedQuotaDirectory(ctx, s.accountRepo, *groupID)
+	if panicked {
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	return applyNamedQuotaGateWithSource(ctx, groupID, platform, accounts, directory)
 }
 
 // listSchedulableAccountsForCompositePool 逐候选 platform 读取既有单平台桶并把

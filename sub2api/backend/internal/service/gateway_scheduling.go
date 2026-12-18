@@ -381,6 +381,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 						var stickyCacheMissReason string
 
 						gatePass := s.isAccountSchedulableForSelection(stickyAccount) &&
+							s.namedQuotaGateAllowsSelection(ctx, groupID, platform, stickyAccount.ID) &&
 							s.isGatewayAccountProfitEligible(ctx, stickyAccount) &&
 							s.gatewaySchedulingPlatformMatchesAccount(ctx, stickyAccount, platform, useMixed) &&
 							(requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, stickyAccount, requestedModel)) &&
@@ -591,7 +592,7 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 					"rpm_ok", rpmOK,
 				)
 
-				if !clearSticky && platformOK && profitOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
+				if !clearSticky && s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) && platformOK && profitOK && modelSupported && channelOK && modelSchedulable && quotaOK && windowCostOK && rpmOK && schedulable {
 					result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 					if err == nil && result.Acquired {
 						// 会话数量限制检查
@@ -1056,7 +1057,41 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 	if err != nil {
 		return accounts, useMixed, err
 	}
-	return applyNamedQuotaGate(ctx, groupID, platform, accounts), useMixed, nil
+	return s.applyNamedQuotaGate(ctx, groupID, platform, accounts), useMixed, nil
+}
+
+func (s *GatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	gated := applyNamedQuotaGate(ctx, groupID, platform, accounts)
+	if !namedQuotaGateNeedsDirectory(groupID, platform, accounts) {
+		return gated
+	}
+	if s == nil || s.accountRepo == nil {
+		return nil
+	}
+	directory, err, panicked := loadNamedQuotaDirectory(ctx, s.accountRepo, *groupID)
+	if panicked {
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	return applyNamedQuotaGateWithSource(ctx, groupID, platform, accounts, directory)
+}
+
+func (s *GatewayService) namedQuotaGateAllowsSelection(ctx context.Context, groupID *int64, platform string, accountID int64) bool {
+	if platform != PlatformOpenAI || groupID == nil {
+		return true
+	}
+	accounts, _, err := s.listSchedulableAccountsRaw(ctx, groupID, platform, false)
+	if err != nil {
+		return false
+	}
+	for _, account := range s.applyNamedQuotaGate(ctx, groupID, platform, accounts) {
+		if account.ID == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *GatewayService) listSchedulableAccountsRaw(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
@@ -2052,16 +2087,20 @@ func namedPriorityRank(account *Account) int {
 }
 
 func applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	return applyNamedQuotaGateWithSource(ctx, groupID, platform, accounts, accounts)
+}
+
+func applyNamedQuotaGateWithSource(ctx context.Context, groupID *int64, platform string, accounts, source []Account) []Account {
 	if groupID == nil || platform != PlatformOpenAI {
 		return accounts
 	}
 	var special [2]*Account
-	for i := range accounts {
-		if rank := namedPriorityRank(&accounts[i]); rank < 2 {
+	for i := range source {
+		if rank := namedPriorityRank(&source[i]); rank < 2 {
 			if special[rank] != nil {
 				return accounts
 			}
-			special[rank] = &accounts[i]
+			special[rank] = &source[i]
 		}
 	}
 	if special[0] == nil || special[1] == nil {
@@ -2069,22 +2108,70 @@ func applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, a
 	}
 	limited := 0
 	for _, account := range special {
-		if account.IsQuotaExceeded() {
+		if namedAccountQuotaLimited(ctx, account) {
 			limited++
 			continue
-		}
-		if openAICodexQuotaLimited(account) {
-			limited++
-			continue
-		}
-		if paused, _ := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
-			limited++
 		}
 	}
 	if limited == len(special) {
 		return accounts
 	}
-	return []Account{*special[0], *special[1]}
+	byID := make(map[int64]Account, len(accounts))
+	for _, account := range accounts {
+		byID[account.ID] = account
+	}
+	allowed := make([]Account, 0, len(special))
+	if account, ok := byID[special[0].ID]; ok {
+		allowed = append(allowed, account)
+	}
+	if account, ok := byID[special[1].ID]; ok {
+		allowed = append(allowed, account)
+	}
+	return allowed
+}
+
+func namedAccountQuotaLimited(ctx context.Context, account *Account) bool {
+	if account == nil {
+		return false
+	}
+	if account.IsQuotaExceeded() || openAICodexQuotaLimited(account) {
+		return true
+	}
+	if paused, _ := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+		return true
+	}
+	return account.RateLimitResetAt != nil && time.Now().Before(*account.RateLimitResetAt)
+}
+
+func namedQuotaGateNeedsDirectory(groupID *int64, platform string, accounts []Account) bool {
+	if groupID == nil || platform != PlatformOpenAI {
+		return false
+	}
+	var seen [2]bool
+	for i := range accounts {
+		if rank := namedPriorityRank(&accounts[i]); rank < 2 {
+			if seen[rank] {
+				return true
+			}
+			seen[rank] = true
+		}
+	}
+	return !seen[0] || !seen[1]
+}
+
+func loadNamedQuotaDirectory(ctx context.Context, repo AccountRepository, groupID int64) (directory []Account, err error, panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+			directory = nil
+			err = fmt.Errorf("named quota gate directory lookup panicked")
+		}
+	}()
+	if repo == nil {
+		return nil, nil, false
+	}
+	directory, err = repo.ListAllWithFilters(ctx, PlatformOpenAI, "", "", "", groupID, "")
+	return directory, err, false
 }
 
 func openAICodexQuotaLimited(account *Account) bool {
@@ -2108,9 +2195,9 @@ func shuffleWithinPriority(accounts []*Account) {
 	r := mathrand.New(mathrand.NewSource(time.Now().UnixNano()))
 	start := 0
 	for start < len(accounts) {
-		priority := accounts[start].Priority
+		priority := openAIAccountSchedulingPriority(accounts[start])
 		end := start + 1
-		for end < len(accounts) && accounts[end].Priority == priority {
+		for end < len(accounts) && openAIAccountSchedulingPriority(accounts[end]) == priority {
 			end++
 		}
 		// 对 [start, end) 范围内的账户随机打乱
@@ -2157,7 +2244,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 						if clearSticky {
 							_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 						}
-						if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
+						if !clearSticky && s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
 							if s.debugModelRoutingEnabled() {
 								logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 							}
@@ -2233,9 +2320,9 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 				selected = acc
 				continue
 			}
-			if acc.Priority < selected.Priority {
+			if openAIAccountSchedulingPriority(acc) < openAIAccountSchedulingPriority(selected) {
 				selected = acc
-			} else if acc.Priority == selected.Priority {
+			} else if openAIAccountSchedulingPriority(acc) == openAIAccountSchedulingPriority(selected) {
 				switch {
 				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 					selected = acc
@@ -2279,7 +2366,7 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 					if clearSticky {
 						_ = s.cache.DeleteSessionAccountID(ctx, derefGroupID(groupID), sessionHash)
 					}
-					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
+					if !clearSticky && s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && s.gatewaySchedulingPlatformMatchesAccount(ctx, account, platform, false) && (requestedModel == "" || s.gatewaySchedulingModelSupported(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
 						return account, nil
 					}
 				}
@@ -2350,9 +2437,9 @@ func (s *GatewayService) selectAccountForModelWithPlatform(ctx context.Context, 
 			selected = acc
 			continue
 		}
-		if acc.Priority < selected.Priority {
+		if openAIAccountSchedulingPriority(acc) < openAIAccountSchedulingPriority(selected) {
 			selected = acc
-		} else if acc.Priority == selected.Priority {
+		} else if openAIAccountSchedulingPriority(acc) == openAIAccountSchedulingPriority(selected) {
 			switch {
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc
@@ -2499,9 +2586,9 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 				selected = acc
 				continue
 			}
-			if acc.Priority < selected.Priority {
+			if openAIAccountSchedulingPriority(acc) < openAIAccountSchedulingPriority(selected) {
 				selected = acc
-			} else if acc.Priority == selected.Priority {
+			} else if openAIAccountSchedulingPriority(acc) == openAIAccountSchedulingPriority(selected) {
 				switch {
 				case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 					selected = acc
@@ -2617,9 +2704,9 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 			selected = acc
 			continue
 		}
-		if acc.Priority < selected.Priority {
+		if openAIAccountSchedulingPriority(acc) < openAIAccountSchedulingPriority(selected) {
 			selected = acc
-		} else if acc.Priority == selected.Priority {
+		} else if openAIAccountSchedulingPriority(acc) == openAIAccountSchedulingPriority(selected) {
 			switch {
 			case acc.LastUsedAt == nil && selected.LastUsedAt != nil:
 				selected = acc

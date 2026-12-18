@@ -302,6 +302,10 @@ func (f *compositePoolGateAccountRepo) ListSchedulableUngroupedByPlatform(_ cont
 	return f.listByPlatform(platform), nil
 }
 
+func (f *compositePoolGateAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error) {
+	return f.listByPlatform(platform), nil
+}
+
 func (f *compositePoolGateAccountRepo) listByPlatform(platform string) []Account {
 	out := make([]Account, 0, len(f.byID))
 	for _, account := range f.byID {

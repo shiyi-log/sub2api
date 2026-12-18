@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 func specialGateAccount(id int64, name string, used float64) Account {
@@ -75,6 +76,29 @@ func TestApplyNamedQuotaGateUsesCodexOAuthWindowsAndRejectsDuplicateNames(t *tes
 	other.Platform = PlatformAnthropic
 	if namedPriorityRank(&other) != 2 {
 		t.Fatal("其他平台的同名账户不应改变固定排序")
+	}
+}
+
+func TestApplyNamedQuotaGateUsesFullDirectoryWhenSchedulableProjectionOmitsSpecial(t *testing.T) {
+	overnight := specialGateAccount(1, "过夜车", 0)
+	overnight.Schedulable = false
+	longTerm := specialGateAccount(3, "长效车", 0)
+	ordinary := specialGateAccount(7, "普通渠道", 0)
+	got := applyNamedQuotaGateWithSource(context.Background(), quotaInt64Ptr(2), PlatformOpenAI,
+		[]Account{ordinary, longTerm}, []Account{overnight, longTerm, ordinary})
+	if len(got) != 1 || got[0].Name != "长效车" {
+		t.Fatalf("特殊账号因非配额状态被过滤时只能保留可见特殊账号: %+v", got)
+	}
+
+	resetAt := time.Now().Add(time.Hour)
+	overnight.Schedulable = true
+	overnight.RateLimitResetAt = &resetAt
+	longTerm.Schedulable = true
+	longTerm.RateLimitResetAt = &resetAt
+	got = applyNamedQuotaGateWithSource(context.Background(), quotaInt64Ptr(2), PlatformOpenAI,
+		[]Account{ordinary, longTerm}, []Account{overnight, longTerm, ordinary})
+	if len(got) != 2 {
+		t.Fatalf("两个特殊账号明确处于限额冷却时应放行完整候选: %+v", got)
 	}
 }
 

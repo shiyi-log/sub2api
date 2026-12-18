@@ -62,6 +62,17 @@ func (r schedulerTestOpenAIAccountRepo) ListSchedulableUngroupedByPlatform(ctx c
 	return r.ListSchedulableByPlatform(ctx, platform)
 }
 
+func (r schedulerTestOpenAIAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if platform != "" && acc.Platform != platform {
+			continue
+		}
+		result = append(result, acc)
+	}
+	return result, nil
+}
+
 // ListModelAvailabilityCandidates 对齐 accountRepository.ListModelAvailabilityCandidates
 // 的 group 分支语义：platforms 为空返回空结果；只返回持久化配置满足
 // active + schedulable 且平台在显式白名单内的账号，忽略限流/过载等瞬态状态。
@@ -107,6 +118,20 @@ func (r schedulerGroupAwareOpenAIAccountRepo) ListSchedulableUngroupedByPlatform
 		if acc.Platform == platform && acc.matchesSchedulingGroup(nil) {
 			result = append(result, acc)
 		}
+	}
+	return result, nil
+}
+
+func (r schedulerGroupAwareOpenAIAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error) {
+	var result []Account
+	for _, acc := range r.accounts {
+		if platform != "" && acc.Platform != platform {
+			continue
+		}
+		if groupID > 0 && !acc.matchesSchedulingGroup(&groupID) {
+			continue
+		}
+		result = append(result, acc)
 	}
 	return result, nil
 }

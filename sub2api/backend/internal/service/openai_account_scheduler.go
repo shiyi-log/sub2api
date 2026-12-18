@@ -555,14 +555,14 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
-	if !s.service.namedQuotaGateAllowsSelection(ctx, req.GroupID, req.Platform, account.ID) {
-		clearBinding()
-		return nil, false, nil
-	}
 	// composite pool denied 平台：sticky 账号只是暂时排除——必须在
 	// shouldClearStickySession / recheck 等会 clearBinding 的分支之前跳过，
 	// 保留绑定回落其它候选。
 	if compositePoolPlatformDenied(ctx, account.Platform) {
+		return nil, false, nil
+	}
+	if !s.service.namedQuotaGateAllowsSelection(ctx, req.GroupID, req.Platform, account.ID) {
+		clearBinding()
 		return nil, false, nil
 	}
 	if shouldClearStickySession(account, req.RequestedModel) || !openAISchedulingPlatformMatchesAccount(ctx, account, req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() {
@@ -664,6 +664,23 @@ func openAIAccountSchedulingPriority(account *Account) int {
 	return account.Priority
 }
 
+func compareOpenAIAccountSchedulingPriority(a, b *Account) int {
+	pa, pb := namedPriorityRank(a), namedPriorityRank(b)
+	// 普通账号仍由原有 priority/score/load 规则排序。这里只把两辆命名
+	// 特殊车的跨层级顺序固定下来，避免改写高级调度的普通账号评分语义。
+	if pa >= 2 && pb >= 2 {
+		return 0
+	}
+	switch {
+	case pa < pb:
+		return -1
+	case pa > pb:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (s *defaultOpenAIAccountScheduler) shouldEscapeStickyAccount(accountID int64, cfg openAIStickyEscapeConfig) (reason string, errorRate float64, ttft float64, shouldEscape bool) {
 	if !cfg.enabled || s == nil || s.stats == nil || accountID <= 0 {
 		return "", 0, 0, false
@@ -721,11 +738,14 @@ func (h *openAIAccountCandidateHeap) Pop() any {
 }
 
 func isOpenAIAccountCandidateBetter(left openAIAccountCandidateScore, right openAIAccountCandidateScore) bool {
+	if priorityCmp := compareOpenAIAccountSchedulingPriority(left.account, right.account); priorityCmp != 0 {
+		return priorityCmp < 0
+	}
 	if left.score != right.score {
 		return left.score > right.score
 	}
-	if openAIAccountSchedulingPriority(left.account) != openAIAccountSchedulingPriority(right.account) {
-		return openAIAccountSchedulingPriority(left.account) < openAIAccountSchedulingPriority(right.account)
+	if priorityCmp := openAIAccountSchedulingPriority(left.account) - openAIAccountSchedulingPriority(right.account); priorityCmp != 0 {
+		return priorityCmp < 0
 	}
 	if left.loadInfo.LoadRate != right.loadInfo.LoadRate {
 		return left.loadInfo.LoadRate < right.loadInfo.LoadRate
