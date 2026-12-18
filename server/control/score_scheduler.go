@@ -54,6 +54,10 @@ func (s *Server) schedulerStatus(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, state)
 }
 
+func (p scorePolicy) needsAccountDetail(a managedAccount) bool {
+	return a.LoadFactor == nil || a.PriorityMissing || (p.UseConcurrencyBase && a.Concurrency == nil)
+}
+
 func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	var p scorePolicy
 	if err := decode(r, &p); err != nil {
@@ -117,7 +121,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a := account.public()
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
-		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable {
+		if p.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
@@ -407,7 +411,7 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 			continue
 		}
 		a := account.public()
-		if a.LoadFactor == nil || a.PriorityMissing || (policy.UseConcurrencyBase && a.Concurrency == nil) {
+		if policy.needsAccountDetail(a) {
 			full, err := detail(id)
 			if err != nil || full.ID != account.ID || full.Status != "active" || !full.Schedulable {
 				continue

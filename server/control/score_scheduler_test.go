@@ -362,6 +362,9 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 		t.Fatal("并发基准发生变化后仍继续写入")
 	}
 	detail.Concurrency = nil
+	if !p.needsAccountDetail(detail.public()) {
+		t.Fatal("列表返回显式负载却缺少并发上限时，需先核对详情")
+	}
 	if len(expand([]scheduleTarget{anchor})) != 1 {
 		t.Fatal("并发不可核实时不应加入")
 	}

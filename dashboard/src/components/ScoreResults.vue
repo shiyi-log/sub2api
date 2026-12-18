@@ -56,7 +56,7 @@ function ratio(value: number | null) {
   return value === null ? '缺少价格' : Number(value.toPrecision(4)) + '×';
 }
 function label(row: LiveSample) {
-  const name = coverage.value?.configured.get(row.group_id)?.name;
+  const name = props.directory?.find(group => group.id === row.group_id)?.name;
   return groupName({ group_id: row.group_id, group_name: name || row.group_name });
 }
 </script>
