@@ -71,7 +71,7 @@ def approved():
     require(isinstance(data, dict) and 1 <= len(data) <= 30, '许可目录格式错误')
     for key, item in data.items():
         require(VERSION.fullmatch(key) and SHA.fullmatch(item['sha256']) and
-                item['migrations'] == [1], '许可目录包含未支持的版本或迁移')
+                item['migrations'] in ([1], [1, 2]), '许可目录包含未支持的版本或迁移')
     return data
 
 
@@ -298,10 +298,28 @@ def recreate():
     compose('up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'manager', timeout=60)
 
 
+def target_schema(state, item, before):
+    # 迁移 2 只新增账单归档。旧程序回退后继续保留表和迁移记录。
+    require(before == state.get('migrations', [1]) and before in ([1], [1, 2]),
+            '管理库迁移与上次验收记录不符')
+    expected = item['migrations']
+    if before == expected:
+        return before
+    if before == [1] and expected == [1, 2]:
+        require(state['current'] == '0.7.6' and state['target'] == '0.7.7',
+                '请先切换到已验证兼容归档表的 0.7.6')
+        return expected
+    require(before == [1, 2] and expected == [1] and state['target'] == '0.7.6',
+            '目标版本尚未验证与账单归档兼容')
+    return before
+
+
 def rollback(state):
     write_state(state, 'recovering', '正在恢复切换前的镜像。')
     try:
-        require(migrate_versions() == state['migrations'], '迁移不兼容，停止自动恢复')
+        actual = migrate_versions()
+        require(actual in (state['migrations'], state.get('before_migrations', state['migrations'])),
+                '迁移不兼容，停止自动恢复')
         restore = state['old_image']
         require(image_id(restore) == state['old_id'], '切换前的镜像已变化')
         configured = selected(COMPOSE.read_bytes())
@@ -309,9 +327,9 @@ def rollback(state):
         if configured != restore:
             set_image(configured, restore)
         recreate()
-        ready(restore, state['old_id'], state['migrations'])
+        ready(restore, state['old_id'], actual)
         write_state(state, 'rolled_back', '切换失败，已恢复切换前的镜像。数据库未从备份覆盖。',
-                    current=state['previous'], image=restore, image_id=state['old_id'])
+                    current=state['previous'], image=restore, image_id=state['old_id'], migrations=actual)
     except Exception as exc:
         EVENTS.error('自动恢复失败，错误类型 %s', type(exc).__name__)
         write_state(state, 'blocked', '无法确认自动恢复，已阻止继续切换。请在服务器检查日志和备份。')
@@ -321,7 +339,8 @@ def deploy(state, item):
     try:
         require(live() == (state['image'], state['image_id']) and
                 selected(COMPOSE.read_bytes()) == state['image'], '当前运行镜像与版本记录不一致')
-        require(migrate_versions() == item['migrations'], '数据库的迁移版本不兼容')
+        before = migrate_versions()
+        expected = target_schema(state, item, before)
         if state['target'] == '0.6.2':
             require(image_id(BASE) == BASE_ID, '已核验的原镜像不可用')
             # 恢复初始运行版本时复用逐文件核验过的原镜像，不依赖 GitHub 在线。
@@ -333,13 +352,13 @@ def deploy(state, item):
         require(live() == (state['image'], state['image_id']) and
                 selected(COMPOSE.read_bytes()) == state['image'] and
                 image_id(state['image']) == state['image_id'] and image_id(name) == digest and
-                migrate_versions() == item['migrations'], '备份期间部署、镜像或数据库已变化')
+                migrate_versions() == before, '备份期间部署、镜像或数据库已变化')
         write_state(state, 'switching', '管理库备份通过检查，正在重建管理台容器。',
                     old_image=state['image'], old_id=state['image_id'], new_image=name, new_id=digest,
-                    migrations=item['migrations'])
+                    before_migrations=before, migrations=expected)
         set_image(state['old_image'], name)
         recreate()
-        ready(name, digest, item['migrations'])
+        ready(name, digest, expected)
         write_state(state, 'succeeded', '切换完成，运行镜像和健康检查均通过。',
                     current=state['target'], image=name, image_id=digest)
     except Exception as exc:
@@ -375,6 +394,7 @@ class WorkerHandler(socketserver.StreamRequestHandler):
                 if target not in catalog:
                     answer = {'status': 400, 'message': '该版本未通过本实例的兼容性核验。'}
                 else:
+                    target_schema(dict(state, target=target), catalog[target], state.get('migrations', [1]))
                     write_state(state, 'preparing', '准备核验版本和备份管理库。',
                                 job=uuid.uuid4().hex, previous=state['current'], target=target)
                     # 先持久化任务，再返回结果。请求断开也会继续完成或回退。
@@ -411,8 +431,14 @@ def ask_worker(data):
 def public_info(state):
     catalog = approved()
     info = {k: state[k] for k in ('current', 'phase', 'detail', 'updated', 'job', 'previous', 'target') if k in state}
-    info['versions'] = [{'version': v, 'sha256': catalog[v]['sha256']}
-                        for v in sorted(catalog, key=lambda v: tuple(map(int, v.split('.'))), reverse=True)]
+    info['versions'] = []
+    for version in sorted(catalog, key=lambda v: tuple(map(int, v.split('.'))), reverse=True):
+        if version != state['current']:
+            try:
+                target_schema(dict(state, target=version), catalog[version], state.get('migrations', [1]))
+            except UpdateError:
+                continue
+        info['versions'].append({'version': version, 'sha256': catalog[version]['sha256']})
     return info
 
 

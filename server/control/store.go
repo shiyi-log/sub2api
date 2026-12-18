@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -32,9 +34,10 @@ type Record struct {
 }
 
 type Store struct {
-	db        *sql.DB
-	aead      cipher.AEAD
-	lockSlots chan struct{}
+	db                 *sql.DB
+	aead               cipher.AEAD
+	lockSlots          chan struct{}
+	billingSnapshotKey []byte
 }
 
 func NewStore(db *sql.DB, key []byte) (*Store, error) {
@@ -57,7 +60,10 @@ func NewStore(db *sql.DB, key []byte) (*Store, error) {
 	if poolSize > 0 {
 		lockSlots = min(lockSlots, poolSize-1)
 	}
-	return &Store{db: db, aead: aead, lockSlots: make(chan struct{}, lockSlots)}, nil
+	// 分页快照使用管理台独立派生的签名密钥，以便多实例和重启后继续核对。
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte("sub2api-manager:billing-snapshot:v1"))
+	return &Store{db: db, aead: aead, lockSlots: make(chan struct{}, lockSlots), billingSnapshotKey: mac.Sum(nil)}, nil
 }
 
 func (s *Store) Ping(ctx context.Context) error {
@@ -339,4 +345,13 @@ var storeMigrations = [][]string{{
 		token_hash bytea PRIMARY KEY, expires_at timestamptz NOT NULL
 	)`,
 	`CREATE INDEX manager_sessions_expiry ON manager_sessions (expires_at)`,
+}, {
+	`CREATE TABLE manager_billing_records (
+		site_id text NOT NULL, credential_hash text NOT NULL, id bigint NOT NULL CHECK (id > 0),
+		created_at timestamptz NOT NULL, item jsonb NOT NULL, marker text NOT NULL DEFAULT '',
+		visible boolean NOT NULL DEFAULT true,
+		PRIMARY KEY (site_id, credential_hash, id)
+	)`,
+	`CREATE INDEX manager_billing_records_range
+		ON manager_billing_records (site_id, credential_hash, created_at DESC, id DESC)`,
 }}

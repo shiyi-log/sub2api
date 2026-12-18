@@ -1,25 +1,37 @@
 <script setup lang="ts">
-import { computed, nextTick, shallowRef, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, shallowRef, watch } from 'vue';
 import { RouterLink } from 'vue-router';
 import { Button, Card } from '@vben-core/shadcn-ui';
-import { sumCosts, totalsByUnit, type Consumption } from '../billing';
-import { groupSamples, unitLabels, type Statement } from '../requestSamples';
+import { billCount, readConsumption, sumCosts, totalsByUnit, type Consumption } from '../billing';
+import { groupSamples, unitLabels, type SamplePage } from '../requestSamples';
 import { accountName, groupName, rate } from '../reportDisplay';
+import { loadSummary } from '../loadBills';
+import { useWork } from '../workflow';
+import Feedback from './Feedback.vue';
 
-const props = defineProps<{ statement: Statement<Consumption>; start: string; end: string }>();
+const props = defineProps<{ start: string; end: string }>();
+const { busy, error, run } = useWork();
+const request = new AbortController();
+const result = shallowRef<SamplePage<Consumption>>();
+const rows = computed(() => result.value?.items ?? []);
+const partial = computed(() => result.value?.syncing);
+onMounted(() => void run(async () => {
+  result.value = await readConsumption(loadSummary, props.start, props.end, request.signal);
+}));
+onUnmounted(() => request.abort());
 const model = shallowRef('');
 const groupPage = shallowRef(1);
 const groupHeading = shallowRef<HTMLElement>();
-const models = computed(() => [...new Set(props.statement.rows.map(row => row.model).filter(Boolean))].sort());
+const models = computed(() => [...new Set(rows.value.map(row => row.model).filter(Boolean))].sort());
 const count = new Intl.NumberFormat('zh-CN');
-const filtered = computed(() => props.statement.rows.filter(row => !model.value || row.model === model.value));
+const filtered = computed(() => rows.value.filter(row => !model.value || row.model === model.value));
 const totals = computed(() => totalsByUnit(filtered.value));
 const accounts = computed(() => [...groupSamples(filtered.value, 'account')].map(([key, rows]) => ({
-  key, label: accountName(rows[0]!), count: rows.length,
+  key, label: accountName(rows[0]!), count: billCount(rows),
   amounts: totalsByUnit(rows),
 })));
 const groups = computed(() => [...groupSamples(filtered.value)].map(([key, rows]) => ({
-  key, label: accountName(rows[0]!), name: groupName(rows[0]!), first: rows[0]!, rows, cost: sumCosts(rows),
+  key, label: accountName(rows[0]!), name: groupName(rows[0]!), first: rows[0]!, count: billCount(rows), cost: sumCosts(rows),
 })));
 const groupSize = 10;
 const groupPages = computed(() => Math.ceil(groups.value.length / groupSize));
@@ -36,9 +48,13 @@ async function turnPage(number: number) {
 
 <template>
   <div class="billing-results">
-    <Card class="table-card">
+    <Feedback :error="error" />
+    <p v-if="busy" class="hint" role="status">正在读取消费汇总…</p>
+    <p v-if="partial" class="hint" role="status">正在分批同步历史账单，以下仅统计已同步记录。可重新查询获取更新。</p>
+    <p v-else-if="result && !rows.length" class="empty">所选日期内没有消费记录。</p>
+    <Card v-if="rows.length" class="table-card">
       <header class="section-heading">
-        <h2>上游账户 <span class="tag">{{ accounts.length }} 个 · {{ count.format(filtered.length) }} 笔</span></h2>
+        <h2>上游账户 <span class="tag">{{ accounts.length }} 个 · {{ count.format(billCount(filtered)) }} 笔</span></h2>
         <div class="toolbar">
           <label class="field">请求模型
             <select v-model="model"><option value="">全部模型</option><option v-for="name in models" :key="name">{{ name }}</option></select>
@@ -47,7 +63,7 @@ async function turnPage(number: number) {
       </header>
       <div class="totals">
         <section v-for="amount in totals" :key="amount.label">
-          <div class="hint">{{ amount.label }}{{ statement.error ? '已读小计' : '扣费合计' }} · {{ count.format(amount.count) }} 笔</div>
+          <div class="hint">{{ amount.label }}{{ partial ? '已读小计' : '扣费合计' }} · {{ count.format(amount.count) }} 笔</div>
           <strong class="mono">{{ amount.cost }}</strong>
         </section>
       </div>
@@ -59,7 +75,7 @@ async function turnPage(number: number) {
           </div>
           <div class="metrics">
             <div v-for="amount in account.amounts" :key="amount.label">
-              <span class="hint">{{ amount.label }}{{ statement.error ? '已读小计' : '扣费' }}</span>
+              <span class="hint">{{ amount.label }}{{ partial ? '已读小计' : '扣费' }}</span>
               <b class="mono">{{ amount.cost }}</b>
             </div>
           </div>
@@ -86,8 +102,8 @@ async function turnPage(number: number) {
               <td class="small-break"><strong>{{ group.first.model || '未标注' }}</strong></td>
               <td class="wide-cell">{{ group.label }}<span class="subtext">{{ group.name }}</span></td>
               <td>{{ rate(group.first) }}</td>
-              <td class="mono">{{ group.cost }}<span class="subtext">{{ unitLabels[group.first.unit] }}{{ statement.error ? ' · 未读全' : '' }}</span></td>
-              <td>{{ count.format(group.rows.length) }}</td>
+              <td class="mono">{{ group.cost }}<span class="subtext">{{ unitLabels[group.first.unit] }}{{ partial ? ' · 未读全' : '' }}</span></td>
+              <td>{{ count.format(group.count) }}</td>
               <td><Button size="sm" variant="outline" as-child>
                 <RouterLink :to="{ name: 'billing', query: { start, end, record: group.first.id } }">看明细</RouterLink>
               </Button></td>

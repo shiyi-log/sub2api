@@ -14,11 +14,15 @@ func TestBillingQuery(t *testing.T) {
 	}
 	for _, raw := range []string{"start_date=2025-02-28", "start_date=2025-02-27&end_date=2025-02-26",
 		"start_date=2025-01-01&end_date=2025-02-01", "start_date=2025-02-29&end_date=2025-03-01",
-		"start_date=2025-03-01&end_date=2025-03-02", "page_size=501", "page=-1", "page=bad", "page=10001", "page_size=0"} {
+		"start_date=2025-03-01&end_date=2025-03-02", "page_size=501", "page=-1", "page=bad", "page=2147483648", "page_size=0"} {
 		query, _ := url.ParseQuery(raw)
 		if _, err := billingQuery(query, now); err == nil {
 			t.Errorf("接受了无效查询 %s", raw)
 		}
+	}
+	deep, err := billingQuery(url.Values{"page": {"10001"}, "page_size": {"20"}}, now)
+	if err != nil || deep.Page != 10001 {
+		t.Fatal("已归档月账单应支持超过 20 万条的分页")
 	}
 	query, _ := url.ParseQuery("start_date=2025-01-01&end_date=2025-01-31&page=2&page_size=25")
 	q, err = billingQuery(query, now)

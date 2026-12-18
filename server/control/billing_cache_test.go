@@ -1,56 +1,41 @@
 package control
 
 import (
+	"database/sql"
+	"net/url"
 	"testing"
 	"time"
 
 	"sub2api-manager/server/remote"
 )
 
-func TestSpliceBillingCacheHead(t *testing.T) {
-	created := time.Date(2026, 12, 17, 7, 0, 0, 0, remote.BillingZone)
-	oldRows := []remote.BillingItem{
-		{ID: "104", CreatedAt: created},
-		{ID: "103", CreatedAt: created.Add(-time.Second)},
-		{ID: "102", CreatedAt: created.Add(-2 * time.Second)},
-		{ID: "101", CreatedAt: created.Add(-3 * time.Second)},
+func TestBillingSnapshotScope(t *testing.T) {
+	store, err := NewStore(&sql.DB{}, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
 	}
-	old := billingCacheData{Generation: "old-generation", PageSize: 3, Total: 4, Items: billingItems(oldRows)}
-	fresh := remote.BillingPage{Page: 1, PageSize: 3, Total: 5, Items: []remote.BillingItem{
-		{ID: "105", CreatedAt: created.Add(time.Second)},
-		oldRows[0], oldRows[1],
-	}}
-	merged, ok := spliceBillingHead(old, fresh, "new-generation")
-	if !ok || merged.Parent != old.Generation || merged.Total != 5 || len(merged.Items) != 5 {
-		t.Fatalf("新增记录没有与历史账单拼接: %+v", merged)
+	p := localPanel{site: Site{ID: "a", BaseURL: "https://site.test"}, auth: remote.Auth{Token: "test-key"}, snapshotKey: store.billingSnapshotKey}
+	q := remote.BillingQuery{Start: time.Now(), End: time.Now().Add(time.Hour), Page: 2, PageSize: 20}
+	v := url.Values{"model": {"m"}}
+	a := billingAnchor{Total: 9, ID: 99, At: q.Start, Known: 2}
+	v.Set("snapshot", p.snapshot(q, v, a))
+	if got, err := p.anchor(q, v); err != nil || got.Total != a.Total || got.ID != a.ID {
+		t.Fatal(got, err)
 	}
-	for i, id := range []string{"105", "104", "103", "102", "101"} {
-		if merged.Items[i].Item.ID != id {
-			t.Fatalf("第 %d 条缓存记录是 %s，期望 %s", i, merged.Items[i].Item.ID, id)
+	for _, field := range []string{"record", "source", "model", "snapshot"} {
+		changed, _ := url.ParseQuery(v.Encode())
+		changed.Set(field, "other")
+		if _, err := p.anchor(q, changed); err == nil {
+			t.Fatal("错误接受了变化的筛选条件", field)
 		}
 	}
-	if _, ok := spliceBillingHead(old, remote.BillingPage{
-		PageSize: 3, Total: 5, Items: []remote.BillingItem{{ID: "105", CreatedAt: created.Add(time.Second)}, oldRows[0], {ID: "099", CreatedAt: created.Add(-4 * time.Second)}},
-	}, "misaligned"); ok {
-		t.Fatal("旧首页记录错位时仍复用了缓存尾部")
+	other := p
+	other.snapshotKey = []byte(p.auth.Token)
+	if _, err := other.anchor(q, v); err == nil {
+		t.Fatal("网关凭证不能作为管理台快照签名密钥")
 	}
-}
-
-func TestBillingCacheOrdering(t *testing.T) {
-	now := time.Now()
-	if !billingRowsOrdered([]remote.BillingItem{
-		{ID: "9", CreatedAt: now},
-		{ID: "8", CreatedAt: now},
-		{ID: "7", CreatedAt: now.Add(-time.Second)},
-	}) {
-		t.Fatal("合法的时间和编号降序被拒绝")
-	}
-	for _, rows := range [][]remote.BillingItem{
-		{{ID: "8", CreatedAt: now}, {ID: "9", CreatedAt: now}},
-		{{ID: "8", CreatedAt: now}, {ID: "7", CreatedAt: now.Add(time.Second)}},
-	} {
-		if billingRowsOrdered(rows) {
-			t.Fatal("顺序不一致的账单进入了缓存")
-		}
+	p.auth.Token = "changed"
+	if _, err := p.anchor(q, v); err == nil {
+		t.Fatal("重绑凭证后仍接受旧快照")
 	}
 }

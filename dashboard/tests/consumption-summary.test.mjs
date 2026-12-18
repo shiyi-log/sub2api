@@ -1,10 +1,10 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { totalsByUnit, sumCosts } from '../src/billing.ts';
-import { groupSamples, readStatement } from '../src/requestSamples.ts';
+import { readConsumption, totalsByUnit, sumCosts } from '../src/billing.ts';
+import { groupSamples } from '../src/requestSamples.ts';
 
 function entry(id, unit, cost, account_id = '7', rate_multiplier = 1) {
-  return { id, unit, cost, account_id, account_name: '同名', group_id: '5', rate_multiplier, model: 'sample' };
+  return { id, unit, cost, count: 1, account_id, account_name: '同名', group_id: '5', rate_multiplier, model: 'sample' };
 }
 
 test('消费汇总独立计算，精确区分余额、订阅及未知计费', () => {
@@ -22,16 +22,28 @@ test('消费汇总独立计算，精确区分余额、订阅及未知计费', ()
   assert.deepEqual(totalsByUnit([]),[]);
 });
 
-test('跨页重复记录只计一次，汇总与按分组核对的账单相等', async () => {
-  const pages = [['1','2'],['2','3'],['4']];
-  const statement = await readStatement(async page => ({
-    snapshot:'fixed',page,page_size:2,total:page === 1 ? 4 : 5,
-    items:pages[page-1].map(id=>entry(id,'balance','0.10', id==='3'?'8':'7')),
-  }),()=>{});
-  assert.equal(statement.error, undefined);
-  const result=totalsByUnit(statement.rows)[0];
-  assert.equal(result.count,4);
-  assert.equal(result.cost,'0.4');
-  const grouped=[...groupSamples(statement.rows).values()].map(rows=>({cost:sumCosts(rows)}));
+test('汇总只请求一次聚合接口，按实际笔数累加并保留部分同步标识', async () => {
+  const rows = [
+    { ...entry('1','balance','0.000000000000000001'), count: 22_999 },
+    { ...entry('2','balance','0.10','8'), count: 3 },
+  ];
+  const calls = [];
+  const summary = await readConsumption(async query => {
+    calls.push(Object.fromEntries(query));
+    return { total: 23_002, items: rows, syncing: true };
+  }, '2026-12-15', '2026-12-16', new AbortController().signal);
+  assert.deepEqual(calls,[{start_date:'2026-12-15',end_date:'2026-12-16',aggregate:'1'}]);
+  assert.equal(summary.syncing,true);
+  const result=totalsByUnit(summary.items)[0];
+  assert.equal(result.count,23_002);
+  assert.equal(result.cost,'0.100000000000000001');
+  const grouped=[...groupSamples(summary.items).values()].map(rows=>({cost:sumCosts(rows)}));
   assert.equal(sumCosts(grouped),result.cost);
+});
+
+test('汇总拒绝缺少笔数的旧明细页或笔数合计不一致的结果', async () => {
+  for (const count of [undefined,0,2]) {
+    const load = async () => ({total:1,items:[{...entry('1','balance','0.1'),count}]});
+    await assert.rejects(readConsumption(load,'2026-12-15','2026-12-16',new AbortController().signal), /笔数不一致/);
+  }
 });

@@ -6,7 +6,6 @@ import { type Account, type Group, type Site, localTime, tokens } from '../domai
 import { useWork } from '../workflow';
 import Feedback from '../components/Feedback.vue';
 import { Badge, Card, Input, VbenButton } from '@vben-core/shadcn-ui';
-import { loadBills } from '../loadBills';
 import BillComparison from '../components/BillComparison.vue';
 import ReportQuery from '../components/ReportQuery.vue';
 import AdminPage from '../components/AdminPage.vue';
@@ -383,8 +382,8 @@ watch(local, value => {
       <VbenButton class="gap-1.5" type="button" :disabled="!sites.length" @click="openQuote()"><Plus :size="17" /> 录入采购价</VbenButton>
       </template>
     </template>
-    <ReportQuery v-if="local" :load="loadBills" :initial-days="2" v-slot="{ statement, start, end }">
-      <BillComparison v-if="!statement.error" :rows="statement.rows" :start="start" :end="end" />
+    <ReportQuery v-if="local" :initial-days="2" v-slot="{ start, end }">
+      <BillComparison :start="start" :end="end" />
     </ReportQuery>
     <template v-else>
     <Feedback v-if="!dialog" :error="error" :notice="notice" />

@@ -194,4 +194,9 @@ test('分组目录保留 5 个以上的全部账户，近期无调用账户仍�
   assert.equal(indexed[0].accounts.length, 41);
   assert.equal(indexed[0].rankedAccounts.has('100'), true);
   assert.equal(indexed[0].rankedAccounts.has('140'), false);
+  const updated = scoreGroupDirectory(score([row(0,{account_id:'100',upstream_ratio:null}), row(1,{account_id:'141'})]),
+    [{...groups[0], accounts: [...accounts, {...accounts[0], id:'141'}]}]);
+  assert.equal(updated[0].accounts.length,42);
+  assert.equal(updated[0].rankedAccounts.has('100'),true);
+  assert.deepEqual([...updated[0].scoredAccounts],['141']);
 });

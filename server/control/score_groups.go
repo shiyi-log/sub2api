@@ -18,20 +18,22 @@ type scoreGroup struct {
 }
 
 type scoreAccount struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Platform string `json:"platform"`
-	Type     string `json:"type"`
-	Status   string `json:"status"`
+	Schedulable *bool  `json:"schedulable,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Platform    string `json:"platform"`
+	Type        string `json:"type"`
+	Status      string `json:"status"`
 }
 
 type scoreGroupAccount struct {
-	ID       int64   `json:"id"`
-	Name     string  `json:"name"`
-	Platform string  `json:"platform"`
-	Type     string  `json:"type"`
-	Status   string  `json:"status"`
-	GroupIDs []int64 `json:"group_ids"`
+	Schedulable *bool   `json:"schedulable"`
+	ID          int64   `json:"id"`
+	Name        string  `json:"name"`
+	Platform    string  `json:"platform"`
+	Type        string  `json:"type"`
+	Status      string  `json:"status"`
+	GroupIDs    []int64 `json:"group_ids"`
 }
 
 func (s *Server) localScoreGroups(w http.ResponseWriter, r *http.Request) {
@@ -98,9 +100,14 @@ func readScoreGroups(ctx context.Context, panel localPanel) ([]scoreGroup, error
 	for _, account := range accounts {
 		item := scoreAccount{
 			ID: strconv.FormatInt(account.ID, 10), Name: account.Name,
-			Platform: account.Platform, Type: account.Type, Status: account.Status,
+			Platform: account.Platform, Type: account.Type, Status: account.Status, Schedulable: account.Schedulable,
 		}
+		joined := make(map[int64]bool)
 		for _, groupID := range account.GroupIDs {
+			if joined[groupID] || !seen[groupID] {
+				continue
+			}
+			joined[groupID] = true
 			id := strconv.FormatInt(groupID, 10)
 			byGroup[id] = append(byGroup[id], item)
 		}

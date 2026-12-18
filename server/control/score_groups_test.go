@@ -53,8 +53,11 @@ func TestReadScoreGroupsIncludesEveryAccountAcrossPages(t *testing.T) {
 		t.Fatal(err)
 	}
 	groups, err := readScoreGroups(t.Context(), localPanel{client: client, auth: remote.Auth{Token: "test-groups-admin", AdminKey: true}})
-	if err != nil || len(groups) != 1 || len(groups[0].Accounts) != accountTotal {
-		t.Fatalf("分组账户目录不完整: groups=%d, accounts=%d, err=%v", len(groups), len(groups[0].Accounts), err)
+	if err != nil || len(groups) != 1 {
+		t.Fatalf("分组目录不完整: groups=%d, err=%v", len(groups), err)
+	}
+	if len(groups[0].Accounts) != accountTotal {
+		t.Fatalf("分组账户目录不完整: accounts=%d", len(groups[0].Accounts))
 	}
 	if groups[0].Accounts[0].ID != "1" || groups[0].Accounts[accountTotal-1].ID != strconv.Itoa(accountTotal) {
 		t.Fatalf("账户目录排序错误: first=%s last=%s", groups[0].Accounts[0].ID, groups[0].Accounts[accountTotal-1].ID)

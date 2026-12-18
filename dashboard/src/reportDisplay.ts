@@ -10,7 +10,7 @@ function displayName(name: string | undefined, id: string | undefined, fallback:
   if (!id) return label || `未标注${fallback}`;
   return label && label !== id ? `${label} (#${id})` : `${fallback} #${id}`;
 }
-export function accountName(row: SampleIdentity) {
+export function accountName(row: Pick<SampleIdentity, 'account_name' | 'account_id'>) {
   return displayName(row.account_name, row.account_id, '上游账户');
 }
 export function externalSiteName(row: SampleIdentity) {
