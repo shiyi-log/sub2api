@@ -11,14 +11,15 @@ import (
 const scoreHalfLife = 1
 
 type scorePolicy struct {
-	Model           string        `json:"model"`
-	Metric          string        `json:"metric"`
-	Target          float64       `json:"target"`
-	Price           float64       `json:"price"`
-	Speed           int           `json:"speed"`
-	AdjustLoad      bool          `json:"adjust_load"`
-	IntervalSeconds int           `json:"interval_seconds,omitempty"`
-	PriorityTiers   priorityTiers `json:"priority_tiers,omitempty"`
+	Model              string        `json:"model"`
+	Metric             string        `json:"metric"`
+	Target             float64       `json:"target"`
+	Price              float64       `json:"price"`
+	Speed              int           `json:"speed"`
+	AdjustLoad         bool          `json:"adjust_load"`
+	UseConcurrencyBase bool          `json:"use_concurrency_base,omitempty"`
+	IntervalSeconds    int           `json:"interval_seconds,omitempty"`
+	PriorityTiers      priorityTiers `json:"priority_tiers,omitempty"`
 }
 
 type priorityTier struct {
@@ -175,6 +176,18 @@ func schedulerLoad(a managedAccount) *int {
 	return &base
 }
 
+// 基准与当前负载分开保存，避免重新开启时把上轮动态结果当作新的容量。
+func (p scorePolicy) newTarget(a managedAccount) scheduleTarget {
+	t := schedulerTarget(a, p.resolvedPriorityTiers())
+	if p.UseConcurrencyBase {
+		t.BaseLoad = nil
+		if a.CanReadLoad && a.Concurrency != nil && *a.Concurrency > 0 {
+			t.BaseLoad = a.Concurrency
+		}
+	}
+	return t
+}
+
 func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget {
 	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
 	tiers := defaultPriorityTiers()
@@ -194,11 +207,27 @@ func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget
 	return t
 }
 
-// 0.7.0 没有保存步长，且把「自用」归入普通渠道。只迁移一次，保留原有写入快照和负载基准。
+// 只迁移旧版档位，保留原有写入快照和负载基准，供后续核对人工调整。
 func (t *scheduleTarget) upgradePriority(a managedAccount, tiersArg ...priorityTiers) {
-	if t.PriorityStep != 0 || a.ID <= 0 || t.ID != strconv.FormatInt(a.ID, 10) {
+	if a.ID <= 0 || t.ID != strconv.FormatInt(a.ID, 10) {
 		return
 	}
+	if t.PriorityStep != 0 {
+		// 0.7.1 的自用起点可能落入新版普通区间。已有步长的目标必须严格匹配原身份。
+		if t.MinPriority != 10000 || t.PriorityStep != 25 || t.FixedPriority != nil ||
+			schedulerPriorityProfile(a) != "self" || t.Identity != schedulerIdentity(a) {
+			return
+		}
+		tiers := defaultPriorityTiers()
+		if len(tiersArg) > 0 {
+			tiers = tiersArg[0]
+		}
+		if tiers.valid() {
+			t.MinPriority, t.PriorityStep = tiers.Self.Min, tiers.Self.Step
+		}
+		return
+	}
+	// 0.7.0 没有保存步长，且把「自用」归入普通渠道。
 	updated := schedulerTarget(a, tiersArg...)
 	if t.Identity != updated.Identity &&
 		!(schedulerPriorityProfile(a) == "self" && t.Identity == schedulerIdentityForProfile(a, "ordinary")) {
@@ -242,6 +271,7 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 	case !p.AdjustLoad || loadValue(target.BaseLoad) <= 0:
 		d.Reason = "缺少负载因子基准，请关闭后重新预览"
 	case a.Priority != target.Priority || loadValue(a.LoadFactor) != loadValue(target.Load) ||
+		(p.UseConcurrencyBase && loadValue(a.Concurrency) != *target.BaseLoad) ||
 		(loadValue(target.Load) <= 0 && *currentLoad != *target.BaseLoad):
 		d.Reason = "已手动调整，请重新预览"
 	case d.Score == nil:

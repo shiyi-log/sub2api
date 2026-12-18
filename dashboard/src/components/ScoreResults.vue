@@ -111,7 +111,7 @@ function label(row: LiveSample) {
       <div v-if="visible.length || visiblePending.length" class="table-scroll">
         <table class="data-table">
           <thead><tr>
-            <th>模型 / 上游账户</th><th v-if="scope === 'group'">分组 / 计费</th>
+            <th>模型 / 外部网站 / 分组</th><th v-if="scope === 'group'">计费</th>
             <th>综合分</th><th>速度分</th><th>价格分</th>
             <th>中位耗时 / P95</th><th>上游相对价</th><th>有效 / 总样本</th><th>最新调用（北京时间）</th>
           </tr></thead>
@@ -120,10 +120,10 @@ function label(row: LiveSample) {
               <td class="wide-cell">
                 <strong>{{ group.first.model }}</strong>
                 <span class="subtext source-name">{{ externalSiteName(group.first) }}</span>
-                <span class="subtext group-name">{{ groupName(group.first) }}</span>
+                <span class="subtext group-name">{{ label(group.first) }}</span>
               </td>
-              <td v-if="scope === 'group'" class="small-break">{{ label(group.first) }}
-                <span class="subtext">{{ unitLabels[group.first.unit] }}
+              <td v-if="scope === 'group'" class="small-break">
+                <span>{{ unitLabels[group.first.unit] }}
                   <template v-if="directory && group.first.group_id && !coverage?.configured.has(group.first.group_id)"> · 不在当前目录</template>
                 </span>
               </td>
@@ -154,8 +154,10 @@ function label(row: LiveSample) {
               </td>
             </tr>
             <tr v-for="group in visiblePending" :key="'pending-' + group.id">
-              <td>—</td>
-              <td class="small-break">{{ groupName({ group_id: group.id, group_name: group.name }) }}
+              <td class="wide-cell">—
+                <span class="subtext group-name">{{ groupName({ group_id: group.id, group_name: group.name }) }}</span>
+              </td>
+              <td class="small-break">
                 <span class="subtext">{{ group.platform }}<template v-if="group.status === 'inactive' || group.status === 'disabled'"> · 已停用</template></span>
               </td>
               <td class="nonwrap"><span class="tag">待评分</span></td>
