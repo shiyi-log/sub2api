@@ -17,7 +17,7 @@ import (
 func (s *Server) RunWorker(ctx context.Context) {
 	// 首次测速前先同步远端的密钥状态。此后两个周期独立运行，慢目录不会推迟整轮测速。
 	var workers sync.WaitGroup
-	workers.Go(func() { runPeriodic(ctx, 5*time.Second, s.runScoreScheduler) })
+	workers.Go(func() { s.runScoreWorker(ctx) })
 	s.runPoll(ctx)
 	workers.Go(func() { runPeriodic(ctx, credentialCheckInterval, s.runPoll) })
 	s.runScheduledProbes(ctx)

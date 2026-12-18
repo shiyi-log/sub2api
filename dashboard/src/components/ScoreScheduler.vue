@@ -11,7 +11,7 @@ import PanelDialog from './PanelDialog.vue';
 
 type PriorityTier = { min: number; step: number };
 type PriorityTiers = { overnight: PriorityTier; long_term: PriorityTier; ordinary: PriorityTier; self: PriorityTier };
-type Policy = { model: string; metric: Metric; target: number; price: number; speed: number; adjust_load: boolean; interval_seconds: number; priority_tiers: PriorityTiers };
+type Policy = { model: string; metric: Metric; target: number; price: number; speed: number; adjust_load: boolean; interval_seconds: number; priority_tiers: PriorityTiers; use_concurrency_base?: boolean };
 type Decision = {
   id: string; samples: number; score?: number; before: number; priority: number;
   load?: number | null; next_load?: number | null; reason: string; probe_valid_until?: string;
@@ -30,7 +30,16 @@ const props = defineProps<{ rows: LiveSample[]; showHistory?: boolean; policy: O
 const emit = defineEmits<{ stateChange: [state: State | undefined] }>();
 const endpoint = '/local/score-scheduler';
 const defaultPriorityTiers = (): PriorityTiers => ({ overnight: { min: 0, step: 25 }, long_term: { min: 500, step: 25 }, ordinary: { min: 1000, step: 500 }, self: { min: 11000, step: 25 } });
-const draft = reactive({ interval_seconds: props.policy.interval_seconds ?? 60, priority_tiers: props.policy.priority_tiers ?? defaultPriorityTiers() });
+function draftFrom(rule: Partial<Policy>) {
+  const tiers = defaultPriorityTiers();
+  for (const key of Object.keys(tiers) as (keyof PriorityTiers)[]) {
+    const saved = rule.priority_tiers?.[key];
+    if (saved && saved.step > 0) tiers[key] = { ...saved };
+  }
+  return { interval_seconds: displayInterval(rule.interval_seconds), priority_tiers: tiers, use_concurrency_base: rule.use_concurrency_base ?? false };
+}
+const draft = reactive(draftFrom(props.policy));
+const edited = shallowRef(false);
 const { busy, error, run } = useWork();
 const state = shallowRef<State>();
 const preview = shallowRef<Preview>();
@@ -59,18 +68,23 @@ const options = computed(() => {
 let timer: number | undefined;
 let seq = 0;
 
+function applyState(data: State) {
+  state.value = data;
+  // 定时刷新只更新运行状态，保留用户正在编辑的草稿。
+  if (data.enabled) edited.value = false;
+  if (!edited.value) Object.assign(draft, draftFrom(data.policy.model ? data.policy : props.policy));
+  emit('stateChange', data);
+}
 async function load() {
   const request = ++seq;
   const data = await api<State>(endpoint);
-  if (request === seq) {
-    state.value = data;
-    emit('stateChange', data);
-  }
+  if (request === seq) applyState(data);
 }
 function describe(rule: Policy) {
   return [rule.model, rule.metric === 'first_token_ms' ? '首 Token' : '总耗时',
     rule.target + ' 秒', rule.price + '× 标准价', '速度 ' + rule.speed + '%', '价格 ' + (100 - rule.speed) + '%',
-    rule.adjust_load ? '优先级和负载因子' : '仅优先级', '每 ' + displayInterval(rule.interval_seconds) + ' 秒'].join(' · ');
+    rule.adjust_load ? (rule.use_concurrency_base ? '优先级和负载因子（以并发上限为基准）' : '优先级和负载因子（优先以原负载为基准）') : '仅优先级',
+    '每 ' + displayInterval(rule.interval_seconds) + ' 秒'].join(' · ');
 }
 function displayInterval(value?: number) {
   return value && value >= 5 ? value : 60;
@@ -87,12 +101,18 @@ function close() {
 function showPreview() {
   return run(async () => {
     if (!model.value) throw new Error('当前没有可用于联动的模型记录。');
+    if (!Number.isInteger(draft.interval_seconds) || draft.interval_seconds < 5 || draft.interval_seconds > 300) {
+      throw new Error('检查间隔须为 5 至 300 秒之间的整数。');
+    }
+    if (Object.values(draft.priority_tiers).some(t => !Number.isInteger(t.min) || t.min < 0 || !Number.isInteger(t.step) || t.step < 1)) {
+      throw new Error('请填写全部优先级区间，起点须为非负整数，步长须为正整数。');
+    }
     selected.value = [];
     const plan = await api<Preview>(endpoint + '/preview', 'POST', {
-      ...props.policy, model: model.value, adjust_load: true,
-      interval_seconds: draft.interval_seconds, priority_tiers: draft.priority_tiers,
+      ...props.policy, ...draft, model: model.value, adjust_load: true,
     });
     if (!plan.after.policy.adjust_load) throw new Error('预览未包含负载因子，请更新管理服务后重试。');
+    if (!!plan.after.policy.use_concurrency_base !== draft.use_concurrency_base) throw new Error('预览中的负载基准与所选设置不符，请刷新后重试。');
     preview.value = plan;
   });
 }
@@ -100,11 +120,12 @@ function save(enable: boolean) {
   return run(async () => {
     const revision = enable ? preview.value?.after.revision : state.value?.revision;
     ++seq;
-    state.value = await api<State>(endpoint, 'PUT', {
+    const saved = await api<State>(endpoint, 'PUT', {
       enabled: enable, revision,
       ...(enable ? { preview_id: preview.value?.id, account_ids: selected.value } : {}),
     });
-    emit('stateChange', state.value);
+    edited.value = false;
+    applyState(saved);
     close();
   });
 }
@@ -136,7 +157,8 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <Button v-if="!enabled" variant="outline" size="sm" :disabled="busy || !state || !model" @click="showPreview">预览调度</Button>
       <Button v-else variant="outline" size="sm" :disabled="busy" @click="run(load)">刷新状态</Button>
     </div>
-    <div v-if="!enabled" class="priority-config">
+    <div v-if="state && !enabled" class="priority-config" @input="edited = true">
+      <label class="checkrow"><input v-model="draft.use_concurrency_base" type="checkbox" />以并发上限为负载基准</label>
       <label>实时间隔（秒）<input v-model.number="draft.interval_seconds" type="number" min="5" max="300" step="1" /></label>
       <label>过夜车起点<input v-model.number="draft.priority_tiers.overnight.min" type="number" min="0" /></label>
       <label>过夜车步长<input v-model.number="draft.priority_tiers.overnight.step" type="number" min="1" /></label>
@@ -185,7 +207,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
         <ul class="bands"><li>过夜车 {{ preview.after.policy.priority_tiers.overnight.min }} 起，每档 {{ preview.after.policy.priority_tiers.overnight.step }}</li><li>长效车 {{ preview.after.policy.priority_tiers.long_term.min }} 起，每档 {{ preview.after.policy.priority_tiers.long_term.step }}</li><li>普通 {{ preview.after.policy.priority_tiers.ordinary.min }} 起，每档 {{ preview.after.policy.priority_tiers.ordinary.step }}</li><li>自用 {{ preview.after.policy.priority_tiers.self.min }} 起，每档 {{ preview.after.policy.priority_tiers.self.step }}</li></ul>
       </details>
       <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。同一账户和模型近 1 小时没有账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。优先级区间和刷新间隔按 API 请求中的配置实时生效。同档内仍按最新得分计算负载因子，两项都不变时跳过写入。</p>
-      <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。基准值取已设置的负载因子，受限管理接口省略该字段时使用已核对的并发数。调度不改变并发上限。</p>
+      <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。{{ preview.after.policy.use_concurrency_base ? '使用已核对的并发上限作为基准，当前负载因子用于核对人工调整。' : '优先使用已设置的负载因子，缺失时使用已核对的并发数。' }}调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
           <thead><tr><th>参与账户</th><th>有效样本</th><th>综合分</th><th>优先级</th><th>负载因子</th><th>状态</th></tr></thead>
@@ -215,6 +237,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
 .schedule-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
 .priority-config { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 12px; margin-top: 12px; }
 .priority-config label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.priority-config .checkrow { flex-direction: row; gap: 7px; grid-column: 1 / -1; }
 .priority-config input { min-width: 0; }
 h2 { font-size: 16px; font-weight: 650; }
 .history { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 8px; font-size: 13px; line-height: 2; }

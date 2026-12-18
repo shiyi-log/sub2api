@@ -54,6 +54,10 @@ func (s *Server) schedulerStatus(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, state)
 }
 
+func (p scorePolicy) needsAccountDetail(a managedAccount) bool {
+	return a.LoadFactor == nil || a.PriorityMissing || (p.UseConcurrencyBase && a.Concurrency == nil)
+}
+
 func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	var p scorePolicy
 	if err := decode(r, &p); err != nil {
@@ -117,7 +121,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a := account.public()
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
-		if (a.LoadFactor == nil || a.PriorityMissing) && a.Status == "active" && a.Schedulable {
+		if p.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
@@ -125,7 +129,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 				a = detail.public()
 			}
 		}
-		target := schedulerTarget(a, p.PriorityTiers)
+		target := p.newTarget(a)
 		state.Targets = append(state.Targets, target)
 		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
 	}
@@ -235,16 +239,45 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, saved)
 }
 
-func (s *Server) runScoreScheduler(parent context.Context) {
+const scorePollInterval = 5 * time.Second
+
+// 最多每五秒检查一次配置变更。临近下轮时按剩余时间唤醒，慢轮次结束后也不并发补跑。
+func (s *Server) runScoreWorker(ctx context.Context) {
+	timer := time.NewTimer(scorePollInterval)
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			next := s.runScoreScheduler(ctx)
+			timer.Reset(scoreWakeDelay(time.Now(), next))
+		}
+	}
+}
+
+func scoreWakeDelay(now, next time.Time) time.Duration {
+	if next.IsZero() {
+		return scorePollInterval
+	}
+	if !next.After(now) {
+		return time.Second
+	}
+	return min(scorePollInterval, next.Sub(now))
+}
+
+func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
 	defer cancel()
 	_, initial, err := s.scoreState(ctx)
 	if err != nil || !initial.Enabled {
-		return
+		return time.Time{}
 	}
-	// 在读取远端账单和账户列表前按保存的间隔限流，避免 worker 的唤醒周期造成额外远端请求。
-	if initial.Checked != nil && time.Since(*initial.Checked) < time.Duration(initial.Policy.resolvedIntervalSeconds())*time.Second {
-		return
+	// 以读取账单前的时刻为周期起点，远端读取耗时计入本轮。
+	started := time.Now().UTC()
+	interval := time.Duration(initial.Policy.resolvedIntervalSeconds()) * time.Second
+	if initial.Checked != nil && started.Before(initial.Checked.Add(interval)) {
+		return initial.Checked.Add(interval)
 	}
 	// 拉取用量期间不持锁。关闭开关或切换规则会使这一轮采样失效。
 	page, readErr := s.recentScores(ctx)
@@ -256,7 +289,12 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
 			if accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page"); accountsErr == nil {
 				if excluded, excludedErr := s.scoreExclusions(ctx, panel.site.ID); excludedErr == nil {
-					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, samples, initial.Policy.resolvedPriorityTiers())
+					// 只为新加入且列表信息不足的目标读取详情，已有目标继续使用原写入快照。
+					detailCtx, done := context.WithTimeout(ctx, 3*time.Second)
+					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, initial.Policy, func(id string) (nativeAccount, error) {
+						return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
+					})
+					done()
 					_ = s.store.WithLock(ctx, schedulerKind, func() error {
 						rec, state, err := s.scoreState(ctx)
 						if err != nil || !state.Enabled || state.Revision != initial.Revision {
@@ -274,7 +312,6 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 		}
 	}
 	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
-	var cycle time.Time
 	for offset := range initial.Targets {
 		i := (initial.Next + offset) % len(initial.Targets)
 		stop := false
@@ -285,15 +322,13 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 				return err
 			}
 			if offset == 0 {
-				if state.Checked != nil && page.ReadAt.Sub(*state.Checked) < time.Duration(state.Policy.resolvedIntervalSeconds())*time.Second && readErr == nil {
+				if state.Checked != nil && started.Before(state.Checked.Add(interval)) {
 					stop = true
 					return nil
 				}
-				now := time.Now().UTC()
-				cycle = now
-				state.Checked = &now
+				state.Checked = &started
 				state.Decisions = nil
-			} else if state.Checked == nil || !state.Checked.Equal(cycle) {
+			} else if state.Checked == nil || !state.Checked.Equal(started) {
 				stop = true
 				return nil
 			}
@@ -318,7 +353,7 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 					}
 					target := &state.Targets[i]
 					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
-					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], *state.Checked)
+					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], time.Now().UTC())
 					cancel()
 					state.Decisions = append(state.Decisions, result)
 					state.Next = (i + 1) % len(state.Targets)
@@ -338,13 +373,11 @@ func (s *Server) runScoreScheduler(parent context.Context) {
 	if err != nil && parent.Err() == nil {
 		slog.Warn("评分调度检查未完成", "code", asIssue(err).Code)
 	}
+	return started.Add(interval)
 }
 
-func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, samples map[string][]scoreSample, tiersArg ...priorityTiers) []scheduleTarget {
-	tiers := defaultPriorityTiers()
-	if len(tiersArg) > 0 {
-		tiers = tiersArg[0]
-	}
+func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, policy scorePolicy, detail func(string) (nativeAccount, error)) []scheduleTarget {
+	tiers := policy.resolvedPriorityTiers()
 	groups := map[string]bool{}
 	seen := map[string]bool{}
 	byID := make(map[string]nativeAccount, len(accounts))
@@ -378,7 +411,22 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 			continue
 		}
 		a := account.public()
-		targets = append(targets, schedulerTarget(a, tiers))
+		if policy.needsAccountDetail(a) {
+			full, err := detail(id)
+			if err != nil || full.ID != account.ID || full.Status != "active" || !full.Schedulable {
+				continue
+			}
+			current := full.public()
+			if schedulerIdentity(current) != schedulerIdentity(a) {
+				continue
+			}
+			a = current
+		}
+		target := policy.newTarget(a)
+		if a.PriorityMissing || target.BaseLoad == nil {
+			continue
+		}
+		targets = append(targets, target)
 		seen[id] = true
 	}
 	slices.SortFunc(targets, func(a, b scheduleTarget) int { return strings.Compare(a.ID, b.ID) })

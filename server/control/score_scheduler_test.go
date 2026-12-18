@@ -18,6 +18,25 @@ import (
 	"sub2api-manager/server/remote"
 )
 
+func TestScoreWakeDelay(t *testing.T) {
+	start := time.Now()
+	for _, tc := range []struct {
+		elapsed, interval, want time.Duration
+	}{
+		{350 * time.Millisecond, 5 * time.Second, 4650 * time.Millisecond},
+		{5 * time.Second, 7 * time.Second, 2 * time.Second},
+		{time.Second, time.Minute, scorePollInterval},
+		{6 * time.Second, 5 * time.Second, time.Second},
+	} {
+		if got := scoreWakeDelay(start.Add(tc.elapsed), start.Add(tc.interval)); got != tc.want {
+			t.Fatalf("已耗时 %v，间隔 %v，实际等待 %v，期望 %v", tc.elapsed, tc.interval, got, tc.want)
+		}
+	}
+	if scoreWakeDelay(start, time.Time{}) != scorePollInterval {
+		t.Fatal("未启用时应只轮询配置")
+	}
+}
+
 func TestNonStreamingScoreTiming(t *testing.T) {
 	ms, price, stream := int64(500), 0.4, false
 	bill := remote.BillingItem{DurationMS: &ms, UpstreamRatio: &price, Stream: &stream}
@@ -115,7 +134,7 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 		{ID: "7", GroupIDs: []string{"2"}, Priority: 0, MinPriority: 1000, FixedPriority: &overnightPriority, Load: &load, BaseLoad: &load, Identity: schedulerIdentity(accounts[0].public())},
 		{ID: "8", GroupIDs: []string{"2"}, Priority: 50, MinPriority: 1000, Load: &load, BaseLoad: &load, Identity: schedulerIdentityForProfile(accounts[1].public(), "ordinary")},
 	}
-	got := expandSchedulerTargets(targets, accounts, nil, nil)
+	got := expandSchedulerTargets(targets, accounts, nil, scorePolicy{}, nil)
 	if len(got) != 2 || got[0].MinPriority != 0 || got[0].PriorityStep != 25 || got[0].FixedPriority != nil ||
 		got[1].MinPriority != 11000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
 		got[1].Identity != schedulerIdentity(accounts[1].public()) {
@@ -143,7 +162,7 @@ func TestPriorityUpgradePreservesManualChangesAndIdentity(t *testing.T) {
 			}
 			renamed := account
 			renamed.Name = "自用"
-			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, nil, nil)[0]
+			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, nil, scorePolicy{}, nil)[0]
 			got.upgradePriority(renamed.public())
 			if d := p.decide(got, renamed.public(), nil, time.Now()); d.Reason != "账户或分组已变化" || got.Identity != original.Identity {
 				t.Fatalf("身份迁移不应接受后续跨区间改名 %+v", got)
@@ -310,6 +329,52 @@ func TestScoreLoadBaseline(t *testing.T) {
 	}
 }
 
+func TestExpandSchedulerConcurrencyBase(t *testing.T) {
+	p := scorePolicy{AdjustLoad: true, UseConcurrencyBase: true}
+	anchor := scheduleTarget{ID: "1", GroupIDs: []string{"7"}}
+	priority, capacity := 900, 1000
+	item := nativeAccount{ID: 2, Name: "长效车", GroupIDs: []int64{7}, Status: "active", Schedulable: true, Priority: &priority, Concurrency: &capacity}
+	detail := item
+	detail.LoadFactor = json.RawMessage("670")
+	var calls int
+	fetch := func(id string) (nativeAccount, error) {
+		calls++
+		return detail, nil
+	}
+	expand := func(targets []scheduleTarget) []scheduleTarget {
+		return expandSchedulerTargets(targets, []nativeAccount{item}, nil, p, fetch)
+	}
+	got := expand(expand([]scheduleTarget{anchor}))
+	if calls != 1 || len(got) != 2 || loadValue(got[1].Load) != 670 || loadValue(got[1].BaseLoad) != 1000 {
+		t.Fatalf("首次加入时应核实详情，后续保留负载快照 %+v", got)
+	}
+	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "没有同时具备有效耗时和价格的账单" {
+		t.Fatalf("详情负载不应被误判为手动调整 %+v", d)
+	}
+	detail.LoadFactor = json.RawMessage("800")
+	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "已手动调整，请重新预览" {
+		t.Fatal("人工调整负载后仍继续写入")
+	}
+	detail.LoadFactor = json.RawMessage("670")
+	changed := 999
+	detail.Concurrency = &changed
+	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "已手动调整，请重新预览" {
+		t.Fatal("并发基准发生变化后仍继续写入")
+	}
+	detail.Concurrency = nil
+	if !p.needsAccountDetail(detail.public()) {
+		t.Fatal("列表返回显式负载却缺少并发上限时，需先核对详情")
+	}
+	if len(expand([]scheduleTarget{anchor})) != 1 {
+		t.Fatal("并发不可核实时不应加入")
+	}
+	detail.Concurrency = &capacity
+	detail.GroupIDs = []int64{8}
+	if len(expand([]scheduleTarget{anchor})) != 1 {
+		t.Fatal("详情分组变化时不应加入")
+	}
+}
+
 func TestScoreSchedulerSwitch(t *testing.T) {
 	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -383,6 +448,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"items": accounts, "total": len(accounts)}
 		case "GET /api/v1/admin/accounts/7":
+			a["concurrency"] = 1000
 			if omitPriority.Load() && priority.Load() == 0 {
 				delete(a, "priority")
 			}
@@ -467,6 +533,18 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	input := map[string]any{"enabled": true, "preview_id": preview.ID, "account_ids": []string{"8"}, "revision": state.Revision}
 	call("PUT", "", input, 400, nil)
 	input["account_ids"] = []string{"7"}
+	// 确认按并发数重建基准时，仍需保存详情返回的当前负载。
+	byCapacity := p
+	byCapacity.UseConcurrencyBase = true
+	byCapacity.IntervalSeconds = 5
+	var capacityPreview adminPreviewData
+	call("POST", "/preview", byCapacity, 200, &capacityPreview)
+	var capacityPlan scheduleState
+	if json.Unmarshal(capacityPreview.After, &capacityPlan) != nil || len(capacityPlan.Targets) != 1 ||
+		loadValue(capacityPlan.Targets[0].BaseLoad) != 1000 || loadValue(capacityPlan.Targets[0].Load) != 100 ||
+		loadValue(capacityPlan.Decisions[0].NextLoad) != 1180 || capacityPlan.Policy.IntervalSeconds != 5 {
+		t.Fatal("并发基准预览未使用详情中的并发上限")
+	}
 	// 升级前预览的优先级由旧公式计算，不能确认成新版档位。
 	plan.Decisions[0].Priority = 33
 	old, err := s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
@@ -516,9 +594,15 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	call("PUT", "", input, 409, nil)
 	s = New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	s.SetLocalBillingURL(fixture.URL)
-	s.runScoreScheduler(ctx)
-	s.runScoreScheduler(ctx)
+	next := s.runScoreScheduler(ctx)
+	readsAfterFirst := reads.Load()
+	if retry := s.runScoreScheduler(ctx); !retry.Equal(next) || reads.Load() != readsAfterFirst {
+		t.Fatal("未到检查时间不能重新读取远端账单或推迟下轮")
+	}
 	call("GET", "", nil, 200, &state)
+	if state.Checked == nil || !state.Checked.Add(time.Minute).Equal(next) {
+		t.Fatal("应从检查开始时间计算默认周期")
+	}
 	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil ||
 		state.Targets[0].Priority != 4000 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
 		t.Fatalf("检查结果不符 %+v", state)
