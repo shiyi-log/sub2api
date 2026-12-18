@@ -111,19 +111,40 @@ export function scoreRoutes(items: LiveSample[], metric: Metric, targetSeconds: 
   return sortGroups(groups);
 }
 
-// 根据筛选后的全部排名项统计覆盖情况，目录只补齐缺席分组，不生成调用或分数。
-export function groupCoverage(routes: ReturnType<typeof scoreRoutes>, directory?: ScoreGroup[]) {
-  const configured = new Map(directory?.map(group => [group.id, group]));
-  const seen = new Set<string>();
+// 目录决定账户总数。按分组分别补齐每个成员，按账户只补一行；真实账单保留原有模型和计费维度。
+export function rankingAccounts(routes: ReturnType<typeof scoreRoutes>, directory: ScoreGroup[], scope: 'group' | 'account') {
+  const covered = new Set<string>();
   const scored = new Set<string>();
+  const keyOf = (group: string, account: string) => scope === 'group' ? JSON.stringify([group, account]) : account;
   for (const { first, stats } of routes) {
-    const key = first.group_id || (first.group_name && `name:${first.group_name}`);
-    if (!key) continue;
-    seen.add(key);
+    if (!first.account_id) continue;
+    const key = keyOf(first.group_id, first.account_id);
+    covered.add(key);
     if (stats.score !== null) scored.add(key);
   }
-  const pending = [...configured.values()].filter(group => !seen.has(group.id));
-  return { configured, pending, scored: scored.size, total: seen.size + pending.length };
+
+  const accounts = new Set<string>();
+  const ready = new Set<string>();
+  const matched = new Set<string>();
+  const pending = new Map<string, { key: string; account: ScoreGroupAccount; groups: ScoreGroup[] }>();
+  for (const group of directory) {
+    for (const account of group.accounts ?? []) {
+      const key = keyOf(group.id, account.id);
+      accounts.add(account.id);
+      if (scored.has(key)) ready.add(account.id);
+      if (covered.has(key)) {
+        matched.add(account.id);
+        continue;
+      }
+      const entry = pending.get(key);
+      if (entry) entry.groups.push(group);
+      else pending.set(key, { key, account, groups: [group] });
+    }
+  }
+  return {
+    total: accounts.size, scored: ready.size, missing: accounts.size - matched.size,
+    incomplete: matched.size - ready.size, pending: [...pending.values()],
+  };
 }
 
 // 保留每个已配置分组，同时按模型、账户和计费方式显示独立排名项。
