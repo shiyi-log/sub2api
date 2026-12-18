@@ -8,11 +8,58 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 
 	"sub2api-manager/server/remote"
 )
+
+func TestReadScoreGroupsIncludesEveryAccountAcrossPages(t *testing.T) {
+	const accountTotal = 125
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.Header.Get("X-API-Key") != "test-groups-admin" {
+			t.Errorf("意外账户目录请求 %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		query := r.URL.Query()
+		switch r.URL.Path {
+		case subGroupsPath:
+			if query.Get("page") != "1" || query.Get("page_size") != "100" {
+				t.Errorf("分组目录分页参数错误: %s", query.Encode())
+			}
+			reply(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"page": 1, "page_size": 100, "total": 1, "items": []any{map[string]any{"id": 9, "name": "OpenAI", "platform": "openai", "status": "active"}}}})
+		case subAccountsPath:
+			page, _ := strconv.Atoi(query.Get("page"))
+			if query.Get("page_size") != "100" || query.Get("sort_by") != "id" {
+				t.Errorf("账户目录查询参数错误: %s", query.Encode())
+			}
+			start := (page - 1) * 100
+			end := min(start+100, accountTotal)
+			items := make([]any, 0, end-start)
+			for id := start + 1; id <= end; id++ {
+				items = append(items, map[string]any{"id": id, "name": "账户 " + strconv.Itoa(id), "platform": "openai", "type": "oauth", "status": "active", "group_ids": []int{9}})
+			}
+			reply(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{"page": page, "page_size": 100, "total": accountTotal, "items": items}})
+		default:
+			t.Errorf("意外路径 %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer target.Close()
+	client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: target.URL, LocalOnly: true, AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := readScoreGroups(t.Context(), localPanel{client: client, auth: remote.Auth{Token: "test-groups-admin", AdminKey: true}})
+	if err != nil || len(groups) != 1 || len(groups[0].Accounts) != accountTotal {
+		t.Fatalf("分组账户目录不完整: groups=%d, accounts=%d, err=%v", len(groups), len(groups[0].Accounts), err)
+	}
+	if groups[0].Accounts[0].ID != "1" || groups[0].Accounts[accountTotal-1].ID != strconv.Itoa(accountTotal) {
+		t.Fatalf("账户目录排序错误: first=%s last=%s", groups[0].Accounts[0].ID, groups[0].Accounts[accountTotal-1].ID)
+	}
+}
 
 func TestLocalScoreGroups(t *testing.T) {
 	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
@@ -46,6 +93,10 @@ func TestLocalScoreGroups(t *testing.T) {
 	const admin = "test-groups-admin"
 	t.Run("单页正好一百个分组", func(t *testing.T) {
 		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == subAccountsPath {
+				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"page": 1, "page_size": 100, "total": 0, "items": []any{}}})
+				return
+			}
 			if r.URL.Query().Get("page") != "1" {
 				t.Error("整页完整时不应请求下一页")
 				w.WriteHeader(400)
@@ -84,7 +135,22 @@ func TestLocalScoreGroups(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
-				if r.Method != "GET" || r.URL.Path != subGroupsPath || q.Get("status") != "" || q.Get("platform") != "" ||
+				if r.Method != "GET" {
+					t.Error("目录请求应仅为 GET")
+					w.WriteHeader(400)
+					return
+				}
+				if r.URL.Path == subAccountsPath {
+					if q.Get("page_size") != "100" || q.Get("sort_by") != "id" || r.Header.Get("X-API-Key") != admin {
+						t.Error("账户目录请求超出预期范围或缺少管理授权")
+						w.WriteHeader(400)
+						return
+					}
+					accounts := []any{map[string]any{"id": 41, "name": "账户一", "platform": "openai", "type": "oauth", "status": "active", "group_ids": []int{1}}}
+					reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"page": 1, "page_size": 100, "total": len(accounts), "items": accounts}})
+					return
+				}
+				if r.URL.Path != subGroupsPath || q.Get("status") != "" || q.Get("platform") != "" ||
 					q.Get("page_size") != "100" || q.Get("sort_by") != "id" || r.Header.Get("X-API-Key") != admin {
 					t.Error("目录请求超出预期范围或缺少管理授权")
 					w.WriteHeader(400)
@@ -128,7 +194,8 @@ func TestLocalScoreGroups(t *testing.T) {
 					if len(got) != 0 {
 						t.Fatal(got)
 					}
-				} else if len(got) != 2 || got[0].ID != "1" || got[1].ID != "9007199254740993" || got[1].Status != "disabled" || got[1].Name != "同名" || got[1].Platform != "other" {
+				} else if len(got) != 2 || got[0].ID != "1" || got[1].ID != "9007199254740993" || got[1].Status != "disabled" || got[1].Name != "同名" || got[1].Platform != "other" ||
+					len(got[0].Accounts) != 1 || got[0].Accounts[0].ID != "41" || got[0].Accounts[0].Status != "active" || len(got[1].Accounts) != 0 {
 					t.Fatal(got)
 				}
 			}

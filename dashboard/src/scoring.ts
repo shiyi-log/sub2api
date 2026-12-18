@@ -35,7 +35,9 @@ export type LiveSample = RequestSample & {
   probe_valid_until?: string;
 };
 export type LivePage = { items: LiveSample[]; read_at: string; truncated: boolean };
-export type ScoreGroup = { id: string; name: string; status: string; platform: string };
+export type ScoreGroupAccount = { id: string; name: string; platform: string; type: string; status: string };
+export type ScoreGroup = { id: string; name: string; status: string; platform: string; accounts: ScoreGroupAccount[] };
+export type ScoreGroupSummary = ScoreGroup & { items: number; scored: number; rankedAccounts: Set<string> };
 export const sampleLimit = 20;
 export const halfLife = 1;
 export const windowMs = 3_600_000;
@@ -122,4 +124,34 @@ export function groupCoverage(routes: ReturnType<typeof scoreRoutes>, directory?
   }
   const pending = [...configured.values()].filter(group => !seen.has(group.id));
   return { configured, pending, scored: scored.size, total: seen.size + pending.length };
+}
+
+// 保留每个已配置分组，同时按模型、账户和计费方式显示独立排名项。
+export function scoreGroupDirectory(routes: ReturnType<typeof scoreRoutes>, directory?: ScoreGroup[]): ScoreGroupSummary[] {
+  const groups = new Map<string, ScoreGroupSummary>();
+  for (const group of directory ?? []) {
+    groups.set(group.id, { ...group, items: 0, scored: 0, rankedAccounts: new Set() });
+  }
+  for (const route of routes) {
+    const id = route.first.group_id || (route.first.group_name ? `name:${route.first.group_name}` : '');
+    if (!id) continue;
+    let group = groups.get(id);
+    if (!group) {
+      group = {
+        id,
+        name: route.first.group_name || `分组 #${id}`,
+        status: 'unknown',
+        platform: '',
+        accounts: [],
+        items: 0,
+        scored: 0,
+        rankedAccounts: new Set(),
+      };
+      groups.set(id, group);
+    }
+    group.items++;
+    group.rankedAccounts.add(route.first.account_id || route.first.account_name || '');
+    if (route.stats.score !== null) group.scored++;
+  }
+  return [...groups.values()];
 }

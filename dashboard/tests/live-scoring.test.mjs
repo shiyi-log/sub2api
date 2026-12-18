@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { groupCoverage, recentSamples, scoreRoutes } from '../src/scoring.ts';
+import { groupCoverage, recentSamples, scoreGroupDirectory, scoreRoutes } from '../src/scoring.ts';
 
 const now = Date.parse('2026-12-16T00:05:00+08:00');
 function row(i, fields = {}) {
@@ -127,9 +127,9 @@ test('单条账单区分缺价和零价，不拼接不同账单的耗时与价�
 });
 
 const directory = [
-  { id: '1', name: '同名', status: 'active', platform: 'openai' },
-  { id: '9007199254740992', name: '同名', status: 'active', platform: 'openai' },
-  { id: '9007199254740993', name: '停用组', status: 'inactive', platform: 'openai' },
+  { id: '1', name: '同名', status: 'active', platform: 'openai', accounts: [] },
+  { id: '9007199254740992', name: '同名', status: 'active', platform: 'openai', accounts: [] },
+  { id: '9007199254740993', name: '停用组', status: 'inactive', platform: 'openai', accounts: [] },
 ];
 
 test('全部分组动态参与，空记录、同名、停用和超大编号均按原始编号补齐', () => {
@@ -168,4 +168,30 @@ test('历史分组保留评分，未标注调用仅保留排名，目录读取�
   assert.equal(fallback.total, 1);
   assert.deepEqual(fallback.pending, []);
   assert.deepEqual(routes,before);
+});
+
+test('分组索引同时列出目录空组、无样本组和历史调用组，不修改原目录或自动扩展调度范围', () => {
+  const rows = [...batch(), row(1,{group_id:'88',group_name:'历史组',account_id:'2'})];
+  const routes = score(rows);
+  const summary = scoreGroupDirectory(routes, directory);
+  assert.deepEqual(summary.map(({id,items,scored}) => [id,items,scored]), [
+    ['1',1,1], ['9007199254740992',0,0], ['9007199254740993',0,0], ['88',1,1],
+  ]);
+  assert.equal(directory.length,3);
+  assert.equal(summary.some(group => group.id === '88'),true);
+  assert.deepEqual(scoreGroupDirectory([],directory).map(({id,items}) => [id,items]),[
+    ['1',0], ['9007199254740992',0], ['9007199254740993',0],
+  ]);
+});
+
+test('分组目录保留 5 个以上的全部账户，近期无调用账户仍保持待评分', () => {
+  const accounts = Array.from({length: 41}, (_, i) => ({
+    id: String(100 + i), name: `账户${i + 1}`, platform: 'openai', type: 'oauth', status: 'active',
+  }));
+  const groups = [{...directory[0], accounts}];
+  const indexed = scoreGroupDirectory(score([row(0,{account_id:'100'})]), groups);
+  assert.equal(indexed.length, 1);
+  assert.equal(indexed[0].accounts.length, 41);
+  assert.equal(indexed[0].rankedAccounts.has('100'), true);
+  assert.equal(indexed[0].rankedAccounts.has('140'), false);
 });
