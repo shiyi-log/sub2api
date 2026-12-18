@@ -485,8 +485,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 				// 排序：优先级 > 负载率 > 最后使用时间
 				sort.SliceStable(routingAvailable, func(i, j int) bool {
 					a, b := routingAvailable[i], routingAvailable[j]
-					if a.account.Priority != b.account.Priority {
-						return a.account.Priority < b.account.Priority
+					if openAIAccountSchedulingPriority(a.account) != openAIAccountSchedulingPriority(b.account) {
+						return openAIAccountSchedulingPriority(a.account) < openAIAccountSchedulingPriority(b.account)
 					}
 					if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
 						return a.loadInfo.LoadRate < b.loadInfo.LoadRate
@@ -1049,7 +1049,17 @@ func (s *GatewayService) resolvePlatform(ctx context.Context, groupID *int64, gr
 	return ctx, PlatformAnthropic, false, nil
 }
 
+// listSchedulableAccounts applies the fixed named-account quota gate to every
+// OpenAI scheduler path, including advanced scheduling and model routing.
 func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
+	accounts, useMixed, err := s.listSchedulableAccountsRaw(ctx, groupID, platform, hasForcePlatform)
+	if err != nil {
+		return accounts, useMixed, err
+	}
+	return applyNamedQuotaGate(ctx, groupID, platform, accounts), useMixed, nil
+}
+
+func (s *GatewayService) listSchedulableAccountsRaw(ctx context.Context, groupID *int64, platform string, hasForcePlatform bool) ([]Account, bool, error) {
 	// composite account_pool：跨候选平台逐平台查询合并去重（镜像 OpenAI 族
 	// listSchedulableAccountsForCompositePool）。池请求不走 composite 哨兵平台的
 	// snapshot/repo 查询（该桶不存在）；池请求不做混合调度展开，候选平台各自的
@@ -1751,15 +1761,16 @@ func filterByMinPriority(accounts []accountWithLoad) []accountWithLoad {
 	if len(accounts) == 0 {
 		return accounts
 	}
-	minPriority := accounts[0].account.Priority
+	minPriority := openAIAccountSchedulingPriority(accounts[0].account)
 	for _, acc := range accounts[1:] {
-		if acc.account.Priority < minPriority {
-			minPriority = acc.account.Priority
+		priority := openAIAccountSchedulingPriority(acc.account)
+		if priority < minPriority {
+			minPriority = priority
 		}
 	}
 	result := make([]accountWithLoad, 0, len(accounts))
 	for _, acc := range accounts {
-		if acc.account.Priority == minPriority {
+		if openAIAccountSchedulingPriority(acc.account) == minPriority {
 			result = append(result, acc)
 		}
 	}
@@ -1882,8 +1893,8 @@ func selectByLRU(accounts []accountWithLoad, preferOAuth bool) *accountWithLoad 
 func sortAccountsByPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
 	sort.SliceStable(accounts, func(i, j int) bool {
 		a, b := accounts[i], accounts[j]
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
+		if openAIAccountSchedulingPriority(a) != openAIAccountSchedulingPriority(b) {
+			return openAIAccountSchedulingPriority(a) < openAIAccountSchedulingPriority(b)
 		}
 		switch {
 		case a.LastUsedAt == nil && b.LastUsedAt != nil:
@@ -1925,7 +1936,7 @@ func shuffleWithinSortGroups(accounts []accountWithLoad) {
 
 // sameAccountWithLoadGroup 判断两个 accountWithLoad 是否属于同一排序组
 func sameAccountWithLoadGroup(a, b accountWithLoad) bool {
-	if a.account.Priority != b.account.Priority {
+	if openAIAccountSchedulingPriority(a.account) != openAIAccountSchedulingPriority(b.account) {
 		return false
 	}
 	if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
@@ -1981,7 +1992,7 @@ func shuffleWithinPriorityAndLastUsed(accounts []*Account, preferOAuth bool) {
 
 // sameAccountGroup 判断两个 Account 是否属于同一排序组（Priority + LastUsedAt）
 func sameAccountGroup(a, b *Account) bool {
-	if a.Priority != b.Priority {
+	if openAIAccountSchedulingPriority(a) != openAIAccountSchedulingPriority(b) {
 		return false
 	}
 	return sameLastUsedAt(a.LastUsedAt, b.LastUsedAt)
@@ -2016,14 +2027,77 @@ func (s *GatewayService) sortCandidatesForFallback(accounts []*Account, preferOA
 func sortAccountsByPriorityOnly(accounts []*Account, preferOAuth bool) {
 	sort.SliceStable(accounts, func(i, j int) bool {
 		a, b := accounts[i], accounts[j]
-		if a.Priority != b.Priority {
-			return a.Priority < b.Priority
+		if openAIAccountSchedulingPriority(a) != openAIAccountSchedulingPriority(b) {
+			return openAIAccountSchedulingPriority(a) < openAIAccountSchedulingPriority(b)
 		}
 		if preferOAuth && a.Type != b.Type {
 			return a.Type == AccountTypeOAuth
 		}
 		return false
 	})
+}
+
+func namedPriorityRank(account *Account) int {
+	if account == nil || account.Platform != PlatformOpenAI {
+		return 2
+	}
+	switch strings.TrimSpace(account.Name) {
+	case "过夜车":
+		return 0
+	case "长效车":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	if groupID == nil || platform != PlatformOpenAI {
+		return accounts
+	}
+	var special [2]*Account
+	for i := range accounts {
+		if rank := namedPriorityRank(&accounts[i]); rank < 2 {
+			if special[rank] != nil {
+				return accounts
+			}
+			special[rank] = &accounts[i]
+		}
+	}
+	if special[0] == nil || special[1] == nil {
+		return accounts
+	}
+	limited := 0
+	for _, account := range special {
+		if account.IsQuotaExceeded() {
+			limited++
+			continue
+		}
+		if openAICodexQuotaLimited(account) {
+			limited++
+			continue
+		}
+		if paused, _ := shouldAutoPauseOpenAIAccountByQuota(ctx, account); paused {
+			limited++
+		}
+	}
+	if limited == len(special) {
+		return accounts
+	}
+	return []Account{*special[0], *special[1]}
+}
+
+func openAICodexQuotaLimited(account *Account) bool {
+	if account == nil {
+		return false
+	}
+	now := time.Now()
+	for _, window := range []string{"5h", "7d"} {
+		if readOpenAIQuotaUsedPercent(account.Extra, window) >= 100 && openAIQuotaWindowResetPending(account.Extra, window, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // shuffleWithinPriority 在同优先级内随机打乱顺序

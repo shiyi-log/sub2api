@@ -409,6 +409,9 @@ func (s *defaultOpenAIAccountScheduler) attemptPreviousResponseLayer(
 	}
 	if selection != nil && selection.Account != nil {
 		compatible, _ := s.isAccountRequestCompatibleReason(withOpenAIImageSizeStickyAccount(ctx, selection.Account.ID), selection.Account, req)
+		if !s.service.namedQuotaGateAllowsSelection(ctx, req.GroupID, req.Platform, selection.Account.ID) {
+			compatible = false
+		}
 		hasGroupMetadata := len(selection.Account.GroupIDs) > 0 || len(selection.Account.AccountGroups) > 0
 		groupCompatible := !hasGroupMetadata || selection.Account.matchesSchedulingGroup(req.GroupID)
 		if hasGroupMetadata && s.service != nil {
@@ -552,6 +555,10 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
+	if !s.service.namedQuotaGateAllowsSelection(ctx, req.GroupID, req.Platform, account.ID) {
+		clearBinding()
+		return nil, false, nil
+	}
 	// composite pool denied 平台：sticky 账号只是暂时排除——必须在
 	// shouldClearStickySession / recheck 等会 clearBinding 的分支之前跳过，
 	// 保留绑定回落其它候选。
@@ -571,6 +578,10 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
 	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+		clearBinding()
+		return nil, false, nil
+	}
+	if !s.service.namedQuotaGateAllowsSelection(ctx, req.GroupID, req.Platform, account.ID) {
 		clearBinding()
 		return nil, false, nil
 	}
@@ -646,6 +657,10 @@ func openAIAccountSchedulingPriority(account *Account) int {
 	if account == nil {
 		return 0
 	}
+	if rank := namedPriorityRank(account); rank < 2 {
+		// 过夜车、长效车是固定的前两层，不因运行中的动态优先级回写互换顺序。
+		return rank
+	}
 	return account.Priority
 }
 
@@ -709,8 +724,8 @@ func isOpenAIAccountCandidateBetter(left openAIAccountCandidateScore, right open
 	if left.score != right.score {
 		return left.score > right.score
 	}
-	if left.account.Priority != right.account.Priority {
-		return left.account.Priority < right.account.Priority
+	if openAIAccountSchedulingPriority(left.account) != openAIAccountSchedulingPriority(right.account) {
+		return openAIAccountSchedulingPriority(left.account) < openAIAccountSchedulingPriority(right.account)
 	}
 	if left.loadInfo.LoadRate != right.loadInfo.LoadRate {
 		return left.loadInfo.LoadRate < right.loadInfo.LoadRate
@@ -1145,8 +1160,8 @@ func sortOpenAICompactRetryCandidates(pool []openAIAccountCandidateScore) []open
 	ordered := append([]openAIAccountCandidateScore(nil), pool...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		a, b := ordered[i], ordered[j]
-		if a.account.Priority != b.account.Priority {
-			return a.account.Priority < b.account.Priority
+		if openAIAccountSchedulingPriority(a.account) != openAIAccountSchedulingPriority(b.account) {
+			return openAIAccountSchedulingPriority(a.account) < openAIAccountSchedulingPriority(b.account)
 		}
 		if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
 			return a.loadInfo.LoadRate < b.loadInfo.LoadRate
@@ -2419,11 +2434,21 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform); err != nil {
 			return nil, decision, err
 		} else if hit {
-			decision.Layer = openAIAccountScheduleLayerPreviousResponse
-			decision.StickyPreviousHit = true
-			decision.SelectedAccountID = selection.Account.ID
-			decision.SelectedAccountType = selection.Account.Type
-			return selection, decision, nil
+			if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, selection.Account.ID) {
+				if selection.ReleaseFunc != nil {
+					selection.ReleaseFunc()
+				}
+				selection = nil
+			}
+			if selection == nil {
+				// Ignore the sticky hit and continue with the regular candidate path.
+			} else {
+				decision.Layer = openAIAccountScheduleLayerPreviousResponse
+				decision.StickyPreviousHit = true
+				decision.SelectedAccountID = selection.Account.ID
+				decision.SelectedAccountType = selection.Account.Type
+				return selection, decision, nil
+			}
 		}
 		if guardianParentAccountID > 0 {
 			if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
@@ -2446,6 +2471,14 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			})
 			if err != nil {
 				return nil, decision, err
+			}
+			if selection != nil && selection.Account != nil {
+				if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, selection.Account.ID) {
+					if selection.ReleaseFunc != nil {
+						selection.ReleaseFunc()
+					}
+					selection = nil
+				}
 			}
 			if selection != nil && selection.Account != nil {
 				decision.Layer = openAIAccountScheduleLayerGuardianParent
@@ -2496,7 +2529,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 				if selection == nil || selection.Account == nil {
 					return selection, decision, nil
 				}
-				if accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) {
+				if s.namedQuotaGateAllowsSelection(ctx, groupID, platform, selection.Account.ID) && accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) {
 					applyLegacySelectionDecision(&decision, selection)
 					return selection, decision, nil
 				}
@@ -2522,7 +2555,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 			if selection == nil || selection.Account == nil {
 				return selection, decision, nil
 			}
-			if s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
+			if s.namedQuotaGateAllowsSelection(ctx, groupID, platform, selection.Account.ID) && s.isOpenAIAccountTransportCompatible(selection.Account, requiredTransport) &&
 				accountSupportsOpenAICapabilities(selection.Account, requiredCapability, requiredImageCapability) {
 				applyLegacySelectionDecision(&decision, selection)
 				return selection, decision, nil
@@ -2560,7 +2593,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		stickyPreviousAccountID = s.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact)
 	}
 
-	return scheduler.Select(ctx, OpenAIAccountScheduleRequest{
+	selection, decision, err := scheduler.Select(ctx, OpenAIAccountScheduleRequest{
 		GroupID:                 groupID,
 		Platform:                platform,
 		SessionHash:             sessionHash,
@@ -2581,6 +2614,22 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		RequireCompact:          requireCompact,
 		ExcludedIDs:             excludedIDs,
 	})
+	if err == nil && selection != nil && selection.Account != nil && !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, selection.Account.ID) {
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+		excluded := cloneExcludedAccountIDs(excludedIDs)
+		excluded[selection.Account.ID] = struct{}{}
+		fallback, fallbackErr := s.selectAccountWithLoadAwareness(ctx, groupID, platform, sessionHash, requestedModel, excluded, requireCompact, requiredCapability, useUpstreamTokenCost)
+		if fallbackErr != nil {
+			return nil, decision, fallbackErr
+		}
+		if fallback != nil {
+			applyLegacySelectionDecision(&decision, fallback)
+		}
+		return fallback, decision, nil
+	}
+	return selection, decision, err
 }
 
 func accountSupportsOpenAICapabilities(account *Account, requiredCapability OpenAIEndpointCapability, requiredImageCapability OpenAIImagesCapability) bool {

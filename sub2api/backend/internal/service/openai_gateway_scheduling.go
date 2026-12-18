@@ -1195,10 +1195,10 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 func (s *OpenAIGatewayService) isBetterAccount(candidate, current *Account) bool {
 	// 优先级更高（数值更小）
 	// Higher priority (lower value)
-	if candidate.Priority < current.Priority {
+	if openAIAccountSchedulingPriority(candidate) < openAIAccountSchedulingPriority(current) {
 		return true
 	}
-	if candidate.Priority > current.Priority {
+	if openAIAccountSchedulingPriority(candidate) > openAIAccountSchedulingPriority(current) {
 		return false
 	}
 
@@ -1441,8 +1441,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 		sort.SliceStable(available, func(i, j int) bool {
 			a, b := available[i], available[j]
-			if a.account.Priority != b.account.Priority {
-				return a.account.Priority < b.account.Priority
+			if openAIAccountSchedulingPriority(a.account) != openAIAccountSchedulingPriority(b.account) {
+				return openAIAccountSchedulingPriority(a.account) < openAIAccountSchedulingPriority(b.account)
 			}
 			if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
 				return a.loadInfo.LoadRate < b.loadInfo.LoadRate
@@ -1600,10 +1600,37 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	accounts, err := s.listSchedulableAccountsRaw(ctx, groupID, platform)
+	if err != nil {
+		return accounts, err
+	}
+	return applyNamedQuotaGate(ctx, groupID, platform, accounts), nil
+}
+
+func (s *OpenAIGatewayService) listSchedulableAccountsRaw(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
 	if openAICompositePoolActive(ctx) {
 		return s.listSchedulableAccountsForCompositePool(ctx, groupID, CompositeCandidatePlatformsFromContext(ctx))
 	}
 	return s.listSchedulableAccountsSinglePlatform(ctx, groupID, platform)
+}
+
+// namedQuotaGateAllowsSelection rechecks sticky and previous-response hits
+// against the same candidate gate used by the normal list path. A sticky
+// binding must not bypass the fixed overnight/long-term order.
+func (s *OpenAIGatewayService) namedQuotaGateAllowsSelection(ctx context.Context, groupID *int64, platform string, accountID int64) bool {
+	if platform != PlatformOpenAI || groupID == nil {
+		return true
+	}
+	accounts, err := s.listSchedulableAccountsRaw(ctx, groupID, platform)
+	if err != nil {
+		return false
+	}
+	for _, account := range applyNamedQuotaGate(ctx, groupID, platform, accounts) {
+		if account.ID == accountID {
+			return true
+		}
+	}
+	return false
 }
 
 // listSchedulableAccountsForCompositePool 逐候选 platform 读取既有单平台桶并把
