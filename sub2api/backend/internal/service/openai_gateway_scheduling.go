@@ -1312,7 +1312,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if accountID > 0 && !isExcluded(accountID) {
 			account, err := s.getSchedulableAccount(ctx, accountID)
 			// 保持旧 nil 降级语义：(nil, nil) 与 sticky miss 等价，直接落 Layer 2。
-			if err == nil && account != nil && !compositePoolPlatformDenied(ctx, account.Platform) && s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
+			if err == nil && account != nil && !compositePoolPlatformDenied(ctx, account.Platform) {
 				// composite pool denied 平台：sticky 账号暂时排除——不 delete、
 				// 不计 spillover，直接落 Layer 2。
 				clearSticky := shouldClearStickySession(account, requestedModel)
@@ -1325,6 +1325,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
+						// 闸门拒绝普通粘性账号时保留绑定，等待下一次回落选择。
 					} else if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
@@ -1632,6 +1634,9 @@ func (s *OpenAIGatewayService) listSchedulableAccountsRaw(ctx context.Context, g
 // against the same candidate gate used by the normal list path. A sticky
 // binding must not bypass the fixed overnight/long-term order.
 func (s *OpenAIGatewayService) namedQuotaGateAllowsSelection(ctx context.Context, groupID *int64, platform string, accountID int64) bool {
+	if openAICompositePoolActive(ctx) {
+		return true
+	}
 	if platform != PlatformOpenAI || groupID == nil {
 		return true
 	}
@@ -1648,6 +1653,9 @@ func (s *OpenAIGatewayService) namedQuotaGateAllowsSelection(ctx context.Context
 }
 
 func (s *OpenAIGatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	if openAICompositePoolActive(ctx) {
+		return accounts
+	}
 	gated := applyNamedQuotaGate(ctx, groupID, platform, accounts)
 	if !namedQuotaGateNeedsDirectory(groupID, platform, accounts) {
 		return gated

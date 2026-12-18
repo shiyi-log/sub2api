@@ -1061,6 +1061,9 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 }
 
 func (s *GatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	if GenericCompositePoolActive(ctx) {
+		return accounts
+	}
 	gated := applyNamedQuotaGate(ctx, groupID, platform, accounts)
 	if !namedQuotaGateNeedsDirectory(groupID, platform, accounts) {
 		return gated
@@ -1079,6 +1082,9 @@ func (s *GatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64
 }
 
 func (s *GatewayService) namedQuotaGateAllowsSelection(ctx context.Context, groupID *int64, platform string, accountID int64) bool {
+	if GenericCompositePoolActive(ctx) {
+		return true
+	}
 	if platform != PlatformOpenAI || groupID == nil {
 		return true
 	}

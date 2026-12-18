@@ -231,6 +231,29 @@ func (r *compositeDispatchAccountRepo) ListSchedulableUngroupedByPlatform(_ cont
 	return r.ListSchedulableByPlatform(context.Background(), platform)
 }
 
+func (r *compositeDispatchAccountRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]service.Account, error) {
+	out := make([]service.Account, 0)
+	for _, account := range r.accounts {
+		if platform != "" && account.Platform != platform {
+			continue
+		}
+		if groupID > 0 {
+			matched := false
+			for _, id := range account.GroupIDs {
+				if id == groupID {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		out = append(out, account)
+	}
+	return cloneCompositeDispatchAccounts(out), nil
+}
+
 func (r *compositeDispatchAccountRepo) ListSchedulableByPlatforms(_ context.Context, platforms []string) ([]service.Account, error) {
 	out := make([]service.Account, 0)
 	for _, account := range r.schedulable() {
