@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { billDetails, isProbeBill, probeLabel, sumCosts } from '../src/billing.ts';
-import { beijingDate, groupSamples, readStatement, reusableStatement, sampleQuery } from '../src/requestSamples.ts';
+import { isProbeBill, probeLabel, readBillPage, sumCosts } from '../src/billing.ts';
+import { beijingDate, groupSamples } from '../src/requestSamples.ts';
 import { accountName, groupName } from '../src/reportDisplay.ts';
 import { experience, sortGroups } from '../src/scoring.ts';
 
@@ -9,31 +9,17 @@ const record = (id, fields = {}) => ({
   id: String(id), model: 'm', group_id: '1', rate_multiplier: 0.1, unit: 'balance',
   duration_ms: 4000, first_token_ms: 200, cost: '0.01', ...fields,
 });
-const page = (n, total, ids) => ({ snapshot: 'batch-1', page: n, page_size: 2, total, items: ids.map(id => record(id)) });
+const page = (n, total, ids) => ({ snapshot: 'batch-1', page: n, page_size: 20, total, items: ids.map(id => record(id)) });
+const filters = { start: '2026-12-15', end: '2026-12-16', source: 'all', model: '', record: '' };
 
-test('按账单标记筛选空闲和固定补测，不根据站点、分组、账户名猜测', () => {
+test('按账单标记识别空闲和固定补测，不根据站点、分组、账户名猜测', () => {
   const idle = record(1, { probe_source: 'idle', probe_site: 'PP', probe_group: '25' });
   const scheduled = record(2, { probe_source: 'scheduled', probe_site: 'wdlink', probe_group: '特色组', model: 'n' });
   const regular = record(3, { account_name: '补测', probe_site: 'PP', probe_group: '25' });
   const rows = [regular, idle, scheduled];
   assert.deepEqual(rows.map(isProbeBill), [false, true, true]);
   assert.deepEqual(rows.map(probeLabel), ['', '空闲补测 · PP · 外站分组 #25', '定时补测 · wdlink · 特色组']);
-  assert.deepEqual(billDetails(rows, '', 'probes', ''), [idle, scheduled]);
-  assert.deepEqual(billDetails(rows, 'n', 'probes', ''), [scheduled]);
-  assert.deepEqual(billDetails(rows, '', 'other', ''), [regular]);
   assert.equal(probeLabel({ ...idle, probe_site: 'test@example.test', probe_group: 'sk-test' }), '空闲补测');
-});
-
-test('补测跳转精确定位账单，汇总跳转保留同组全部记录', () => {
-  const idle = record('9007199254740993', { probe_source: 'idle' });
-  const another = record('9007199254740992', { probe_source: 'idle' });
-  const regular = record(3);
-  const rows = [idle, another, regular, record(4, { group_id: '2' })];
-  assert.deepEqual(billDetails(rows, '', 'probes', idle.id), [idle]);
-  assert.deepEqual(billDetails(rows, '', 'probes', regular.id), []);
-  assert.deepEqual(billDetails(rows, '', 'probes', '0'), []);
-  assert.deepEqual(billDetails(rows, '', 'all', regular.id), [idle, another, regular]);
-  assert.deepEqual(billDetails(rows, '', 'all', ''), rows);
 });
 
 test('使用北京时间跨年，日期不依赖浏览器时区', () => {
@@ -42,118 +28,52 @@ test('使用北京时间跨年，日期不依赖浏览器时区', () => {
   assert.equal(beijingDate(6, now), '2026-12-26');
 });
 
-test('按首次读取的总数去重，翻页新增的记录留到下次读取', async () => {
-  const data = [page(1, 4, [4, 3]), page(2, 5, [3, 2]), page(3, 5, [1])];
-  const snapshots = [];
-  const result = await readStatement(async (n, snapshot) => {
-    snapshots.push(snapshot);
-    return data[n - 1];
-  }, () => {});
-  assert.equal(result.error, undefined);
-  assert.equal(result.total, 4);
-  assert.deepEqual(result.rows.map(row => row.id), ['4', '3', '2', '1']);
-  assert.deepEqual(snapshots, [undefined, 'batch-1', 'batch-1']);
-  assert.equal(sumCosts(result.rows), '0.04');
-});
-
-test('增量代际关联旧段且首屏对齐时拼接历史并报告复用数量', async () => {
-  const previous = { rows: [6, 5, 4, 3, 2, 1].map(id => record(id)), total: 6, cacheId: 'generation-a' };
-  const data = { ...page(1, 7, [7, 6]), cache_id: 'generation-b', cache_parent: 'generation-a' };
-  const progress = [];
-  const result = await readStatement(async () => data, (...values) => progress.push(values), previous);
-  assert.equal(result.error, undefined);
-  assert.equal(result.cacheId, 'generation-b');
-  assert.equal(result.total, 7);
-  assert.deepEqual(result.rows.map(row => row.id), ['7', '6', '5', '4', '3', '2', '1']);
-  assert.deepEqual(progress, [[7, 7, 5]]);
-});
-
-test('相同代际可在中间页开始复用，页码和位置对齐后拼接剩余历史', async () => {
-  const previous = { rows: [6, 5, 4, 3, 2, 1].map(id => record(id)), total: 6, cacheId: 'generation-a' };
-  const data = [
-    { ...page(1, 6, [6, 5]), cache_id: undefined },
-    { ...page(2, 6, [4, 3]), cache_id: 'generation-a' },
-  ];
-  const progress = [];
-  const result = await readStatement(async n => data[n - 1], (...values) => progress.push(values), previous);
-  assert.equal(result.error, undefined);
-  assert.deepEqual(result.rows.map(row => row.id), ['6', '5', '4', '3', '2', '1']);
-  assert.deepEqual(progress, [[2, 6, 0], [6, 6, 2]]);
-});
-
-test('无匹配 cache_id、边界不连续或页内重复时不拼接旧段', async () => {
-  const previous = { rows: [6, 5, 4, 3, 2, 1].map(id => record(id)), total: 6, cacheId: 'generation-a' };
-  const scenarios = [
-    ['无 cache_id', [undefined, undefined, undefined, undefined], [undefined, undefined, undefined, undefined], [[7, 6], [5, 4], [3, 2], [1]]],
-    ['generation 不同', ['generation-b', 'generation-b', 'generation-b', 'generation-b'], [undefined, undefined, undefined, undefined], [[7, 6], [5, 4], [3, 2], [1]]],
-    ['响应代际切换', ['generation-b', 'generation-c', 'generation-c', 'generation-c'], [undefined, undefined, undefined, undefined], [[7, 6], [5, 4], [3, 2], [1]]],
-    ['旧 generation 不匹配', ['generation-b', 'generation-b', 'generation-b', 'generation-b'], ['another-generation', undefined, undefined, undefined], [[7, 6], [5, 4], [3, 2], [1]]],
-    ['边界不连续', ['generation-b', 'generation-b', 'generation-b', 'generation-b'], ['generation-a', undefined, undefined, undefined], [[7, 44], [45, 46], [47, 48], [49]]],
-    ['出现重复记录', [undefined, 'generation-a', 'generation-a', 'generation-a'], [undefined, undefined, undefined, undefined], [[7, 6], [6, 5], [4, 3], [2, 1]]],
-  ];
-  for (const [name, cacheIds, cacheParents, ids] of scenarios) {
-    let calls = 0;
-    const result = await readStatement(async n => {
-      calls++;
-      return {
-        ...page(n, 7, ids[n - 1]),
-        cache_id: cacheIds[n - 1],
-        cache_parent: cacheParents[n - 1],
-      };
-    }, () => {}, previous);
-    assert.equal(result.error, undefined, name);
-    assert.equal(calls, 4, name);
-    assert.equal(result.rows.length, 7, name);
-    assert.equal(new Set(result.rows.map(row => row.id)).size, 7, name);
-  }
-});
-
-test('仅同日期、同加载器且完整成功的账单可作为缓存来源', () => {
-  const load = async () => page(1, 1, [1]);
-  const statement = { rows: [record(1)], total: 1, cacheId: 'generation-a' };
-  const completed = { statement, start: '2026-12-15', end: '2026-12-16', load };
-  assert.equal(reusableStatement(completed, '2026-12-15', '2026-12-16', load), statement);
-  assert.equal(reusableStatement(completed, '2026-12-14', '2026-12-16', load), undefined);
-  assert.equal(reusableStatement(completed, '2026-12-15', '2026-12-16', async () => page(1, 1, [1])), undefined);
-  assert.equal(reusableStatement({ ...completed, statement: { ...statement, error: '读取失败' } },
-    '2026-12-15', '2026-12-16', load), undefined);
-  assert.equal(reusableStatement({ ...completed, statement: { ...statement, total: 2 } },
-    '2026-12-15', '2026-12-16', load), undefined);
-});
-
-test('缓存拼接不能绕过单次 2 万条上限', async () => {
-  const previous = {
-    rows: Array.from({ length: 20_000 }, (_, index) => record(20_000 - index)),
-    total: 20_000,
-    cacheId: 'generation-a',
+test('只读取请求的一页，大于两万条时不会启动全量翻页', async () => {
+  const calls = [];
+  const signal = new AbortController().signal;
+  const load = async (query, passed) => {
+    calls.push(Object.fromEntries(query));
+    assert.equal(passed, signal);
+    const n = Number(query.get('page'));
+    return page(n, 200_001, Array.from({length: 20}, (_, i) => 200_001 - (n - 1) * 20 - i));
   };
-  let calls = 0;
-  const result = await readStatement(async n => {
-    calls++;
-    const ids = Array.from({ length: 500 }, (_, index) => 20_001 - (n - 1) * 500 - index);
-    return { ...page(n, 20_001, ids), page_size: 500, cache_id: 'generation-a' };
-  }, () => {}, previous);
-  assert.match(result.error, /2 万条/);
-  assert.equal(result.rows.length, 20_000);
-  assert.equal(calls, 40);
+  const first = await readBillPage(load, filters, signal);
+  assert.deepEqual(calls, [{ start_date: filters.start, end_date: filters.end, page: '1', page_size: '20' }]);
+  assert.equal(first.items.length,20);
+  assert.equal(first.total,200_001);
+  const next = await readBillPage(load, filters, signal, 2, first.snapshot);
+  assert.equal(calls.length,2);
+  assert.deepEqual(calls[1], { ...calls[0], page: '2', snapshot: first.snapshot });
+  assert.equal(next.items[0].id,'199981');
 });
 
-test('删除明细导致总数下降时停止翻页', async () => {
-  const result = await readStatement(async n => n === 1 ? page(n, 3, [1, 2]) : page(n, 2, [3, 4]), () => {});
-  assert.match(result.error, /变化/);
-  assert.equal(result.rows.length, 2);
+test('模型、来源与分组账单在服务端分页前筛选，补测明细保留大整数编号', async () => {
+  const calls = [];
+  const load = async query => {
+    calls.push(Object.fromEntries(query));
+    return { ...page(1,0,[]), syncing: true, models: ['m', 'm2'] };
+  };
+  const signal = new AbortController().signal;
+  const record = '9007199254740993';
+  const direct = await readBillPage(load, { ...filters, record, source: 'probes' }, signal);
+  await readBillPage(load, { ...filters, record }, signal);
+  await readBillPage(load, { ...filters, model: 'm + /', source: 'other' }, signal);
+  const common = {start_date: filters.start, end_date: filters.end, page: '1', page_size: '20'};
+  assert.deepEqual(calls, [{ ...common, record, source: 'probes' }, { ...common, record }, { ...common, model:'m + /',source:'other' }]);
+  assert.equal(direct.syncing, true);
+  assert.deepEqual(direct.models,['m','m2']);
 });
 
-test('空账单、读到重复页和读取中断应能区分', async () => {
-  assert.deepEqual(await readStatement(async n => page(n, 0, []), () => {}), { rows: [], total: 0 });
-  const repeat = await readStatement(async n => page(n, 100, [7, 8]), () => {});
-  assert.match(repeat.error, /重复/);
-  const failed = await readStatement(async n => {
-    if (n === 2) throw new Error('限流');
-    return page(n, 10, [1, 2]);
-  }, () => {});
-  assert.equal(failed.rows.length, 2);
-  assert.equal(failed.error, '限流');
+test('快照变化、页码错位、旧接口未按要求分页及重复账单均不会作为当前页展示', async () => {
+  const next = page(2, 22, [2,1]);
+  for (const mismatch of [{snapshot:'changed'}, {page:3}, {page_size:500}, {items:[record(1),record(1)]}]) {
+    await assert.rejects(readBillPage(async () => ({ ...next, ...mismatch }), filters, new AbortController().signal, 2, next.snapshot), /请重新查询/);
+  }
+  const controller = new AbortController();
+  await assert.rejects(readBillPage(async () => {
+    controller.abort();
+    return next;
+  }, filters, controller.signal, 2, next.snapshot), {name:'AbortError'});
 });
 
 test('分组保留历史倍率、模型、扣费来源，余额精确到 18 位小数', () => {
@@ -191,36 +111,6 @@ test('常用模型排在前面，分数只在相同模型中排序', () => {
   }
   const rows = [group('a', 10, 98), group('b', 1, null), group('b', 6, 0), group('b', 6, 90)];
   assert.deepEqual(sortGroups(rows).map(row => row.stats.score), [90, 0, null, 98]);
-});
-
-test('查询快照变化时不拼接新旧页，也不对不完整的记录评分', async () => {
-  const result = await readStatement(async n => ({ ...page(n, 4, [2*n-1, 2*n]), snapshot: String(n) }), () => {});
-  assert.match(result.error, /查询快照/);
-  assert.equal(result.rows.length, 2);
-});
-
-test('页码漂移时不使用已缓存的历史段', async () => {
-  const previous = { rows: [4, 3, 2, 1].map(id => record(id)), total: 4, cacheId: 'generation-a' };
-  const result = await readStatement(async n => {
-    const data = n === 1
-      ? page(1, 4, [4, 3])
-      : { ...page(3, 4, [2, 1]), cache_id: 'generation-a' };
-    return data;
-  }, () => {}, previous);
-  assert.match(result.error, /变化/);
-  assert.equal(result.rows.length, 2);
-});
-
-test('仅按本地日期和页码查询，后续页使用同一快照', async () => {
-  const queries = [];
-  await readStatement(async (n, snapshot) => {
-    queries.push(Object.fromEntries(sampleQuery('2026-12-15', '2026-12-16', n, snapshot)));
-    return page(n, 3, n === 1 ? [3, 2] : [1]);
-  }, () => {});
-  assert.deepEqual(queries, [
-    { start_date: '2026-12-15', end_date: '2026-12-16', page: '1' },
-    { start_date: '2026-12-15', end_date: '2026-12-16', page: '2', snapshot: 'batch-1' },
-  ]);
 });
 
 test('同名上游账户独立统计，用户和密钥编号不影响上游分组', () => {

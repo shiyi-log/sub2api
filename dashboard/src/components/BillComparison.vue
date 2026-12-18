@@ -1,32 +1,46 @@
 <script setup lang="ts">
-import { computed, shallowRef } from 'vue';
+import { computed, shallowRef, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import { Button, Card } from '@vben-core/shadcn-ui';
-import { isProbeBill, probeLabel, type Bill } from '../billing';
-import { compareBills, newestFirst } from '../billComparison';
+import { isProbeBill, probeLabel } from '../billing';
+import { readComparison, type ComparisonSelection } from '../billComparison';
+import { loadBills } from '../loadBills';
 import { accountName, groupName, seconds } from '../reportDisplay';
 import { unitLabels } from '../requestSamples';
+import Feedback from './Feedback.vue';
 
-const props = defineProps<{ rows: Bill[]; start: string; end: string }>();
+const props = defineProps<{ start: string; end: string }>();
 const route = useRoute();
 const requested = route.query.start === props.start && route.query.end === props.end && typeof route.query.bill === 'string'
   ? route.query.bill : '';
-const sorted = computed(() => [...props.rows].sort(newestFirst));
-const models = computed(() => [...new Set(sorted.value.map(row => row.model).filter(Boolean))]);
-const initial = requested ? sorted.value.find(row => row.id === requested) : undefined;
-const model = shallowRef(initial?.model ?? models.value[0] ?? '');
-const selected = shallowRef(requested);
-const matching = computed(() => sorted.value.filter(row => row.model === model.value));
-const latestProbe = computed(() => matching.value.find(row => isProbeBill(row) && !row.probe_unverified));
-const latestBusiness = computed(() => matching.value.find(row => !isProbeBill(row)));
-const base = computed(() => selected.value ? matching.value.find(row => row.id === selected.value) : matching.value[0]);
-const choices = computed(() => {
-  const recent = matching.value.slice(0, 100);
-  if (base.value && !recent.includes(base.value)) recent.push(base.value);
-  return recent;
-});
-const results = computed(() => base.value ? compareBills(matching.value, base.value) : []);
+const selection = shallowRef<ComparisonSelection>({ model: '', bill: requested });
+const comparison = shallowRef<Awaited<ReturnType<typeof readComparison>>>();
+const error = shallowRef('');
+const busy = shallowRef(false);
+const base = computed(() => comparison.value?.base);
+const results = computed(() => comparison.value?.results ?? []);
 const priced = computed(() => results.value.filter(item => item.rank !== null).length);
+const alternate = computed(() => base.value && isProbeBill(base.value) ? comparison.value?.latestBusiness : comparison.value?.latestProbe);
+
+watch([() => props.start, () => props.end, selection], async ([start, end, choice], _, onCleanup) => {
+  const controller = new AbortController();
+  onCleanup(() => controller.abort());
+  busy.value = true;
+  error.value = '';
+  comparison.value = undefined;
+  try {
+    const data = await readComparison(loadBills, start, end, choice, controller.signal);
+    if (!controller.signal.aborted) comparison.value = data;
+  } catch (failure) {
+    if (!controller.signal.aborted) error.value = failure instanceof Error ? failure.message : '比价账单读取失败。';
+  } finally {
+    if (!controller.signal.aborted) busy.value = false;
+  }
+}, { immediate: true });
+
+function choose(bill: string) {
+  selection.value = { model: comparison.value?.model ?? selection.value.model, bill };
+}
 const time = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
 });
@@ -35,27 +49,31 @@ function tokens(value: number | null) { return value?.toLocaleString('zh-CN') ??
 </script>
 
 <template>
-  <Card class="section-card">
+  <Feedback :error="error" />
+  <p v-if="busy" class="hint" role="status">正在读取基准账单和上游样本…</p>
+  <Button v-if="error" variant="outline" @click="selection = { ...selection }">重试比价</Button>
+  <Card v-if="comparison" class="section-card">
     <div class="section-heading">
       <h2>基准账单</h2>
       <span class="hint">可选最近 100 笔，其他记录可从本地账单点击「用此单比价」</span>
     </div>
-    <div class="form-pair">
+    <p v-if="comparison.syncing" class="hint" role="status">历史账单同步中，当前比价仅包含已同步的样本。稍后可重新查询。</p>
+    <div v-if="comparison.models.length" class="form-pair">
       <label class="field">请求模型
-        <select aria-label="请求模型" v-model="model" @change="selected = ''">
-          <option v-for="name in models" :key="name" :value="name">{{ name }}</option>
+        <select aria-label="请求模型" :value="comparison.model" @change="selection = { model: ($event.target as HTMLSelectElement).value, bill: '' }">
+          <option v-for="name in comparison.models" :key="name" :value="name">{{ name }}</option>
         </select>
       </label>
       <label class="field bill-select">基准请求（北京时间）
-        <select aria-label="基准请求" v-model="selected">
-          <option v-if="selected && !base" :value="selected">未找到所选账单</option>
+        <select aria-label="基准请求" :value="selection.bill" @change="choose(($event.target as HTMLSelectElement).value)">
+          <option v-if="selection.bill && !base" :value="selection.bill">未找到所选账单</option>
           <option value="">最新一笔</option>
-          <option v-for="bill in choices" :key="bill.id" :value="bill.id">
+          <option v-for="bill in comparison.choices" :key="bill.id" :value="bill.id">
             {{ isProbeBill(bill) ? '补测 · ' : '' }}{{ time.format(new Date(bill.created_at)) }} · {{ accountName(bill) }} · {{ bill.cost }} · #{{ bill.id }}
           </option>
         </select>
       </label>
-      <Button v-if="latestProbe && latestBusiness && base" variant="outline" @click="selected = isProbeBill(base) ? latestBusiness.id : latestProbe.id">
+      <Button v-if="alternate && base" variant="outline" @click="choose(alternate.id)">
         {{ isProbeBill(base) ? '用最新业务账单比价' : '用最新补测比价' }}
       </Button>
     </div>
@@ -71,7 +89,7 @@ function tokens(value: number | null) { return value?.toLocaleString('zh-CN') ??
         <div><dt>本地实际扣费</dt><dd>{{ base.cost }}</dd></div>
       </dl>
     </template>
-    <p v-else class="empty">没有找到对应的模型或账单，请重新选择。</p>
+    <p v-else class="empty">{{ selection.bill ? '所选日期内未找到指定账单。' : '所选日期内暂无可比价的账单。' }}</p>
   </Card>
   <Card v-if="base" class="table-card">
     <div class="section-heading">

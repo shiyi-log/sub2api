@@ -339,4 +339,13 @@ var storeMigrations = [][]string{{
 		token_hash bytea PRIMARY KEY, expires_at timestamptz NOT NULL
 	)`,
 	`CREATE INDEX manager_sessions_expiry ON manager_sessions (expires_at)`,
+}, {
+	`CREATE TABLE manager_billing_records (
+		site_id text NOT NULL, credential_hash text NOT NULL, id bigint NOT NULL CHECK (id > 0),
+		created_at timestamptz NOT NULL, item jsonb NOT NULL, marker text NOT NULL DEFAULT '',
+		visible boolean NOT NULL DEFAULT true,
+		PRIMARY KEY (site_id, credential_hash, id)
+	)`,
+	`CREATE INDEX manager_billing_records_range
+		ON manager_billing_records (site_id, credential_hash, created_at DESC, id DESC)`,
 }}

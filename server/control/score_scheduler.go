@@ -51,7 +51,21 @@ func (s *Server) schedulerStatus(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
-	reply(w, 200, state)
+	// 只在回读时提示缺少补测配置，避免把路由信息持久化进调度规则。
+	var hasRoutes *bool
+	if state.Enabled && state.SiteID != "" {
+		var configured bool
+		err = s.store.db.QueryRowContext(r.Context(), `SELECT EXISTS (
+			SELECT 1 FROM manager_records WHERE kind=$1 AND scope=$2 AND secret IS NOT NULL
+		)`, probeRouteKind, state.SiteID).Scan(&configured)
+		if err == nil {
+			hasRoutes = &configured
+		}
+	}
+	reply(w, 200, struct {
+		scheduleState
+		HasProbeRoutes *bool `json:"has_probe_routes,omitempty"`
+	}{state, hasRoutes})
 }
 
 func (p scorePolicy) needsAccountDetail(a managedAccount) bool {

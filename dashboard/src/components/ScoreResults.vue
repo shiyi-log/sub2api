@@ -48,7 +48,15 @@ const schedulerHistory = computed(() => {
   const decisions = new Map(state.decisions?.map(item => [item.id, item]));
   return state.targets.filter(target => target.last_change || decisions.has(target.id)).map(target => ({ target, item: decisions.get(target.id) }));
 });
-const schedulerNames = computed(() => new Map(props.rows.map(row => [row.account_id, accountName(row)])));
+const schedulerNames = computed(() => {
+  const names = new Map(props.rows.map(row => [row.account_id, accountName(row)]));
+  for (const group of props.directory ?? []) {
+    for (const account of group.accounts ?? []) {
+      names.set(account.id, accountName({ account_id: account.id, account_name: account.name }));
+    }
+  }
+  return names;
+});
 watch(groupDirectory, list => {
   if (selectedGroup.value && !list.some(group => group.id === selectedGroup.value)) selectedGroup.value = '';
 });
@@ -60,7 +68,7 @@ function schedulerInterval(value?: number) {
   return value && value >= 5 ? value : 60;
 }
 
-watch([model, metric, target, speedWeight, priceTarget, scope], () => { page.value = 1; });
+watch([model, metric, target, speedWeight, priceTarget, scope, selectedGroup], () => { page.value = 1; });
 watch(pages, value => { page.value = Math.min(value, page.value); });
 watch(metric, value => { target.value = value === 'duration_ms' ? 10 : 2; });
 
@@ -120,9 +128,11 @@ function label(row: LiveSample) {
           </button>
           <div v-if="group.accounts.length" class="group-accounts" :aria-label="`${group.name} 的全部账户`">
             <span v-for="account in group.accounts" :key="account.id" class="group-account">
-              <span class="account-state" :class="{ pending: !group.rankedAccounts.has(account.id) }"></span>
-              {{ account.name || `账户 #${account.id}` }}
-              <small>#{{ account.id }} · {{ account.status === 'active' ? '启用' : account.status || '状态未知' }}</small>
+              <span class="account-state" :class="{ pending: !group.scoredAccounts.has(account.id) }"></span>
+              <span>{{ schedulerNames.get(account.id) }}
+                <small>{{ account.status === 'active' ? account.schedulable === false ? '已暂停' : '启用' : account.status === 'error' ? '异常' : account.status || '状态未知' }}
+                  · {{ !ready ? '等待读取' : group.scoredAccounts.has(account.id) ? '已评分' : group.rankedAccounts.has(account.id) ? '样本不完整' : '待评分' }}</small>
+              </span>
             </span>
           </div>
           <p v-else class="group-empty">暂无关联账户</p>
@@ -160,6 +170,7 @@ function label(row: LiveSample) {
             <tr v-for="group in visible" :key="group.key">
               <td class="wide-cell">
                 <strong>{{ group.first.model }}</strong>
+                <span class="subtext">{{ accountName(group.first) }}</span>
                 <span class="subtext source-name">{{ externalSiteName(group.first) }}</span>
                 <span class="subtext group-name">{{ label(group.first) }}</span>
               </td>
@@ -253,7 +264,7 @@ function label(row: LiveSample) {
 .group-empty { margin: 4px 0 0; color: var(--ink-muted); font-size: 12px; }
 .group-accounts { display: flex; flex-direction: column; width: 100%; max-height: 190px; margin-top: 5px; overflow: auto; border-top: 1px solid var(--line); }
 .group-account { display: flex; align-items: center; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
-.group-account small { color: var(--ink-muted); }
+.group-account small { display: block; color: var(--ink-muted); }
 .account-state { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--action); }
 .account-state.pending { background: #a1aab5; }
 .group-select[aria-pressed="true"] { color: var(--action); }

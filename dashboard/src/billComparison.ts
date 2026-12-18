@@ -1,4 +1,36 @@
 import { isProbeBill, type Bill } from './billing.ts';
+import type { PageLoader } from './requestSamples.ts';
+
+export type ComparisonSelection = { model: string; bill: string };
+
+// 只请求一次比价所需的备选账单和上游样本，明确指定的基准单不能用最新一笔替代。
+export async function readComparison(
+  load: PageLoader<Bill>, start: string, end: string, selection: ComparisonSelection, signal: AbortSignal,
+) {
+  const query = new URLSearchParams({ start_date: start, end_date: end, page: '1', page_size: '100', compare: '1' });
+  if (selection.bill) query.set('bill', selection.bill);
+  else if (selection.model) query.set('model', selection.model);
+  const page = await load(query, signal);
+  signal.throwIfAborted();
+  if (!Array.isArray(page.items) || !Array.isArray(page.choices) || !Array.isArray(page.models)
+    || typeof page.base_id !== 'string') throw new Error('比价记录格式异常，请重新查询。');
+  const base = page.items.find(row => row.id === page.base_id);
+  if (page.base_id && (!base || (selection.bill && base.id !== selection.bill)
+    || (!selection.bill && selection.model && base.model !== selection.model))) {
+    throw new Error('基准账单与查询条件不符，请重新查询。');
+  }
+  const model = base?.model || selection.model || page.models[0] || '';
+  const models = [...new Set([model, ...page.models].filter(Boolean))];
+  const matching = page.choices.filter(row => row.model === model).sort(newestFirst);
+  const choices = matching.slice(0, 100);
+  if (base && !choices.some(row => row.id === base.id)) choices.push(base);
+  return {
+    model, models, base, choices, syncing: page.syncing,
+    latestProbe: matching.find(row => isProbeBill(row) && !row.probe_unverified),
+    latestBusiness: matching.find(row => !isProbeBill(row)),
+    results: base ? compareBills(page.items, base) : [],
+  };
+}
 
 export function newestFirst(a: Bill, b: Bill) {
   return Date.parse(b.created_at) - Date.parse(a.created_at)

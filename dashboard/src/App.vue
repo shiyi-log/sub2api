@@ -33,7 +33,8 @@ const title = computed(() => isExternalKeys.value ? '上游密钥' : menus.find(
 const activeMenu = computed(() => isExternalKeys.value ? '/external-sites' : route.path);
 const pageKey = computed(() => {
   if (isExternalKeys.value) return 'external-keys';
-  return route.name === 'consumption-summary' || route.name === 'billing' || route.name === 'scores' ? route.fullPath : route.path;
+  return route.name === 'consumption-summary' || route.name === 'billing' || route.name === 'scores' || route.name === 'prices'
+    ? route.fullPath : route.path;
 });
 const isMobile = useMediaQuery('(max-width: 760px)');
 const collapsed = shallowRef(isMobile.value);

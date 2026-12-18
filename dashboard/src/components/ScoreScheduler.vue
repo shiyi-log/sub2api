@@ -21,6 +21,7 @@ type Target = {
   last_change?: string; last_score?: number;
 };
 type State = {
+  has_probe_routes?: boolean;
   enabled: boolean; revision: string; status: string; checked?: string; policy: Policy;
   decisions: Decision[] | null; targets: Target[] | null;
 };
@@ -175,6 +176,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
     <template v-if="enabled">
       <p v-if="!state?.policy.adjust_load" role="alert" class="feedback feedback-error">旧规则仅包含优先级。请关闭联动，重新预览并确认开启，才能同时调整负载因子。</p>
       <p v-else class="hint">每 {{ displayInterval(state.policy.interval_seconds) }} 秒按已保存的规则检查。页面筛选和权重调整不影响运行中的规则。关闭后停止写入，保留已应用的值。</p>
+      <p v-if="state?.has_probe_routes === false" class="hint" role="status">当前站点未配置专用补测路由。没有有效账单的账户会等待业务请求。需要主动补测时，请在「API Key」配置本机补测专用路由和空闲补测计划。</p>
       <ul v-if="props.showHistory !== false && state?.checked && history.length" class="history">
         <li v-for="{ target, item } in history" :key="target.id">
           {{ names.get(target.id) || '账户 #' + target.id }}

@@ -603,6 +603,13 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if state.Checked == nil || !state.Checked.Add(time.Minute).Equal(next) {
 		t.Fatal("应从检查开始时间计算默认周期")
 	}
+	var status struct {
+		HasProbeRoutes *bool `json:"has_probe_routes"`
+	}
+	call("GET", "", nil, 200, &status)
+	if status.HasProbeRoutes == nil || *status.HasProbeRoutes {
+		t.Fatal("没有配置专用路由时应提示无法主动补测")
+	}
 	if writes.Load() != 1 || len(state.Decisions) != 1 || state.Decisions[0].Reason != "已应用" || state.Targets[0].LastChange == nil ||
 		state.Targets[0].Priority != 4000 || loadValue(state.Targets[0].Load) != 118 || loadValue(state.Targets[0].BaseLoad) != 100 {
 		t.Fatalf("检查结果不符 %+v", state)

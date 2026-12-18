@@ -18,17 +18,17 @@ import (
 )
 
 type Server struct {
-	store            *Store
-	auth             *Auth
-	allowPrivate     []netip.Prefix
-	localBillingURL  string
-	billingCacheMu   sync.RWMutex
-	billingCache     *redis.Client
-	billingRefreshMu sync.Mutex
+	store           *Store
+	auth            *Auth
+	allowPrivate    []netip.Prefix
+	localBillingURL string
+	billingCacheMu  sync.RWMutex
+	billingCache    *redis.Client
+	billingWindows  chan remote.BillingQuery
 }
 
 func New(store *Store, auth *Auth, allowPrivate []netip.Prefix) *Server {
-	return &Server{store: store, auth: auth, allowPrivate: slices.Clone(allowPrivate)}
+	return &Server{store: store, auth: auth, allowPrivate: slices.Clone(allowPrivate), billingWindows: make(chan remote.BillingQuery, 64)}
 }
 
 func (s *Server) Handler() http.Handler {
