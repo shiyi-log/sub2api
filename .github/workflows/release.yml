@@ -219,6 +219,8 @@ jobs:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+      FUWU_BASE: ${{ secrets.FUWU_BASE }}
+      FUWU_PROJECT: ${{ vars.FUWU_PROJECT || 'sub2api' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -301,6 +303,82 @@ jobs:
           GITHUB_REPO_NAME: ${{ github.event.repository.name }}
           GITHUB_REPO_OWNER_LOWER: ${{ needs.prepare.outputs.owner_lower }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'skip' }}
+      - name: Generate Fuwu release manifest
+        if: ${{ env.SIMPLE_RELEASE != 'true' && !contains(env.RELEASE_VERSION, '-') }}
+        working-directory: ${{ needs.prepare.outputs.source_dir }}
+        run: |
+          python "$RUNNER_TEMP/release-tools/generate_fuwu_manifest.py" \
+            --input release-input \
+            --output "$RUNNER_TEMP/fuwu-release" \
+            --repository "$GITHUB_REPOSITORY" \
+            --version "$RELEASE_VERSION" \
+            --tag "$RELEASE_TAG" \
+            --revision "$RELEASE_SHA"
+      - name: Upload Fuwu release metadata
+        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' && !contains(env.RELEASE_VERSION, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            "$RUNNER_TEMP/fuwu-release/manifest.json" \
+            "$RUNNER_TEMP/fuwu-release/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+      - name: Sync release to Fuwu
+        if: ${{ env.DRY_RUN != 'true' && env.SIMPLE_RELEASE != 'true' && !contains(env.RELEASE_VERSION, '-') && env.FUWU_BASE != '' }}
+        env:
+          FUWU_USERNAME: ${{ secrets.FUWU_USERNAME }}
+          FUWU_PASSWORD: ${{ secrets.FUWU_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${FUWU_USERNAME:?FUWU_USERNAME secret is required when FUWU_BASE is configured}"
+          : "${FUWU_PASSWORD:?FUWU_PASSWORD secret is required when FUWU_BASE is configured}"
+          base="${FUWU_BASE%/}"
+          access_token="$(jq -er \
+            --arg username "$FUWU_USERNAME" \
+            --arg password "$FUWU_PASSWORD" \
+            -n '{username: $username, password: $password}' |
+            curl --fail-with-body -sS --proto '=https' \
+              -H 'Content-Type: application/json' \
+              --data-binary @- "$base/api/auth/login" |
+            jq -er 'select(.code == 0) | .data.accessToken | strings | select(length > 0)')"
+          sync_response="$(jq -nc --arg project "$FUWU_PROJECT" \
+            '{project: $project, channel: "stable"}' |
+            curl --fail-with-body -sS --proto '=https' \
+              -H "Authorization: Bearer $access_token" \
+              -H 'Content-Type: application/json' \
+              --data-binary @- "$base/api/release-storage/sync-latest")"
+          job_id="$(jq -er '.job.jobId' <<<"$sync_response")"
+          encoded_project="$(printf '%s' "$FUWU_PROJECT" | jq -sRr @uri)"
+          attempt=1
+          while (( attempt <= 300 )); do
+            job_response="$(curl --fail-with-body -sS --proto '=https' \
+              -H "Authorization: Bearer $access_token" \
+              "$base/api/release-storage/sync-jobs/$job_id?project=$encoded_project")"
+            status="$(jq -er '.job.status' <<<"$job_response")"
+            case "$status" in
+              succeeded)
+                jq -e '.job.result.statusCode | numbers' <<<"$job_response" >/dev/null
+                echo "$job_response"
+                exit 0
+                ;;
+              failed)
+                echo "$job_response" >&2
+                exit 1
+                ;;
+              queued|running)
+                sleep 2
+                attempt=$((attempt + 1))
+                ;;
+              *)
+                echo "Unexpected Fuwu sync job status: $status" >&2
+                echo "$job_response" >&2
+                exit 1
+                ;;
+            esac
+          done
+          echo "Fuwu sync job did not finish within 600 seconds: $job_id" >&2
+          exit 1
       - name: Upload dry-run checksums and metadata
         if: ${{ env.DRY_RUN == 'true' }}
         uses: actions/upload-artifact@v7
@@ -310,6 +388,16 @@ jobs:
             ${{ needs.prepare.outputs.source_dir }}/dist/checksums.txt
             ${{ needs.prepare.outputs.source_dir }}/dist/artifacts.json
             ${{ needs.prepare.outputs.source_dir }}/dist/metadata.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload Fuwu dry-run metadata
+        if: ${{ env.DRY_RUN == 'true' && env.SIMPLE_RELEASE != 'true' && !contains(env.RELEASE_VERSION, '-') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuwu-release-dry-run
+          path: |
+            ${{ runner.temp }}/fuwu-release/manifest.json
+            ${{ runner.temp }}/fuwu-release/SHA256SUMS
           if-no-files-found: error
           retention-days: 3
 
