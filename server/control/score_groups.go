@@ -10,10 +10,28 @@ import (
 )
 
 type scoreGroup struct {
+	ID       string         `json:"id"`
+	Name     string         `json:"name"`
+	Platform string         `json:"platform"`
+	Status   string         `json:"status"`
+	Accounts []scoreAccount `json:"accounts"`
+}
+
+type scoreAccount struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Platform string `json:"platform"`
+	Type     string `json:"type"`
 	Status   string `json:"status"`
+}
+
+type scoreGroupAccount struct {
+	ID       int64   `json:"id"`
+	Name     string  `json:"name"`
+	Platform string  `json:"platform"`
+	Type     string  `json:"type"`
+	Status   string  `json:"status"`
+	GroupIDs []int64 `json:"group_ids"`
 }
 
 func (s *Server) localScoreGroups(w http.ResponseWriter, r *http.Request) {
@@ -26,7 +44,7 @@ func (s *Server) localScoreGroups(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var upstream *remote.Error
 		if errors.As(err, &upstream) && upstream.Kind == "permission" {
-			err = issue(403, "local_groups_permission", "请检查本机自有站点管理凭证的分组列表读取权限和授权范围。")
+			err = issue(403, "local_groups_permission", "请检查本机自有站点管理凭证的分组和账户列表读取权限及授权范围。")
 		}
 		problem(w, err)
 		return
@@ -66,7 +84,66 @@ func readScoreGroups(ctx context.Context, panel localPanel) ([]scoreGroup, error
 				return nil, incomplete
 			}
 			seen[g.ID] = true
-			out = append(out, scoreGroup{ID: strconv.FormatInt(g.ID, 10), Name: g.Name, Platform: g.Platform, Status: g.Status})
+			out = append(out, scoreGroup{ID: strconv.FormatInt(g.ID, 10), Name: g.Name, Platform: g.Platform, Status: g.Status, Accounts: []scoreAccount{}})
+		}
+		if len(out) == total {
+			break
+		}
+	}
+	accounts, err := readScoreGroupAccounts(ctx, panel)
+	if err != nil {
+		return nil, err
+	}
+	byGroup := make(map[string][]scoreAccount, len(out))
+	for _, account := range accounts {
+		item := scoreAccount{
+			ID: strconv.FormatInt(account.ID, 10), Name: account.Name,
+			Platform: account.Platform, Type: account.Type, Status: account.Status,
+		}
+		for _, groupID := range account.GroupIDs {
+			id := strconv.FormatInt(groupID, 10)
+			byGroup[id] = append(byGroup[id], item)
+		}
+	}
+	for i := range out {
+		if groupAccounts := byGroup[out[i].ID]; groupAccounts != nil {
+			out[i].Accounts = groupAccounts
+		}
+	}
+	return out, nil
+}
+
+func readScoreGroupAccounts(ctx context.Context, panel localPanel) ([]scoreGroupAccount, error) {
+	const size = 100
+	out := []scoreGroupAccount{}
+	seen := make(map[int64]bool)
+	var total int
+	for page := 1; ; page++ {
+		path := subAccountsPath + "?page=" + strconv.Itoa(page) + "&page_size=" + strconv.Itoa(size) + "&sort_by=id&sort_order=asc"
+		result, err := adminRead[struct {
+			Items    []scoreGroupAccount `json:"items"`
+			Total    *int                `json:"total"`
+			Page     int                 `json:"page"`
+			PageSize int                 `json:"page_size"`
+		}](ctx, panel.client, panel.auth, path)
+		if err != nil {
+			return nil, err
+		}
+		if result.Page != page || result.Total == nil || *result.Total < 0 || result.PageSize != size || result.Items == nil {
+			return nil, issue(502, "incomplete_score_accounts", "本机账户目录未读全，请刷新后重试。")
+		}
+		if page == 1 {
+			total = *result.Total
+		}
+		if *result.Total != total || len(result.Items) != min(size, total-len(out)) {
+			return nil, issue(502, "incomplete_score_accounts", "本机账户目录未读全，请刷新后重试。")
+		}
+		for _, account := range result.Items {
+			if account.ID <= 0 || seen[account.ID] {
+				return nil, issue(502, "incomplete_score_accounts", "本机账户目录未读全，请刷新后重试。")
+			}
+			seen[account.ID] = true
+			out = append(out, account)
 		}
 		if len(out) == total {
 			return out, nil

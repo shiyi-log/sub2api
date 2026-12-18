@@ -2,7 +2,7 @@
 import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
-import { groupCoverage, minimumSamples, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
+import { groupCoverage, minimumSamples, scoreGroupDirectory, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, externalSiteName, groupName, seconds } from '../reportDisplay';
@@ -18,10 +18,19 @@ const page = shallowRef(1);
 const pageSize = 12;
 const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
 const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
-const groups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
+const allGroups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
+const groups = computed(() => allGroups.value.filter(group => {
+  if (scope.value !== 'group' || !selectedGroup.value) return true;
+  return (group.first.group_id || `name:${group.first.group_name || ''}`) === selectedGroup.value;
+}));
 const ranked = computed(() => groups.value.filter(group => group.stats.score !== null).length);
+const groupDirectory = computed(() => scope.value === 'group' ? scoreGroupDirectory(allGroups.value, props.directory) : []);
+const selectedGroup = shallowRef('');
+const filteredDirectory = computed(() => selectedGroup.value
+  ? props.directory?.filter(group => group.id === selectedGroup.value)
+  : props.directory);
 const coverage = computed(() => scope.value === 'group' && props.ready
-  ? groupCoverage(groups.value, props.directory) : undefined);
+  ? groupCoverage(groups.value, filteredDirectory.value) : undefined);
 const pending = computed(() => coverage.value?.pending ?? []);
 const pages = computed(() => Math.max(1, Math.ceil((groups.value.length + pending.value.length) / pageSize)));
 const offset = computed(() => (page.value - 1) * pageSize);
@@ -40,6 +49,9 @@ const schedulerHistory = computed(() => {
   return state.targets.filter(target => target.last_change || decisions.has(target.id)).map(target => ({ target, item: decisions.get(target.id) }));
 });
 const schedulerNames = computed(() => new Map(props.rows.map(row => [row.account_id, accountName(row)])));
+watch(groupDirectory, list => {
+  if (selectedGroup.value && !list.some(group => group.id === selectedGroup.value)) selectedGroup.value = '';
+});
 function schedulerLoadText(item: { load?: number | null; next_load?: number | null }, target: { load: number | null }) {
   const base = target.load ? `默认（${target.load}）` : '沿用并发数';
   return `${item.load ?? base} → ${item.next_load ?? base}`;
@@ -89,6 +101,35 @@ function label(row: LiveSample) {
     </Card>
 
     <ScoreScheduler :rows="rows" :show-history="false" :policy="{ model, metric, target, price: priceTarget, speed: speedWeight }" @state-change="schedulerState = $event" />
+    <Card v-if="scope === 'group'" class="section-card group-index-card">
+      <header class="section-heading">
+        <div>
+          <h2>全部分组 <span class="tag">{{ directory ? groupDirectory.length : '已见 ' + groupDirectory.length }}</span></h2>
+          <p class="hint">按分组列出远端完整账户目录及本轮排名状态，包括没有近期账单的账户。页面每 30 秒刷新，新账户会自动出现。</p>
+        </div>
+        <Button v-if="selectedGroup" size="sm" variant="outline" @click="selectedGroup = ''">显示全部</Button>
+      </header>
+      <p v-if="directoryFailure" role="status" class="hint directory-warning">{{ directoryFailure }}</p>
+      <div v-if="groupDirectory.length" class="group-index" aria-label="全部分组列表">
+        <section v-for="group in groupDirectory" :key="group.id" class="group-card">
+          <button type="button" class="group-select"
+            :aria-pressed="selectedGroup === group.id" @click="selectedGroup = selectedGroup === group.id ? '' : group.id">
+            <strong>{{ group.name }} <small>#{{ group.id }}</small></strong>
+            <span>{{ group.platform || '平台未知' }} · {{ group.status === 'active' ? '启用' : group.status === 'inactive' || group.status === 'disabled' ? '停用' : '状态未知' }}</span>
+            <span>{{ group.accounts.length }} 个账户 · {{ group.items }} 个排名项 · {{ group.scored }} 项可评分</span>
+          </button>
+          <div v-if="group.accounts.length" class="group-accounts" :aria-label="`${group.name} 的全部账户`">
+            <span v-for="account in group.accounts" :key="account.id" class="group-account">
+              <span class="account-state" :class="{ pending: !group.rankedAccounts.has(account.id) }"></span>
+              {{ account.name || `账户 #${account.id}` }}
+              <small>#{{ account.id }} · {{ account.status === 'active' ? '启用' : account.status || '状态未知' }}</small>
+            </span>
+          </div>
+          <p v-else class="group-empty">暂无关联账户</p>
+        </section>
+      </div>
+      <p v-else class="empty">{{ directory ? '远端没有可见分组。' : '读取分组目录和调用记录后显示。' }}</p>
+    </Card>
     <Card class="table-card">
       <header class="section-heading">
         <div>
@@ -101,7 +142,7 @@ function label(row: LiveSample) {
             同一分组按模型、上游账户和计费方式分别排名。
           </p>
           <p v-else class="hint">同一模型内按综合分排序，分数越高越好</p>
-          <p v-if="scope === 'group' && !directory" role="status" class="hint">{{ directoryFailure || '正在读取分组目录…' }}</p>
+          <p v-if="scope === 'group' && selectedGroup" role="status" class="hint">仅显示分组 #{{ selectedGroup }} 的排名项</p>
         </div>
         <div class="tabs">
           <button type="button" :aria-pressed="scope === 'group'" @click="scope = 'group'">按分组</button>
@@ -202,6 +243,24 @@ function label(row: LiveSample) {
 
 <style scoped>
 .score-results { font-variant-numeric: tabular-nums; margin-top: 12px; }
+.group-index-card { margin-bottom: 12px; padding: 16px; }
+.group-index-card .section-heading { margin-bottom: 10px; }
+.group-index-card .section-heading h2 { margin: 0; font-size: 16px; }
+.directory-warning { margin: 0 0 10px; }
+.group-index { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; max-height: 280px; overflow: auto; }
+.group-card { min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; }
+.group-select { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; min-width: 0; text-align: left; font-size: 12px; }
+.group-empty { margin: 4px 0 0; color: var(--ink-muted); font-size: 12px; }
+.group-accounts { display: flex; flex-direction: column; width: 100%; max-height: 190px; margin-top: 5px; overflow: auto; border-top: 1px solid var(--line); }
+.group-account { display: flex; align-items: center; gap: 6px; padding: 3px 0; overflow-wrap: anywhere; }
+.group-account small { color: var(--ink-muted); }
+.account-state { flex: 0 0 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--action); }
+.account-state.pending { background: #a1aab5; }
+.group-select[aria-pressed="true"] { color: var(--action); }
+.group-index strong, .group-index span { max-width: 100%; overflow-wrap: anywhere; }
+.group-index strong { font-size: 13px; }
+.group-index small { color: var(--ink-muted); font-size: 11px; font-weight: 400; }
+.group-index span { color: var(--ink-muted); }
 .filters { display: grid; grid-template-columns: minmax(160px, 1.5fr) repeat(3, minmax(115px, 1fr)) minmax(170px, 1.4fr); gap: 16px; align-items: end; }
 .filters .field, .weight { font-size: 13px; font-weight: 500; min-width: 0; }
 .field select { display: block; margin-top: 7px; }
