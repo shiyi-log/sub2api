@@ -1069,7 +1069,7 @@ func (s *GatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64
 		return gated
 	}
 	if s == nil || s.accountRepo == nil {
-		return nil
+		return gated
 	}
 	directory, err, panicked := loadNamedQuotaDirectory(ctx, s.accountRepo, *groupID)
 	if panicked {

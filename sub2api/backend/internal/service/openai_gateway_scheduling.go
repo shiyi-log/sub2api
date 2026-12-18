@@ -1661,7 +1661,7 @@ func (s *OpenAIGatewayService) applyNamedQuotaGate(ctx context.Context, groupID 
 		return gated
 	}
 	if s == nil || s.accountRepo == nil {
-		return nil
+		return gated
 	}
 	directory, err, panicked := loadNamedQuotaDirectory(ctx, s.accountRepo, *groupID)
 	if panicked {

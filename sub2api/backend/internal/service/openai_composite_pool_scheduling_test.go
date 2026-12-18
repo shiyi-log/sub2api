@@ -130,6 +130,20 @@ func (r *compositePoolTestRepo) ListSchedulableByPlatform(_ context.Context, pla
 	return r.listByPlatform(platform), nil
 }
 
+func (r *compositePoolTestRepo) ListAllWithFilters(_ context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]Account, error) {
+	var out []Account
+	for i := range r.accounts {
+		if platform != "" && r.accounts[i].Platform != platform {
+			continue
+		}
+		if groupID > 0 && !accountInGroup(&r.accounts[i], groupID) {
+			continue
+		}
+		out = append(out, r.accounts[i])
+	}
+	return out, nil
+}
+
 func (r *compositePoolTestRepo) ListSchedulableByGroupIDAndPlatform(_ context.Context, groupID int64, platform string) ([]Account, error) {
 	return r.listByPlatformAndGroup(platform, groupID), nil
 }
