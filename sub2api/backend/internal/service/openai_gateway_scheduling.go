@@ -1070,7 +1070,6 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	if compositePoolPlatformDenied(ctx, account.Platform) {
 		return nil
 	}
-
 	// 检查账号是否需要清理粘性会话
 	// Check if sticky session should be cleared
 	if shouldClearStickySession(account, requestedModel) {
@@ -1094,6 +1093,9 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	account = s.recheckSelectedOpenAIAccountFromDB(ctx, account, groupID, platform, requestedModel, requireCompact, requiredCapability)
 	if account == nil || !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
 		_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+		return nil
+	}
+	if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
 		return nil
 	}
 	if groupID != nil && s.needsUpstreamChannelRestrictionCheck(ctx, groupID) &&
@@ -1179,6 +1181,9 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 		if requireCompact && compactTiers[a.ID] != compactTiers[b.ID] {
 			return compactTiers[a.ID] > compactTiers[b.ID]
 		}
+		if priorityCmp := compareOpenAIAccountSchedulingPriority(a, b); priorityCmp != 0 {
+			return priorityCmp < 0
+		}
 		if rateCmp := rateOrder.compare(a, b); rateCmp != 0 {
 			return rateCmp < 0
 		}
@@ -1195,10 +1200,10 @@ func (s *OpenAIGatewayService) selectBestAccount(ctx context.Context, groupID *i
 func (s *OpenAIGatewayService) isBetterAccount(candidate, current *Account) bool {
 	// 优先级更高（数值更小）
 	// Higher priority (lower value)
-	if candidate.Priority < current.Priority {
+	if openAIAccountSchedulingPriority(candidate) < openAIAccountSchedulingPriority(current) {
 		return true
 	}
-	if candidate.Priority > current.Priority {
+	if openAIAccountSchedulingPriority(candidate) > openAIAccountSchedulingPriority(current) {
 		return false
 	}
 
@@ -1320,6 +1325,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if !s.openAIAccountMatchesSchedulingGroup(account, groupID) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
+					} else if !s.namedQuotaGateAllowsSelection(ctx, groupID, platform, account.ID) {
+						// 闸门拒绝普通粘性账号时保留绑定，等待下一次回落选择。
 					} else if s.isOpenAIAccountRequestRuntimeBlocked(account, requestedModel) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else if needsUpstreamCheck && s.isUpstreamModelRestrictedByChannel(ctx, *groupID, account, requestedModel, requireCompact) {
@@ -1441,8 +1448,8 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 
 		sort.SliceStable(available, func(i, j int) bool {
 			a, b := available[i], available[j]
-			if a.account.Priority != b.account.Priority {
-				return a.account.Priority < b.account.Priority
+			if openAIAccountSchedulingPriority(a.account) != openAIAccountSchedulingPriority(b.account) {
+				return openAIAccountSchedulingPriority(a.account) < openAIAccountSchedulingPriority(b.account)
 			}
 			if a.loadInfo.LoadRate != b.loadInfo.LoadRate {
 				return a.loadInfo.LoadRate < b.loadInfo.LoadRate
@@ -1461,6 +1468,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		shuffleWithinSortGroups(available)
 		if rateOrder.enabled {
 			sort.SliceStable(available, func(i, j int) bool {
+				if priorityCmp := compareOpenAIAccountSchedulingPriority(available[i].account, available[j].account); priorityCmp != 0 {
+					return priorityCmp < 0
+				}
 				return rateOrder.compare(available[i].account, available[j].account) < 0
 			})
 		}
@@ -1517,6 +1527,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		sortAccountsByPriorityAndLastUsed(ordered, false)
 		if rateOrder.enabled {
 			sort.SliceStable(ordered, func(i, j int) bool {
+				if priorityCmp := compareOpenAIAccountSchedulingPriority(ordered[i], ordered[j]); priorityCmp != 0 {
+					return priorityCmp < 0
+				}
 				return rateOrder.compare(ordered[i], ordered[j]) < 0
 			})
 		}
@@ -1567,6 +1580,9 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	sortAccountsByPriorityAndLastUsed(candidates, false)
 	if rateOrder.enabled {
 		sort.SliceStable(candidates, func(i, j int) bool {
+			if priorityCmp := compareOpenAIAccountSchedulingPriority(candidates[i], candidates[j]); priorityCmp != 0 {
+				return priorityCmp < 0
+			}
 			return rateOrder.compare(candidates[i], candidates[j]) < 0
 		})
 	}
@@ -1600,10 +1616,61 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 }
 
 func (s *OpenAIGatewayService) listSchedulableAccounts(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
+	accounts, err := s.listSchedulableAccountsRaw(ctx, groupID, platform)
+	if err != nil {
+		return accounts, err
+	}
+	return s.applyNamedQuotaGate(ctx, groupID, platform, accounts), nil
+}
+
+func (s *OpenAIGatewayService) listSchedulableAccountsRaw(ctx context.Context, groupID *int64, platform string) ([]Account, error) {
 	if openAICompositePoolActive(ctx) {
 		return s.listSchedulableAccountsForCompositePool(ctx, groupID, CompositeCandidatePlatformsFromContext(ctx))
 	}
 	return s.listSchedulableAccountsSinglePlatform(ctx, groupID, platform)
+}
+
+// namedQuotaGateAllowsSelection rechecks sticky and previous-response hits
+// against the same candidate gate used by the normal list path. A sticky
+// binding must not bypass the fixed overnight/long-term order.
+func (s *OpenAIGatewayService) namedQuotaGateAllowsSelection(ctx context.Context, groupID *int64, platform string, accountID int64) bool {
+	if openAICompositePoolActive(ctx) {
+		return true
+	}
+	if platform != PlatformOpenAI || groupID == nil {
+		return true
+	}
+	accounts, err := s.listSchedulableAccountsRaw(ctx, groupID, platform)
+	if err != nil {
+		return false
+	}
+	for _, account := range s.applyNamedQuotaGate(ctx, groupID, platform, accounts) {
+		if account.ID == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *OpenAIGatewayService) applyNamedQuotaGate(ctx context.Context, groupID *int64, platform string, accounts []Account) []Account {
+	if openAICompositePoolActive(ctx) {
+		return accounts
+	}
+	gated := applyNamedQuotaGate(ctx, groupID, platform, accounts)
+	if !namedQuotaGateNeedsDirectory(groupID, platform, accounts) {
+		return gated
+	}
+	if s == nil || s.accountRepo == nil {
+		return gated
+	}
+	directory, err, panicked := loadNamedQuotaDirectory(ctx, s.accountRepo, *groupID)
+	if panicked {
+		return nil
+	}
+	if err != nil {
+		return nil
+	}
+	return applyNamedQuotaGateWithSource(ctx, groupID, platform, accounts, directory)
 }
 
 // listSchedulableAccountsForCompositePool 逐候选 platform 读取既有单平台桶并把
