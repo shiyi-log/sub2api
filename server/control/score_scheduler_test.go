@@ -77,6 +77,90 @@ func TestScoreLatestSampleWeight(t *testing.T) {
 	}
 }
 
+func TestScoreAllModelsKeepsOneModelPerTarget(t *testing.T) {
+	now := time.Now().UTC()
+	speed, price := int64(500), 0.05
+	page := recentScorePage{ReadAt: now}
+	for i := range 21 {
+		page.Items = append(page.Items, scoreSample{ID: strconv.Itoa(i + 1), AccountID: "7", Model: "gpt-model", CreatedAt: now.Add(-time.Duration(i) * time.Second), FirstTokenMS: &speed, UpstreamRatio: &price})
+	}
+	page.Items = append(page.Items,
+		scoreSample{ID: "newer-other-model", AccountID: "7", Model: "claude-model", CreatedAt: now.Add(time.Second), FirstTokenMS: &speed, UpstreamRatio: &price},
+		scoreSample{ID: "other-account", AccountID: "8", Model: "gpt-model", CreatedAt: now, FirstTokenMS: &speed, UpstreamRatio: &price})
+	p := scorePolicy{Model: scoreAllModels, Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	if !p.valid() {
+		t.Fatal("全模型策略应通过现有评分规则校验")
+	}
+	targets := []scheduleTarget{{ID: "7", Model: "gpt-model"}, {ID: "8", Model: "claude-model"}}
+	rows := p.samples(page, targets...)
+	if len(rows["7"]) != 21 || len(rows["8"]) != 0 {
+		t.Fatalf("每个目标只能读取自身指定模型的样本 %+v", rows)
+	}
+	if n, score := p.evaluate(rows["7"]); n != 20 || score == nil {
+		t.Fatalf("单模型账单应保留最新 20 条用于评分 n=%d score=%v", n, score)
+	}
+	decision := p.decide(targets[0], managedAccount{ID: 7, Priority: 1000}, rows["7"], now)
+	if decision.Model != "gpt-model" {
+		t.Fatalf("账户决策应返回实际评分模型 %q", decision.Model)
+	}
+	if named := (scorePolicy{Model: "gpt-model"}).samples(page); len(named["7"]) != 21 || len(named["8"]) != 1 {
+		t.Fatalf("原有指定模型筛选行为发生变化 %+v", named)
+	}
+}
+
+func TestLatestScoreModelSkipsNewerIncompleteRow(t *testing.T) {
+	now := time.Now().UTC()
+	speed, price := int64(500), 0.05
+	page := recentScorePage{ReadAt: now, Items: []scoreSample{
+		{ID: "new", AccountID: "7", Model: "incomplete-model", CreatedAt: now, FirstTokenMS: &speed},
+		{ID: "valid", AccountID: "7", Model: "scored-model", CreatedAt: now.Add(-time.Second), FirstTokenMS: &speed, UpstreamRatio: &price},
+	}}
+	models := latestScoreModels(page, scorePolicy{Metric: "first_token_ms"})
+	if models["7"] != "scored-model" {
+		t.Fatalf("无完整价格的较新账单不能覆盖可评分模型 %+v", models)
+	}
+}
+
+func TestSchedulerProbeModelRequiresTargetModelMatch(t *testing.T) {
+	catalog := probeCatalog{Resolved: map[string]string{"key-a": "claude-model", "key-b": "gpt-model"}}
+	wildcard := scorePolicy{Model: scoreAllModels}
+	if got := schedulerProbeModel(wildcard, "key-a", "claude-model", catalog); got != "claude-model" {
+		t.Fatalf("应使用目录核验的密钥计划型号 %q", got)
+	}
+	if got := schedulerProbeModel(wildcard, "key-a", "gpt-model", catalog); got != "" {
+		t.Fatalf("不得用不匹配目标评分型号的路由补测 %q", got)
+	}
+	if got := schedulerProbeModel(scorePolicy{Model: "explicit-model"}, "key-a", "other", catalog); got != "explicit-model" {
+		t.Fatalf("原有指定模型补测规则发生变化 %q", got)
+	}
+}
+
+func TestSchedulerProbeModelsMapsBoundNativeAccountWithoutRoute(t *testing.T) {
+	bindings := []bindingDTO{
+		{KeyID: "manager-key-a", AccountID: "701", Status: "bound"},
+		{KeyID: "manager-key-b", AccountID: "702", Status: "bound"},
+		{KeyID: "unbound-key", AccountID: "703", Status: "pending"},
+	}
+	keys := []GatewayKey{
+		{ID: "manager-key-a", AccountID: "manager-account-a", Models: []string{"claude-current"}},
+		{ID: "manager-key-b", AccountID: "manager-account-b", Models: []string{"gemini-current"}},
+		{ID: "unbound-key", AccountID: "manager-account-c", Models: []string{"gpt-current"}},
+	}
+	catalog := probeCatalog{
+		Choices:  map[string][]string{"manager-key-a": {"claude-current"}, "manager-key-b": {"gemini-current"}, "unbound-key": {"gpt-current"}},
+		Resolved: map[string]string{"manager-key-a": "claude-scheduled"},
+	}
+	withoutRoutes := schedulerProbeModels(bindings, keys, nil, catalog)
+	if withoutRoutes["701"] != "claude-current" || withoutRoutes["702"] != "gemini-current" || withoutRoutes["703"] != "" {
+		t.Fatalf("模型必须按原生账户绑定映射，且无路由时仍保留目录候选 %+v", withoutRoutes)
+	}
+	routes := []Record{{Key: "manager-key-a", Data: jsonData(probeRoute{AccountID: 701})}}
+	withRoute := schedulerProbeModels(bindings, keys, routes, catalog)
+	if withRoute["701"] != "claude-scheduled" || withRoute["702"] != "gemini-current" {
+		t.Fatalf("配置计划应覆盖绑定密钥的目录默认模型 %+v", withRoute)
+	}
+}
+
 func TestScorePriorityBands(t *testing.T) {
 	for band := 0; band < 20; band++ {
 		low, high := 95-5*band, 99-5*band

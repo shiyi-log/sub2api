@@ -9,6 +9,7 @@ import (
 )
 
 const scoreHalfLife = 1
+const scoreAllModels = "*"
 
 type scorePolicy struct {
 	Model              string        `json:"model"`
@@ -74,6 +75,7 @@ type scheduleTarget struct {
 	DetailPending   bool       `json:"detail_pending,omitempty"`
 	DetailChecked   bool       `json:"detail_checked,omitempty"`
 	ID              string     `json:"id"`
+	Model           string     `json:"model,omitempty"`
 	GroupIDs        []string   `json:"group_ids,omitempty"`
 	Priority        int        `json:"priority"`
 	MinPriority     int        `json:"min_priority,omitempty"`
@@ -88,6 +90,7 @@ type scheduleTarget struct {
 
 type scheduleDecision struct {
 	ID              string     `json:"id"`
+	Model           string     `json:"model,omitempty"`
 	Samples         int        `json:"samples"`
 	Score           *int       `json:"score,omitempty"`
 	CycleEligible   bool       `json:"cycle_eligible,omitempty"`
@@ -279,7 +282,11 @@ func targetPriority(t scheduleTarget, score int) int {
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {
-	d := scheduleDecision{ID: target.ID, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
+	model := target.Model
+	if p.Model != scoreAllModels {
+		model = p.Model
+	}
+	d := scheduleDecision{ID: target.ID, Model: model, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
 	for _, row := range rows {
 		if row.ProbeValidUntil != nil {
 			d.ProbeValidUntil = row.ProbeValidUntil
@@ -303,6 +310,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "无法核对优先级"
 	case currentLoad == nil:
 		d.Reason = "无法核对负载因子或默认并发数"
+	case p.Model == scoreAllModels && target.Model == "":
+		d.Reason = "未配置可用评分模型"
 	case !p.AdjustLoad || loadValue(target.BaseLoad) <= 0:
 		d.Reason = "缺少负载因子基准，请关闭后重新预览"
 	case a.Priority != target.Priority || loadValue(a.LoadFactor) != loadValue(target.Load) ||
@@ -326,10 +335,64 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 	return d
 }
 
-func (p scorePolicy) samples(page recentScorePage) map[string][]scoreSample {
+func (p scorePolicy) samples(page recentScorePage, targets ...scheduleTarget) map[string][]scoreSample {
+	if p.Model == scoreAllModels {
+		return p.samplesForTargets(page, targets)
+	}
+	return p.samplesForModel(page, p.Model)
+}
+
+func (p scorePolicy) samplesForTarget(page recentScorePage, target scheduleTarget) []scoreSample {
+	model := p.Model
+	if model == scoreAllModels {
+		model = target.Model
+	}
+	var rows []scoreSample
+	for _, r := range page.Items {
+		if r.AccountID == target.ID && model != "" && r.Model == model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+			rows = append(rows, r)
+		}
+	}
+	return rows
+}
+
+func (p scorePolicy) samplesForTargets(page recentScorePage, targets []scheduleTarget) map[string][]scoreSample {
+	groups := make(map[string][]scoreSample, len(targets))
+	for _, target := range targets {
+		groups[target.ID] = p.samplesForTarget(page, target)
+	}
+	return groups
+}
+
+func latestScoreModels(page recentScorePage, p scorePolicy) map[string]string {
+	latest := map[string]scoreSample{}
+	for _, row := range page.Items {
+		if row.AccountID == "" || row.Model == "" || row.CreatedAt.After(page.ReadAt) || row.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+			continue
+		}
+		ms := row.FirstTokenMS
+		if p.Metric == "duration_ms" || row.DurationFallback {
+			ms = row.DurationMS
+		}
+		if ms == nil || *ms <= 0 || row.UpstreamRatio == nil || *row.UpstreamRatio < 0 {
+			continue
+		}
+		previous, ok := latest[row.AccountID]
+		if !ok || row.CreatedAt.After(previous.CreatedAt) || (row.CreatedAt.Equal(previous.CreatedAt) && (len(row.ID) > len(previous.ID) || (len(row.ID) == len(previous.ID) && strings.Compare(row.ID, previous.ID) > 0))) {
+			latest[row.AccountID] = row
+		}
+	}
+	models := make(map[string]string, len(latest))
+	for accountID, row := range latest {
+		models[accountID] = row.Model
+	}
+	return models
+}
+
+func (p scorePolicy) samplesForModel(page recentScorePage, model string) map[string][]scoreSample {
 	groups := map[string][]scoreSample{}
 	for _, r := range page.Items {
-		if r.AccountID != "" && r.Model == p.Model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+		if r.AccountID != "" && model != "" && r.Model == model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
 			groups[r.AccountID] = append(groups[r.AccountID], r)
 		}
 	}

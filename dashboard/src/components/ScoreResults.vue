@@ -16,7 +16,7 @@ const priceTarget = shallowRef(0.1);
 const speedWeight = shallowRef(50);
 const selectedGroup = shallowRef('');
 const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
-const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
+const selected = computed(() => props.rows.filter(row => !model.value || model.value === '*' || row.model === model.value));
 const allGroups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
 const groups = computed(() => allGroups.value.filter(group => {
   if (scope.value !== 'group' || !selectedGroup.value) return true;
@@ -76,7 +76,8 @@ function label(row: LiveSample) {
         <label class="field">请求模型
           <select v-model="model">
             <option value="">全部模型</option>
-            <option v-if="model && !models.includes(model)" :value="model">{{ model }}（暂无新记录）</option>
+            <option value="*">按账户模型评分</option>
+            <option v-if="model && model !== '*' && !models.includes(model)" :value="model">{{ model }}（暂无新记录）</option>
             <option v-for="name in models" :key="name">{{ name }}</option>
           </select>
         </label>
@@ -173,7 +174,7 @@ function label(row: LiveSample) {
               <td colspan="6" class="hint-cell">
                 <template v-if="entry.account.status === 'error'">账户异常 · </template>
                 <template v-else-if="entry.account.status !== 'active' || entry.account.schedulable === false">账户已暂停 · </template>
-                {{ ready ? (model ? '本轮未读到 ' + model + ' 的匹配调用' : '本轮未读到匹配调用') : '等待最新样本' }}
+                {{ ready ? (model === '*' ? '本轮未读到账户评分模型的匹配调用' : model ? '本轮未读到 ' + model + ' 的匹配调用' : '本轮未读到匹配调用') : '等待最新样本' }}
               </td>
             </tr>
           </tbody>
