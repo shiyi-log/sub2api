@@ -214,7 +214,7 @@ func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget
 
 func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePolicy) {
 	if t.ID != strconv.FormatInt(a.ID, 10) || schedulerIdentity(a) != t.Identity {
-		t.DetailPending, t.DetailChecked = false, true
+		t.DetailPending, t.DetailChecked = true, false
 		return
 	}
 	if t.PriorityMissing && !a.PriorityMissing {

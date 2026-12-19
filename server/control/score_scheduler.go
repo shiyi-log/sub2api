@@ -265,8 +265,8 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	if err != nil {
-		_, current, readErr := s.scoreState(ctx)
-		s.scoreProbeDispatchClosing.Store(readErr != nil || !current.Enabled)
+		// 开关失败不应长期封锁派发，持久化 revision 会在补测开始前再次验证。
+		s.scoreProbeDispatchClosing.Store(false)
 		problem(w, err)
 		return
 	}
@@ -374,6 +374,34 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 		panel, panelErr := s.localPanel(ctx)
 		if panelErr != nil {
 			directoryErr, directoryFailure = panelErr, "读取账户目录所需的站点配置失败，本轮未完成"
+		} else if initial.SiteID != panel.site.ID || initial.SiteStamp != siteSignature(panel.site) {
+			s.scoreProbeDispatchClosing.Store(true)
+			closeErr := s.store.WithLock(ctx, schedulerKind, func() error {
+				s.scoreProbeDispatchMu.Lock()
+				defer s.scoreProbeDispatchMu.Unlock()
+				rec, state, err := s.scoreState(ctx)
+				if err != nil {
+					return err
+				}
+				if !state.Enabled || state.Revision != initial.Revision {
+					s.scoreProbeDispatchClosing.Store(!state.Enabled)
+					return nil
+				}
+				state.Enabled = false
+				state.Revision = randomID(12)
+				state.Status = "站点已变化，联动已关闭"
+				rec.Data = jsonData(state)
+				if _, err = s.store.Update(ctx, rec); err != nil {
+					return err
+				}
+				s.scoreProbeDispatchClosing.Store(true)
+				return nil
+			})
+			if closeErr != nil && parent.Err() == nil {
+				s.scoreProbeDispatchClosing.Store(false)
+				slog.Warn("评分调度无法关闭已变化站点", "code", asIssue(closeErr).Code)
+			}
+			return started.Add(interval)
 		} else {
 			accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
 			if accountsErr != nil {
@@ -652,13 +680,17 @@ func schedulerSummary(decisions []scheduleDecision) string {
 
 func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p scorePolicy, t *scheduleTarget, rows []scoreSample, now time.Time) scheduleDecision {
 	d := scheduleDecision{ID: t.ID, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
-	if _, err := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID); !errors.Is(err, ErrNotFound) {
+	_, exclusionErr := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID)
+	if exclusionErr == nil {
+		t.ScoreExcluded = true
 		d.Reason = scoreExcluded
-		if err != nil {
-			d.Reason = "无法核对排除规则，跳过调度"
-		}
 		return d
 	}
+	if !errors.Is(exclusionErr, ErrNotFound) {
+		d.Reason = "无法核对排除规则，跳过调度"
+		return d
+	}
+	t.ScoreExcluded = false
 	if t.NeedsReview {
 		d.Reason = "写入待核对，请关闭后重新预览"
 		return d

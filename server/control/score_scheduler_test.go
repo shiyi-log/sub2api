@@ -429,6 +429,11 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 		if calls == 1 {
 			return nativeAccount{}, errors.New("temporary detail failure")
 		}
+		if calls == 2 {
+			mismatched := full
+			mismatched.GroupIDs = []int64{8}
+			return mismatched, nil
+		}
 		return full, nil
 	}
 	first := expandSchedulerTargets([]scheduleTarget{anchor}, []nativeAccount{listed}, policy, detail)
@@ -436,12 +441,16 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 		t.Fatalf("详情暂时失败时应保留待核账户并标记重试 %+v", first)
 	}
 	second := expandSchedulerTargets(first, []nativeAccount{listed}, policy, detail)
-	if calls != 2 || len(second) != 2 || second[1].DetailPending || !second[1].DetailChecked ||
-		second[1].Priority != priority || loadValue(second[1].Load) != load || loadValue(second[1].BaseLoad) != capacity {
-		t.Fatalf("详情恢复后应补齐负载基准并保留核验值 calls=%d targets=%+v", calls, second)
+	if calls != 2 || len(second) != 2 || !second[1].DetailPending || second[1].DetailChecked || second[1].BaseLoad != nil {
+		t.Fatalf("详情身份暂时不一致时应保留待核状态 calls=%d targets=%+v", calls, second)
+	}
+	third := expandSchedulerTargets(second, []nativeAccount{listed}, policy, detail)
+	if calls != 3 || len(third) != 2 || third[1].DetailPending || !third[1].DetailChecked ||
+		third[1].Priority != priority || loadValue(third[1].Load) != load || loadValue(third[1].BaseLoad) != capacity {
+		t.Fatalf("详情恢复后应补齐负载基准并保留核验值 calls=%d targets=%+v", calls, third)
 	}
 	ms, price := int64(500), 0.05
-	decision := policy.decide(second[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+	decision := policy.decide(third[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
 	if !decision.CycleEligible || decision.Score == nil || decision.Reason != "" {
 		t.Fatalf("详情恢复后账户应能生成调度建议 %+v", decision)
 	}
@@ -514,6 +523,68 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || allowed {
 		t.Fatalf("关闭成功后旧规则不得再派发补测，allowed=%v err=%v", allowed, err)
 	}
+	rec, state, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Enabled, state.Revision = true, randomID(12)
+	rec.Data = jsonData(state)
+	if _, err = store.Update(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	s.scoreProbeDispatchClosing.Store(false)
+	locked, unlock := make(chan struct{}), make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- store.WithLock(ctx, schedulerKind, func() error {
+			close(locked)
+			<-unlock
+			return nil
+		})
+	}()
+	<-locked
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	cancelDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": state.Revision}))).WithContext(requestCtx)
+		mux.ServeHTTP(w, r)
+		cancelDone <- w.Code
+	}()
+	cancelDeadline := time.After(time.Second)
+	for !s.scoreProbeDispatchClosing.Load() {
+		select {
+		case <-cancelDeadline:
+			cancelRequest()
+			close(unlock)
+			t.Fatal("取消测试的关闭请求未开始等待")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancelRequest()
+	select {
+	case <-cancelDone:
+	case <-time.After(time.Second):
+		close(unlock)
+		t.Fatal("取消后的关闭请求未返回")
+	}
+	close(unlock)
+	if err = <-lockDone; err != nil {
+		t.Fatal(err)
+	}
+	if s.scoreProbeDispatchClosing.Load() {
+		t.Fatal("关闭请求取消后不应永久封锁派发")
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || !allowed {
+		t.Fatalf("取消的关闭请求未修改数据库中的联动规则，仍应允许补测，allowed=%v err=%v", allowed, err)
+	}
+	rec, _, err = s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Delete(ctx, schedulerKind, rec.ID, rec.Version); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestScoreSchedulerSwitch(t *testing.T) {
@@ -535,7 +606,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if err = store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var writes, reads, priority, load, legacyTier atomic.Int32
+	var writes, reads, accountListReads, priority, load, legacyTier atomic.Int32
 	priority.Store(50)
 	load.Store(100)
 	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority, directoryUnavailable atomic.Bool
@@ -573,6 +644,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
+			accountListReads.Add(1)
 			if directoryUnavailable.Load() {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -737,6 +809,33 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if !state.Enabled || writes.Load() != 0 {
 		t.Fatal("开关或执行时机错误")
 	}
+	schedulerRecord, savedState, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedState.SiteStamp = "stale-site-signature"
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	accountReadsBeforeSiteChange := accountListReads.Load()
+	s.runScoreScheduler(ctx)
+	call("GET", "", nil, 200, &state)
+	if state.Enabled || state.Status != "站点已变化，联动已关闭" || accountListReads.Load() != accountReadsBeforeSiteChange {
+		t.Fatalf("站点指纹变化后应先关闭联动，不读取账户目录或派发补测 %+v", state)
+	}
+	schedulerRecord, savedState, err = s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedState.SiteStamp = siteSignature(panelForExclusion.site)
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/preview", p, 200, &preview)
+	input["preview_id"], input["revision"], input["account_ids"] = preview.ID, state.Revision, []string{"7"}
+	call("PUT", "", input, 200, &state)
 	call("PUT", "", input, 409, nil)
 	s = New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	s.SetLocalBillingURL(fixture.URL)
@@ -810,6 +909,15 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	fixtureAccount := managedAccount{ID: 7, Priority: 50, LoadFactor: new(int), CanReadLoad: true, GroupIDs: []string{"1"}, Type: "apikey", Platform: "openai"}
 	*fixtureAccount.LoadFactor = 100
 	target := schedulerTarget(fixtureAccount)
+	exclude(true)
+	target.ScoreExcluded = true
+	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != scoreExcluded {
+		t.Fatalf("排除联动后未阻止自动写入 %+v", result)
+	}
+	exclude(false)
+	if result := s.applyScoreTarget(ctx, panel, p, &target, nil, time.Now()); result.Reason != "最近一小时没有匹配账单" || target.ScoreExcluded {
+		t.Fatalf("解除排除后旧状态不应继续阻止联动 %+v target=%+v", result, target)
+	}
 	paused.Store(true)
 	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已暂停或不可调度" || writes.Load() != 1 {
 		t.Fatal(result)

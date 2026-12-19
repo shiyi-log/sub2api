@@ -207,7 +207,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
         <summary>优先级区间由 API 请求中的 priority_tiers 配置。数值越小越优先。查看当前配置</summary>
         <ul class="bands"><li>过夜车 {{ preview.after.policy.priority_tiers.overnight.min }} 起，每档 {{ preview.after.policy.priority_tiers.overnight.step }}</li><li>长效车 {{ preview.after.policy.priority_tiers.long_term.min }} 起，每档 {{ preview.after.policy.priority_tiers.long_term.step }}</li><li>普通 {{ preview.after.policy.priority_tiers.ordinary.min }} 起，每档 {{ preview.after.policy.priority_tiers.ordinary.step }}</li><li>自用 {{ preview.after.policy.priority_tiers.self.min }} 起，每档 {{ preview.after.policy.priority_tiers.self.step }}</li></ul>
       </details>
-      <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。没有匹配账单的账户在配置专用补测路由和空闲计划后，两小时内至少主动请求一次，主动请求之间至少间隔两小时，核账成功后进入评分和调度。同一账户和模型近 1 小时没有业务账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。优先级区间和刷新间隔按 API 请求中的配置实时生效。同档内仍按最新得分计算负载因子，两项都不变时跳过写入。</p>
+      <p class="hint">有 {{ minimumSamples }} 条有效账单即可参与调度。没有匹配账单的账户在配置专用补测路由和空闲计划后，后台会在满足条件时按周期尝试主动请求，每把密钥的主动请求至少间隔两小时。核账成功后进入评分和调度。同一账户和模型近 1 小时没有业务账单时，可沿用有效期内最新的已核验补测。暂停的账户保持暂停。优先级区间和刷新间隔按 API 请求中的配置实时生效。同档内仍按最新得分计算负载因子，两项都不变时跳过写入。</p>
       <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。{{ preview.after.policy.use_concurrency_base ? '使用已核对的并发上限作为基准，当前负载因子用于核对人工调整。' : '优先使用已设置的负载因子，缺失时使用已核对的并发数。' }}调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
