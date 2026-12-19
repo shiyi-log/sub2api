@@ -148,7 +148,9 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		detailPending, detailChecked := false, false
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
 		if p.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
-			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
+			detailCtx, detailCancel := context.WithTimeout(ctx, 3*time.Second)
+			detail, err := adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
+			detailCancel()
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
 				detailPending = true
@@ -820,6 +822,15 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 	if len(unscored) == 0 {
 		return nil
 	}
+	stateCtx, stateCancel := context.WithTimeout(ctx, 5*time.Second)
+	_, state, err := s.scoreState(stateCtx)
+	stateCancel()
+	if err != nil {
+		return err
+	}
+	if !state.Enabled || state.Revision != revision || state.SiteID != panel.site.ID {
+		return nil
+	}
 	routeCtx, routeCancel := context.WithTimeout(ctx, 5*time.Second)
 	routes, err := s.store.List(routeCtx, probeRouteKind, panel.site.ID)
 	routeCancel()
@@ -873,10 +884,6 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 				return
 			}
 			defer func() { <-sem }()
-			_, state, err := s.scoreState(ctx)
-			if err != nil || !state.Enabled || state.Revision != revision || state.SiteID != panel.site.ID {
-				return
-			}
 			if _, err := s.probeUnscoredForScheduler(ctx, item.keyID, item.model, mustInt64(item.accountID), panel.site.ID, revision); err != nil && ctx.Err() == nil {
 				slog.Warn("未评分渠道主动补测失败", "account_id", item.accountID, "code", asIssue(err).Code)
 			}
