@@ -180,7 +180,7 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 }
 
 func (s *Server) syncProbeCooling(ctx context.Context, row *Record, key *GatewayKey, account probeAccount, now time.Time) (bool, error) {
-	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, now)
+	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, key.ProbeStartedAt, now)
 	if nextCooling == key.ProbeCooling && !resumed {
 		return nextCooling, nil
 	}
