@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,13 +19,15 @@ import (
 )
 
 type Server struct {
-	store           *Store
-	auth            *Auth
-	allowPrivate    []netip.Prefix
-	localBillingURL string
-	billingCacheMu  sync.RWMutex
-	billingCache    *redis.Client
-	billingWindows  chan remote.BillingQuery
+	store                     *Store
+	auth                      *Auth
+	allowPrivate              []netip.Prefix
+	localBillingURL           string
+	billingCacheMu            sync.RWMutex
+	billingCache              *redis.Client
+	billingWindows            chan remote.BillingQuery
+	scoreProbeDispatchMu      sync.Mutex
+	scoreProbeDispatchClosing atomic.Bool
 }
 
 func New(store *Store, auth *Auth, allowPrivate []netip.Prefix) *Server {

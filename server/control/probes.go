@@ -279,6 +279,16 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		return postpone("billing_unavailable", retry)
 	}
 	now = time.Now().UTC()
+	dispatchCtx := ctx
+	releaseDispatch := func() {}
+	if urgent != nil && urgent.revision != "" {
+		var allowed bool
+		dispatchCtx, releaseDispatch, allowed, err = s.beginScoreProbeDispatch(ctx, urgent.siteID, urgent.revision, urgent.accountID)
+		if err != nil || !allowed {
+			return false, err
+		}
+		defer releaseDispatch()
+	}
 	attempt, err := s.startProbe(ctx, panel, route, key, siteName, source, now)
 	if err != nil {
 		return false, err
@@ -304,11 +314,12 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	}
 	status := "billing_pending"
 	defer func() { s.audit(ctx, action, key.SiteID, key.ID, status) }()
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(dispatchCtx, 20*time.Second)
 	start := time.Now()
 	callErr := panel.client.ProbeLocal(probeCtx, secret, config.Protocol, model, attempt.Key)
 	elapsed := time.Since(start).Milliseconds()
 	cancel()
+	releaseDispatch()
 	finished := time.Now().UTC()
 	// 先保存响应完整性，再核对账单。写入失败时仍保留实际账单，但排除动态评分。
 	if callErr == nil {

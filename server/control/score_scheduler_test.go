@@ -5,8 +5,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"os"
 	"strconv"
@@ -75,6 +77,90 @@ func TestScoreLatestSampleWeight(t *testing.T) {
 	}
 }
 
+func TestScoreAllModelsKeepsOneModelPerTarget(t *testing.T) {
+	now := time.Now().UTC()
+	speed, price := int64(500), 0.05
+	page := recentScorePage{ReadAt: now}
+	for i := range 21 {
+		page.Items = append(page.Items, scoreSample{ID: strconv.Itoa(i + 1), AccountID: "7", Model: "gpt-model", CreatedAt: now.Add(-time.Duration(i) * time.Second), FirstTokenMS: &speed, UpstreamRatio: &price})
+	}
+	page.Items = append(page.Items,
+		scoreSample{ID: "newer-other-model", AccountID: "7", Model: "claude-model", CreatedAt: now.Add(time.Second), FirstTokenMS: &speed, UpstreamRatio: &price},
+		scoreSample{ID: "other-account", AccountID: "8", Model: "gpt-model", CreatedAt: now, FirstTokenMS: &speed, UpstreamRatio: &price})
+	p := scorePolicy{Model: scoreAllModels, Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	if !p.valid() {
+		t.Fatal("全模型策略应通过现有评分规则校验")
+	}
+	targets := []scheduleTarget{{ID: "7", Model: "gpt-model"}, {ID: "8", Model: "claude-model"}}
+	rows := p.samples(page, targets...)
+	if len(rows["7"]) != 21 || len(rows["8"]) != 0 {
+		t.Fatalf("每个目标只能读取自身指定模型的样本 %+v", rows)
+	}
+	if n, score := p.evaluate(rows["7"]); n != 20 || score == nil {
+		t.Fatalf("单模型账单应保留最新 20 条用于评分 n=%d score=%v", n, score)
+	}
+	decision := p.decide(targets[0], managedAccount{ID: 7, Priority: 1000}, rows["7"], now)
+	if decision.Model != "gpt-model" {
+		t.Fatalf("账户决策应返回实际评分模型 %q", decision.Model)
+	}
+	if named := (scorePolicy{Model: "gpt-model"}).samples(page); len(named["7"]) != 21 || len(named["8"]) != 1 {
+		t.Fatalf("原有指定模型筛选行为发生变化 %+v", named)
+	}
+}
+
+func TestLatestScoreModelSkipsNewerIncompleteRow(t *testing.T) {
+	now := time.Now().UTC()
+	speed, price := int64(500), 0.05
+	page := recentScorePage{ReadAt: now, Items: []scoreSample{
+		{ID: "new", AccountID: "7", Model: "incomplete-model", CreatedAt: now, FirstTokenMS: &speed},
+		{ID: "valid", AccountID: "7", Model: "scored-model", CreatedAt: now.Add(-time.Second), FirstTokenMS: &speed, UpstreamRatio: &price},
+	}}
+	models := latestScoreModels(page, scorePolicy{Metric: "first_token_ms"})
+	if models["7"] != "scored-model" {
+		t.Fatalf("无完整价格的较新账单不能覆盖可评分模型 %+v", models)
+	}
+}
+
+func TestSchedulerProbeModelRequiresTargetModelMatch(t *testing.T) {
+	catalog := probeCatalog{Resolved: map[string]string{"key-a": "claude-model", "key-b": "gpt-model"}}
+	wildcard := scorePolicy{Model: scoreAllModels}
+	if got := schedulerProbeModel(wildcard, "key-a", "claude-model", catalog); got != "claude-model" {
+		t.Fatalf("应使用目录核验的密钥计划型号 %q", got)
+	}
+	if got := schedulerProbeModel(wildcard, "key-a", "gpt-model", catalog); got != "" {
+		t.Fatalf("不得用不匹配目标评分型号的路由补测 %q", got)
+	}
+	if got := schedulerProbeModel(scorePolicy{Model: "explicit-model"}, "key-a", "other", catalog); got != "explicit-model" {
+		t.Fatalf("原有指定模型补测规则发生变化 %q", got)
+	}
+}
+
+func TestSchedulerProbeModelsMapsBoundNativeAccountWithoutRoute(t *testing.T) {
+	bindings := []bindingDTO{
+		{KeyID: "manager-key-a", AccountID: "701", Status: "bound"},
+		{KeyID: "manager-key-b", AccountID: "702", Status: "bound"},
+		{KeyID: "unbound-key", AccountID: "703", Status: "pending"},
+	}
+	keys := []GatewayKey{
+		{ID: "manager-key-a", AccountID: "manager-account-a", Models: []string{"claude-current"}},
+		{ID: "manager-key-b", AccountID: "manager-account-b", Models: []string{"gemini-current"}},
+		{ID: "unbound-key", AccountID: "manager-account-c", Models: []string{"gpt-current"}},
+	}
+	catalog := probeCatalog{
+		Choices:  map[string][]string{"manager-key-a": {"claude-current"}, "manager-key-b": {"gemini-current"}, "unbound-key": {"gpt-current"}},
+		Resolved: map[string]string{"manager-key-a": "claude-scheduled"},
+	}
+	withoutRoutes := schedulerProbeModels(bindings, keys, nil, catalog)
+	if withoutRoutes["701"] != "claude-current" || withoutRoutes["702"] != "gemini-current" || withoutRoutes["703"] != "" {
+		t.Fatalf("模型必须按原生账户绑定映射，且无路由时仍保留目录候选 %+v", withoutRoutes)
+	}
+	routes := []Record{{Key: "manager-key-a", Data: jsonData(probeRoute{AccountID: 701})}}
+	withRoute := schedulerProbeModels(bindings, keys, routes, catalog)
+	if withRoute["701"] != "claude-scheduled" || withRoute["702"] != "gemini-current" {
+		t.Fatalf("配置计划应覆盖绑定密钥的目录默认模型 %+v", withRoute)
+	}
+}
+
 func TestScorePriorityBands(t *testing.T) {
 	for band := 0; band < 20; band++ {
 		low, high := 95-5*band, 99-5*band
@@ -134,11 +220,21 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 		{ID: "7", GroupIDs: []string{"2"}, Priority: 0, MinPriority: 1000, FixedPriority: &overnightPriority, Load: &load, BaseLoad: &load, Identity: schedulerIdentity(accounts[0].public())},
 		{ID: "8", GroupIDs: []string{"2"}, Priority: 50, MinPriority: 1000, Load: &load, BaseLoad: &load, Identity: schedulerIdentityForProfile(accounts[1].public(), "ordinary")},
 	}
-	got := expandSchedulerTargets(targets, accounts, nil, scorePolicy{}, nil)
+	got := expandSchedulerTargets(targets, accounts, scorePolicy{}, nil)
 	if len(got) != 2 || got[0].MinPriority != 0 || got[0].PriorityStep != 25 || got[0].FixedPriority != nil ||
 		got[1].MinPriority != 11000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
 		got[1].Identity != schedulerIdentity(accounts[1].public()) {
 		t.Fatalf("旧目标未升级到评分优先级区间 %+v", got)
+	}
+}
+
+func TestExpandSchedulerTargetsIncludesAccountFromAnotherGroup(t *testing.T) {
+	priority := 50
+	account := nativeAccount{ID: 8, Name: "无账单渠道", Status: "active", GroupIDs: []int64{9}, Priority: &priority, LoadFactor: json.RawMessage("100"), Schedulable: true}
+	targets := []scheduleTarget{{ID: "7", GroupIDs: []string{"2"}}}
+	got := expandSchedulerTargets(targets, []nativeAccount{account}, scorePolicy{}, nil)
+	if len(got) != 2 || got[1].ID != "8" || got[1].GroupIDs[0] != "9" {
+		t.Fatalf("已有补测路由的无账单账户未加入调度目标 %+v", got)
 	}
 }
 
@@ -162,7 +258,7 @@ func TestPriorityUpgradePreservesManualChangesAndIdentity(t *testing.T) {
 			}
 			renamed := account
 			renamed.Name = "自用"
-			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, nil, scorePolicy{}, nil)[0]
+			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, scorePolicy{}, nil)[0]
 			got.upgradePriority(renamed.public())
 			if d := p.decide(got, renamed.public(), nil, time.Now()); d.Reason != "账户或分组已变化" || got.Identity != original.Identity {
 				t.Fatalf("身份迁移不应接受后续跨区间改名 %+v", got)
@@ -217,6 +313,9 @@ func TestScoreDecision(t *testing.T) {
 	}
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 1000, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
+	if decision := p.decide(target, a, nil, now); !decision.CycleEligible || decision.Score != nil {
+		t.Fatalf("无账单账户应进入周期检查并保留待评分状态 %+v", decision)
+	}
 	d := p.decide(target, a, rows, now)
 	if d.Samples != 20 || *d.Score != 68 || d.Priority != 4000 || *d.NextLoad != 118 || d.Reason != "" {
 		t.Fatal(d)
@@ -258,6 +357,26 @@ func TestScoreDecision(t *testing.T) {
 	a.GroupIDs = []string{"2"}
 	if p.decide(target, a, rows, now).Reason == "" {
 		t.Fatal("分组变化后仍参与")
+	}
+}
+
+func TestScoreDecisionCycleIncludesPausedExcludedAndInvalidAccounts(t *testing.T) {
+	load := 100
+	policy := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	for _, account := range []managedAccount{
+		{ID: 8, Status: "active", Schedulable: true, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 9, Status: "active", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 10, Status: "error", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 11, Status: "active", Schedulable: true, Priority: 50, LoadFactor: &load, CanReadLoad: true, ScoreExcluded: true},
+	} {
+		target := schedulerTarget(account)
+		decision := policy.decide(target, account, nil, time.Now())
+		if !decision.CycleEligible {
+			t.Fatalf("账户 %d 未进入周期检查 %+v", account.ID, decision)
+		}
+		if account.ScoreExcluded && decision.Reason != scoreExcluded {
+			t.Fatalf("排除状态未反映在预览 %+v", decision)
+		}
 	}
 }
 
@@ -342,13 +461,13 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 		return detail, nil
 	}
 	expand := func(targets []scheduleTarget) []scheduleTarget {
-		return expandSchedulerTargets(targets, []nativeAccount{item}, nil, p, fetch)
+		return expandSchedulerTargets(targets, []nativeAccount{item}, p, fetch)
 	}
 	got := expand(expand([]scheduleTarget{anchor}))
 	if calls != 1 || len(got) != 2 || loadValue(got[1].Load) != 670 || loadValue(got[1].BaseLoad) != 1000 {
 		t.Fatalf("首次加入时应核实详情，后续保留负载快照 %+v", got)
 	}
-	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "没有同时具备有效耗时和价格的账单" {
+	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "最近一小时没有匹配账单" {
 		t.Fatalf("详情负载不应被误判为手动调整 %+v", d)
 	}
 	detail.LoadFactor = json.RawMessage("800")
@@ -365,13 +484,223 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	if !p.needsAccountDetail(detail.public()) {
 		t.Fatal("列表返回显式负载却缺少并发上限时，需先核对详情")
 	}
-	if len(expand([]scheduleTarget{anchor})) != 1 {
-		t.Fatal("并发不可核实时不应加入")
+	unverifiable := expand([]scheduleTarget{anchor})
+	if len(unverifiable) != 2 || loadValue(unverifiable[1].BaseLoad) != 0 {
+		t.Fatalf("并发基准不可核实时仍应纳入周期检查且不能猜测基准 %+v", unverifiable)
+	}
+	if decision := p.decide(unverifiable[1], detail.public(), nil, time.Now()); !decision.CycleEligible || decision.Reason != "缺少负载因子基准，请关闭后重新预览" {
+		t.Fatalf("缺少基准的账户应进入检查但不写入 %+v", decision)
 	}
 	detail.Concurrency = &capacity
 	detail.GroupIDs = []int64{8}
-	if len(expand([]scheduleTarget{anchor})) != 1 {
-		t.Fatal("详情分组变化时不应加入")
+	changedGroup := expand([]scheduleTarget{anchor})
+	if len(changedGroup) != 2 || changedGroup[1].GroupIDs[0] != "8" {
+		t.Fatalf("其他分组账户也应进入周期检查 %+v", changedGroup)
+	}
+}
+
+func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) {
+	priority, capacity, load := 50, 100, 80
+	listed := nativeAccount{ID: 2, Name: "待核账户", Status: "active", GroupIDs: []int64{7}, Priority: &priority, Schedulable: true}
+	full := listed
+	full.Concurrency = &capacity
+	full.LoadFactor = json.RawMessage(strconv.Itoa(load))
+	policy := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true, UseConcurrencyBase: true}
+	anchor := scheduleTarget{ID: "1", GroupIDs: []string{"1"}}
+	calls := 0
+	detail := func(string) (nativeAccount, error) {
+		calls++
+		if calls == 1 {
+			return nativeAccount{}, errors.New("temporary detail failure")
+		}
+		if calls == 2 {
+			mismatched := full
+			mismatched.GroupIDs = []int64{8}
+			return mismatched, nil
+		}
+		if calls == 3 {
+			partial := full
+			partial.Priority = nil
+			return partial, nil
+		}
+		if calls == 4 {
+			partial := full
+			partial.Concurrency = nil
+			return partial, nil
+		}
+		return full, nil
+	}
+	first := expandSchedulerTargets([]scheduleTarget{anchor}, []nativeAccount{listed}, policy, detail)
+	if len(first) != 2 || !first[1].DetailPending || first[1].BaseLoad != nil {
+		t.Fatalf("详情暂时失败时应保留待核账户并标记重试 %+v", first)
+	}
+	second := expandSchedulerTargets(first, []nativeAccount{listed}, policy, detail)
+	if calls != 2 || len(second) != 2 || !second[1].DetailPending || second[1].DetailChecked || second[1].BaseLoad != nil {
+		t.Fatalf("详情身份暂时不一致时应保留待核状态 calls=%d targets=%+v", calls, second)
+	}
+	third := expandSchedulerTargets(second, []nativeAccount{listed}, policy, detail)
+	if calls != 3 || len(third) != 2 || !third[1].DetailPending || third[1].DetailChecked ||
+		third[1].Priority != priority || loadValue(third[1].Load) != load || loadValue(third[1].BaseLoad) != capacity {
+		t.Fatalf("详情未返回优先级时应继续待核 calls=%d targets=%+v", calls, third)
+	}
+	fourth := expandSchedulerTargets(third, []nativeAccount{listed}, policy, detail)
+	if calls != 4 || len(fourth) != 2 || !fourth[1].DetailPending || fourth[1].DetailChecked ||
+		fourth[1].Priority != priority || loadValue(fourth[1].Load) != load || loadValue(fourth[1].BaseLoad) != capacity {
+		t.Fatalf("详情未返回并发基准时应继续待核 calls=%d targets=%+v", calls, fourth)
+	}
+	fifth := expandSchedulerTargets(fourth, []nativeAccount{listed}, policy, detail)
+	if calls != 5 || len(fifth) != 2 || fifth[1].DetailPending || !fifth[1].DetailChecked ||
+		fifth[1].Priority != priority || loadValue(fifth[1].Load) != load || loadValue(fifth[1].BaseLoad) != capacity {
+		t.Fatalf("详情恢复后应补齐所有字段并保留核验值 calls=%d targets=%+v", calls, fifth)
+	}
+	ms, price := int64(500), 0.05
+	decision := policy.decide(fifth[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+	if !decision.CycleEligible || decision.Score == nil || decision.Reason != "" {
+		t.Fatalf("详情恢复后账户应能生成调度建议 %+v", decision)
+	}
+}
+
+func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
+	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("需要隔离的 PostgreSQL 测试库")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	store, err := NewStore(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state := scheduleState{Enabled: true, SiteID: "site", Revision: "revision", Policy: scorePolicy{Model: "m"}}
+	if _, err = store.Insert(ctx, Record{Kind: schedulerKind, ID: schedulerID, Data: jsonData(state)}); err != nil {
+		t.Fatal(err)
+	}
+	s := New(store, nil, nil)
+	if _, err = store.Insert(ctx, Record{Kind: exclusionKind, Scope: state.SiteID, Key: "7"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision, 7); err != nil || allowed {
+		t.Fatalf("当前已排除的账户不得开始补测，allowed=%v err=%v", allowed, err)
+	}
+	exclusion, err := store.GetByKey(ctx, exclusionKind, state.SiteID, "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Delete(ctx, exclusion.Kind, exclusion.ID, exclusion.Version); err != nil {
+		t.Fatal(err)
+	}
+	dispatchCtx, release, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision)
+	if err != nil || !allowed {
+		t.Fatalf("有效联动应准许补测派发，allowed=%v err=%v", allowed, err)
+	}
+	defer release()
+	trace := httptrace.ContextClientTrace(dispatchCtx)
+	if trace == nil || trace.WroteRequest == nil {
+		t.Fatal("补测请求缺少派发同步点")
+	}
+	mux := http.NewServeMux()
+	s.registerScores(mux)
+	started, done := make(chan struct{}), make(chan int, 1)
+	go func() {
+		close(started)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": state.Revision}))))
+		done <- w.Code
+	}()
+	<-started
+	deadline := time.After(time.Second)
+	for !s.scoreProbeDispatchClosing.Load() {
+		select {
+		case <-deadline:
+			t.Fatal("关闭请求未进入补测派发保护")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case code := <-done:
+		t.Fatalf("请求写出前关闭不应返回，状态 %d", code)
+	case <-time.After(20 * time.Millisecond):
+	}
+	trace.WroteRequest(httptrace.WroteRequestInfo{})
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("关闭联动状态 %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("请求写出后关闭未完成")
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || allowed {
+		t.Fatalf("关闭成功后旧规则不得再派发补测，allowed=%v err=%v", allowed, err)
+	}
+	rec, state, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Enabled, state.Revision = true, randomID(12)
+	rec.Data = jsonData(state)
+	if _, err = store.Update(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	s.scoreProbeDispatchClosing.Store(false)
+	locked, unlock := make(chan struct{}), make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- store.WithLock(ctx, schedulerKind, func() error {
+			close(locked)
+			<-unlock
+			return nil
+		})
+	}()
+	<-locked
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	cancelDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": state.Revision}))).WithContext(requestCtx)
+		mux.ServeHTTP(w, r)
+		cancelDone <- w.Code
+	}()
+	cancelDeadline := time.After(time.Second)
+	for !s.scoreProbeDispatchClosing.Load() {
+		select {
+		case <-cancelDeadline:
+			cancelRequest()
+			close(unlock)
+			t.Fatal("取消测试的关闭请求未开始等待")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancelRequest()
+	select {
+	case <-cancelDone:
+	case <-time.After(time.Second):
+		close(unlock)
+		t.Fatal("取消后的关闭请求未返回")
+	}
+	close(unlock)
+	if err = <-lockDone; err != nil {
+		t.Fatal(err)
+	}
+	if s.scoreProbeDispatchClosing.Load() {
+		t.Fatal("关闭请求取消后不应永久封锁派发")
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || !allowed {
+		t.Fatalf("取消的关闭请求未修改数据库中的联动规则，仍应允许补测，allowed=%v err=%v", allowed, err)
+	}
+	rec, _, err = s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Delete(ctx, schedulerKind, rec.ID, rec.Version); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -394,10 +723,10 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if err = store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var writes, reads, priority, load, legacyTier atomic.Int32
+	var writes, reads, accountListReads, priority, load, legacyTier atomic.Int32
 	priority.Store(50)
 	load.Store(100)
-	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority atomic.Bool
+	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority, directoryUnavailable atomic.Bool
 	entered, resume := make(chan struct{}), make(chan struct{})
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-Key") != "test-local" {
@@ -432,6 +761,11 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
+			accountListReads.Add(1)
+			if directoryUnavailable.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if legacyTier.Load() == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -518,6 +852,22 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatal("默认开启")
 	}
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80, AdjustLoad: true}
+	badKey, err := store.Insert(ctx, Record{Kind: gatewayKeyKind, ID: "malformed-key", Data: []byte(`{"enabled":"invalid"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wildcardPreview adminPreviewData
+	wildcard := p
+	wildcard.Model = scoreAllModels
+	call("POST", "/preview", wildcard, 200, &wildcardPreview)
+	var wildcardState scheduleState
+	if json.Unmarshal(wildcardPreview.After, &wildcardState) != nil || len(wildcardState.Targets) != 1 ||
+		wildcardState.Targets[0].Model != "m" || wildcardState.Decisions[0].Model != "m" || wildcardState.Decisions[0].Samples != 1 || wildcardState.Decisions[0].Score == nil {
+		t.Fatalf("网关密钥目录读取失败不应阻断已有样本的全模型评分预览 %+v", wildcardState.Decisions)
+	}
+	if err = store.Delete(ctx, badKey.Kind, badKey.ID, badKey.Version); err != nil {
+		t.Fatal(err)
+	}
 	var preview adminPreviewData
 	legacy := p
 	legacy.AdjustLoad = false
@@ -579,8 +929,9 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var blocked adminPreviewData
 	call("POST", "/preview", p, 200, &blocked)
 	var blockedState scheduleState
-	if json.Unmarshal(blocked.After, &blockedState) != nil || len(blockedState.Targets) != 0 {
-		t.Fatal("预览包含排除账户")
+	if json.Unmarshal(blocked.After, &blockedState) != nil || len(blockedState.Targets) != 1 ||
+		!blockedState.Targets[0].ScoreExcluded || !blockedState.Decisions[0].CycleEligible || blockedState.Decisions[0].Reason != scoreExcluded {
+		t.Fatalf("排除账户应继续显示并进入周期检查 %+v", blockedState)
 	}
 	denied := s.applyScoreTarget(ctx, panelForExclusion, p, &scheduleTarget{ID: "7"}, nil, time.Now())
 	if denied.Reason != "已排除自动调度" || writes.Load() != 0 {
@@ -591,9 +942,58 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	if !state.Enabled || writes.Load() != 0 {
 		t.Fatal("开关或执行时机错误")
 	}
+	schedulerRecord, savedState, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedState.SiteStamp = "stale-site-signature"
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	accountReadsBeforeSiteChange := accountListReads.Load()
+	s.runScoreScheduler(ctx)
+	call("GET", "", nil, 200, &state)
+	if state.Enabled || state.Status != "站点已变化，联动已关闭" || accountListReads.Load() != accountReadsBeforeSiteChange {
+		t.Fatalf("站点指纹变化后应先关闭联动，不读取账户目录或派发补测 %+v", state)
+	}
+	schedulerRecord, savedState, err = s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedState.SiteStamp = siteSignature(panelForExclusion.site)
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/preview", p, 200, &preview)
+	input["preview_id"], input["revision"], input["account_ids"] = preview.ID, state.Revision, []string{"7"}
+	call("PUT", "", input, 200, &state)
 	call("PUT", "", input, 409, nil)
 	s = New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	s.SetLocalBillingURL(fixture.URL)
+	multi.Store(true)
+	directoryUnavailable.Store(true)
+	paused.Store(true)
+	writesBeforeDirectoryFailure := writes.Load()
+	failedNext := s.runScoreScheduler(ctx)
+	call("GET", "", nil, 200, &state)
+	if state.Checked == nil || state.Status != "读取完整账户目录失败，本轮未完成，仅检查了已保存目标" || len(state.Decisions) != 1 ||
+		state.Decisions[0].ID != "7" || !state.Checked.Add(time.Minute).Equal(failedNext) || writes.Load() != writesBeforeDirectoryFailure {
+		t.Fatalf("账户目录不完整时不应宣称周期完成 %+v", state)
+	}
+	directoryUnavailable.Store(false)
+	multi.Store(false)
+	paused.Store(false)
+	rec, state, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Checked = nil
+	rec.Data = jsonData(state)
+	if _, err = store.Update(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
 	next := s.runScoreScheduler(ctx)
 	readsAfterFirst := reads.Load()
 	if retry := s.runScoreScheduler(ctx); !retry.Equal(next) || reads.Load() != readsAfterFirst {
@@ -642,6 +1042,15 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	fixtureAccount := managedAccount{ID: 7, Priority: 50, LoadFactor: new(int), CanReadLoad: true, GroupIDs: []string{"1"}, Type: "apikey", Platform: "openai"}
 	*fixtureAccount.LoadFactor = 100
 	target := schedulerTarget(fixtureAccount)
+	exclude(true)
+	target.ScoreExcluded = true
+	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != scoreExcluded {
+		t.Fatalf("排除联动后未阻止自动写入 %+v", result)
+	}
+	exclude(false)
+	if result := s.applyScoreTarget(ctx, panel, p, &target, nil, time.Now()); result.Reason != "最近一小时没有匹配账单" || target.ScoreExcluded {
+		t.Fatalf("解除排除后旧状态不应继续阻止联动 %+v target=%+v", result, target)
+	}
 	paused.Store(true)
 	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != "已暂停或不可调度" || writes.Load() != 1 {
 		t.Fatal(result)
@@ -758,7 +1167,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			t.Fatalf("%s 未按详情升级并成对写入，错误 %v，调度状态 %+v", name, err, saved)
 		}
 	}
-	rec, _, err := s.scoreState(ctx)
+	rec, _, err = s.scoreState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

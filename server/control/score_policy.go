@@ -9,6 +9,7 @@ import (
 )
 
 const scoreHalfLife = 1
+const scoreAllModels = "*"
 
 type scorePolicy struct {
 	Model              string        `json:"model"`
@@ -68,24 +69,31 @@ func (p scorePolicy) valid() bool {
 }
 
 type scheduleTarget struct {
-	NeedsReview   bool       `json:"needs_review,omitempty"`
-	ID            string     `json:"id"`
-	GroupIDs      []string   `json:"group_ids,omitempty"`
-	Priority      int        `json:"priority"`
-	MinPriority   int        `json:"min_priority,omitempty"`
-	PriorityStep  int        `json:"priority_step,omitempty"`
-	FixedPriority *int       `json:"fixed_priority,omitempty"`
-	Load          *int       `json:"load"`
-	Identity      string     `json:"identity"`
-	BaseLoad      *int       `json:"base_load"`
-	LastChange    *time.Time `json:"last_change,omitempty"`
-	LastScore     *int       `json:"last_score,omitempty"`
+	NeedsReview     bool       `json:"needs_review,omitempty"`
+	ScoreExcluded   bool       `json:"score_excluded,omitempty"`
+	PriorityMissing bool       `json:"priority_missing,omitempty"`
+	DetailPending   bool       `json:"detail_pending,omitempty"`
+	DetailChecked   bool       `json:"detail_checked,omitempty"`
+	ID              string     `json:"id"`
+	Model           string     `json:"model,omitempty"`
+	GroupIDs        []string   `json:"group_ids,omitempty"`
+	Priority        int        `json:"priority"`
+	MinPriority     int        `json:"min_priority,omitempty"`
+	PriorityStep    int        `json:"priority_step,omitempty"`
+	FixedPriority   *int       `json:"fixed_priority,omitempty"`
+	Load            *int       `json:"load"`
+	Identity        string     `json:"identity"`
+	BaseLoad        *int       `json:"base_load"`
+	LastChange      *time.Time `json:"last_change,omitempty"`
+	LastScore       *int       `json:"last_score,omitempty"`
 }
 
 type scheduleDecision struct {
 	ID              string     `json:"id"`
+	Model           string     `json:"model,omitempty"`
 	Samples         int        `json:"samples"`
 	Score           *int       `json:"score,omitempty"`
+	CycleEligible   bool       `json:"cycle_eligible,omitempty"`
 	Before          int        `json:"before"`
 	Priority        int        `json:"priority"`
 	Load            *int       `json:"load,omitempty"`
@@ -189,7 +197,7 @@ func (p scorePolicy) newTarget(a managedAccount) scheduleTarget {
 }
 
 func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget {
-	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, PriorityMissing: a.PriorityMissing, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a), ScoreExcluded: a.ScoreExcluded}
 	tiers := defaultPriorityTiers()
 	if len(tiersArg) > 0 {
 		tiers = tiersArg[0]
@@ -205,6 +213,34 @@ func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget
 		t.MinPriority, t.PriorityStep = tiers.Ordinary.Min, tiers.Ordinary.Step
 	}
 	return t
+}
+
+func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePolicy) {
+	if t.ID != strconv.FormatInt(a.ID, 10) || schedulerIdentity(a) != t.Identity {
+		t.DetailPending, t.DetailChecked = true, false
+		return
+	}
+	if t.PriorityMissing && !a.PriorityMissing {
+		t.Priority, t.PriorityMissing = a.Priority, false
+	}
+	if t.Load == nil && a.LoadFactor != nil {
+		t.Load = a.LoadFactor
+	}
+	if t.BaseLoad == nil {
+		if p.UseConcurrencyBase {
+			if a.CanReadLoad && a.Concurrency != nil && *a.Concurrency > 0 {
+				t.BaseLoad = a.Concurrency
+			}
+		} else {
+			t.BaseLoad = schedulerLoad(a)
+		}
+	}
+	missingBaseline := t.BaseLoad == nil
+	if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+		missingBaseline = true
+	}
+	t.DetailPending = t.PriorityMissing || a.PriorityMissing || missingBaseline
+	t.DetailChecked = !t.DetailPending
 }
 
 // 只迁移旧版档位，保留原有写入快照和负载基准，供后续核对人工调整。
@@ -246,7 +282,11 @@ func targetPriority(t scheduleTarget, score int) int {
 }
 
 func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scoreSample, now time.Time) scheduleDecision {
-	d := scheduleDecision{ID: target.ID, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
+	model := target.Model
+	if p.Model != scoreAllModels {
+		model = p.Model
+	}
+	d := scheduleDecision{ID: target.ID, Model: model, Before: a.Priority, Priority: a.Priority, Load: a.LoadFactor, NextLoad: a.LoadFactor}
 	for _, row := range rows {
 		if row.ProbeValidUntil != nil {
 			d.ProbeValidUntil = row.ProbeValidUntil
@@ -260,6 +300,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "写入待核对，请关闭后重新预览"
 	case a.ID <= 0 || schedulerIdentity(a) != target.Identity:
 		d.Reason = "账户或分组已变化"
+	case target.ScoreExcluded || a.ScoreExcluded:
+		d.Reason = scoreExcluded
 	case target.PriorityStep == 0 || target.FixedPriority != nil:
 		d.Reason = "优先级规则已变化，请重新预览"
 	case a.Status != "active" || !a.Schedulable:
@@ -268,12 +310,16 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "无法核对优先级"
 	case currentLoad == nil:
 		d.Reason = "无法核对负载因子或默认并发数"
+	case p.Model == scoreAllModels && target.Model == "":
+		d.Reason = "未配置可用评分模型"
 	case !p.AdjustLoad || loadValue(target.BaseLoad) <= 0:
 		d.Reason = "缺少负载因子基准，请关闭后重新预览"
 	case a.Priority != target.Priority || loadValue(a.LoadFactor) != loadValue(target.Load) ||
 		(p.UseConcurrencyBase && loadValue(a.Concurrency) != *target.BaseLoad) ||
 		(loadValue(target.Load) <= 0 && *currentLoad != *target.BaseLoad):
 		d.Reason = "已手动调整，请重新预览"
+	case len(rows) == 0:
+		d.Reason = "最近一小时没有匹配账单"
 	case d.Score == nil:
 		d.Reason = "没有同时具备有效耗时和价格的账单"
 	default:
@@ -285,13 +331,68 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 			d.Reason = "无需调整"
 		}
 	}
+	d.CycleEligible = d.Reason != "账户或分组已变化" && !target.NeedsReview && d.Reason != "写入待核对，请关闭后重新预览"
 	return d
 }
 
-func (p scorePolicy) samples(page recentScorePage) map[string][]scoreSample {
+func (p scorePolicy) samples(page recentScorePage, targets ...scheduleTarget) map[string][]scoreSample {
+	if p.Model == scoreAllModels {
+		return p.samplesForTargets(page, targets)
+	}
+	return p.samplesForModel(page, p.Model)
+}
+
+func (p scorePolicy) samplesForTarget(page recentScorePage, target scheduleTarget) []scoreSample {
+	model := p.Model
+	if model == scoreAllModels {
+		model = target.Model
+	}
+	var rows []scoreSample
+	for _, r := range page.Items {
+		if r.AccountID == target.ID && model != "" && r.Model == model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+			rows = append(rows, r)
+		}
+	}
+	return rows
+}
+
+func (p scorePolicy) samplesForTargets(page recentScorePage, targets []scheduleTarget) map[string][]scoreSample {
+	groups := make(map[string][]scoreSample, len(targets))
+	for _, target := range targets {
+		groups[target.ID] = p.samplesForTarget(page, target)
+	}
+	return groups
+}
+
+func latestScoreModels(page recentScorePage, p scorePolicy) map[string]string {
+	latest := map[string]scoreSample{}
+	for _, row := range page.Items {
+		if row.AccountID == "" || row.Model == "" || row.CreatedAt.After(page.ReadAt) || row.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+			continue
+		}
+		ms := row.FirstTokenMS
+		if p.Metric == "duration_ms" || row.DurationFallback {
+			ms = row.DurationMS
+		}
+		if ms == nil || *ms <= 0 || row.UpstreamRatio == nil || *row.UpstreamRatio < 0 {
+			continue
+		}
+		previous, ok := latest[row.AccountID]
+		if !ok || row.CreatedAt.After(previous.CreatedAt) || (row.CreatedAt.Equal(previous.CreatedAt) && (len(row.ID) > len(previous.ID) || (len(row.ID) == len(previous.ID) && strings.Compare(row.ID, previous.ID) > 0))) {
+			latest[row.AccountID] = row
+		}
+	}
+	models := make(map[string]string, len(latest))
+	for accountID, row := range latest {
+		models[accountID] = row.Model
+	}
+	return models
+}
+
+func (p scorePolicy) samplesForModel(page recentScorePage, model string) map[string][]scoreSample {
 	groups := map[string][]scoreSample{}
 	for _, r := range page.Items {
-		if r.AccountID != "" && r.Model == p.Model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
+		if r.AccountID != "" && model != "" && r.Model == model && !r.CreatedAt.After(page.ReadAt) && !r.CreatedAt.Before(page.ReadAt.Add(-time.Hour)) {
 			groups[r.AccountID] = append(groups[r.AccountID], r)
 		}
 	}

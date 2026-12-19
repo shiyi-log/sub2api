@@ -16,7 +16,7 @@ const priceTarget = shallowRef(0.1);
 const speedWeight = shallowRef(50);
 const selectedGroup = shallowRef('');
 const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
-const selected = computed(() => props.rows.filter(row => !model.value || row.model === model.value));
+const selected = computed(() => props.rows.filter(row => !model.value || model.value === '*' || row.model === model.value));
 const allGroups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
 const groups = computed(() => allGroups.value.filter(group => {
   if (scope.value !== 'group' || !selectedGroup.value) return true;
@@ -76,7 +76,8 @@ function label(row: LiveSample) {
         <label class="field">请求模型
           <select v-model="model">
             <option value="">全部模型</option>
-            <option v-if="model && !models.includes(model)" :value="model">{{ model }}（暂无新记录）</option>
+            <option value="*">按账户模型评分</option>
+            <option v-if="model && model !== '*' && !models.includes(model)" :value="model">{{ model }}（暂无新记录）</option>
             <option v-for="name in models" :key="name">{{ name }}</option>
           </select>
         </label>
@@ -97,37 +98,6 @@ function label(row: LiveSample) {
     </Card>
 
     <ScoreScheduler :rows="rows" :show-history="false" :policy="{ model, metric, target, price: priceTarget, speed: speedWeight }" @state-change="schedulerState = $event" />
-    <Card v-if="scope === 'group'" class="section-card group-index-card">
-      <header class="section-heading">
-        <div>
-          <h2>全部分组 <span class="tag">{{ directory ? groupDirectory.length : '已见 ' + groupDirectory.length }}</span></h2>
-          <p class="hint">按分组列出远端完整账户目录及本轮排名状态，包括没有近期账单的账户。页面每 30 秒刷新，新账户会自动出现。</p>
-        </div>
-        <Button v-if="selectedGroup" size="sm" variant="outline" @click="selectedGroup = ''">显示全部</Button>
-      </header>
-      <p v-if="directoryFailure" role="status" class="hint directory-warning">{{ directoryFailure }}</p>
-      <div v-if="groupDirectory.length" class="group-index" aria-label="全部分组列表">
-        <section v-for="group in groupDirectory" :key="group.id" class="group-card">
-          <button type="button" class="group-select"
-            :aria-pressed="selectedGroup === group.id" @click="selectedGroup = selectedGroup === group.id ? '' : group.id">
-            <strong>{{ group.name }} <small>#{{ group.id }}</small></strong>
-            <span>{{ group.platform || '平台未知' }} · {{ group.status === 'active' ? '启用' : group.status === 'inactive' || group.status === 'disabled' ? '停用' : '状态未知' }}</span>
-            <span>{{ group.accounts.length }} 个账户 · {{ group.items }} 个排名项 · {{ group.scored }} 项可评分</span>
-          </button>
-          <div v-if="group.accounts.length" class="group-accounts" :aria-label="`${group.name} 的全部账户`">
-            <span v-for="account in group.accounts" :key="account.id" class="group-account">
-              <span class="account-state" :class="{ pending: !group.scoredAccounts.has(account.id) }"></span>
-              <span>{{ schedulerNames.get(account.id) }}
-                <small>{{ account.status === 'active' ? account.schedulable === false ? '已暂停' : '启用' : account.status === 'error' ? '异常' : account.status || '状态未知' }}
-                  · {{ !ready ? '等待读取' : group.scoredAccounts.has(account.id) ? '已评分' : group.rankedAccounts.has(account.id) ? '样本不完整' : '待评分' }}</small>
-              </span>
-            </span>
-          </div>
-          <p v-else class="group-empty">暂无关联账户</p>
-        </section>
-      </div>
-      <p v-else class="empty">{{ directory ? '远端没有可见分组。' : '读取分组目录和调用记录后显示。' }}</p>
-    </Card>
     <Card class="table-card">
       <header class="section-heading">
         <div>
@@ -204,7 +174,7 @@ function label(row: LiveSample) {
               <td colspan="6" class="hint-cell">
                 <template v-if="entry.account.status === 'error'">账户异常 · </template>
                 <template v-else-if="entry.account.status !== 'active' || entry.account.schedulable === false">账户已暂停 · </template>
-                {{ ready ? (model ? '本轮未读到 ' + model + ' 的匹配调用' : '本轮未读到匹配调用') : '等待最新样本' }}
+                {{ ready ? (model === '*' ? '本轮未读到账户评分模型的匹配调用' : model ? '本轮未读到 ' + model + ' 的匹配调用' : '本轮未读到匹配调用') : '等待最新样本' }}
               </td>
             </tr>
           </tbody>
@@ -234,6 +204,37 @@ function label(row: LiveSample) {
         </ul>
         <p v-else class="hint">当前没有需要展示的联动账户状态。</p>
       </section>
+    </Card>
+    <Card v-if="scope === 'group'" class="section-card group-index-card">
+      <header class="section-heading">
+        <div>
+          <h2>全部分组 <span class="tag">{{ directory ? groupDirectory.length : '已见 ' + groupDirectory.length }}</span></h2>
+          <p class="hint">按分组列出远端完整账户目录及本轮排名状态，包括没有近期账单的账户。页面每 30 秒刷新，新账户会自动出现。</p>
+        </div>
+        <Button v-if="selectedGroup" size="sm" variant="outline" @click="selectedGroup = ''">显示全部</Button>
+      </header>
+      <p v-if="directoryFailure" role="status" class="hint directory-warning">{{ directoryFailure }}</p>
+      <div v-if="groupDirectory.length" class="group-index" aria-label="全部分组列表">
+        <section v-for="group in groupDirectory" :key="group.id" class="group-card">
+          <button type="button" class="group-select"
+            :aria-pressed="selectedGroup === group.id" @click="selectedGroup = selectedGroup === group.id ? '' : group.id">
+            <strong>{{ group.name }} <small>#{{ group.id }}</small></strong>
+            <span>{{ group.platform || '平台未知' }} · {{ group.status === 'active' ? '启用' : group.status === 'inactive' || group.status === 'disabled' ? '停用' : '状态未知' }}</span>
+            <span>{{ group.accounts.length }} 个账户 · {{ group.items }} 个排名项 · {{ group.scored }} 项可评分</span>
+          </button>
+          <div v-if="group.accounts.length" class="group-accounts" :aria-label="`${group.name} 的全部账户`">
+            <span v-for="account in group.accounts" :key="account.id" class="group-account">
+              <span class="account-state" :class="{ pending: !group.scoredAccounts.has(account.id) }"></span>
+              <span>{{ schedulerNames.get(account.id) }}
+                <small>{{ account.status === 'active' ? account.schedulable === false ? '已暂停' : '启用' : account.status === 'error' ? '异常' : account.status || '状态未知' }}
+                  · {{ !ready ? '等待读取' : group.scoredAccounts.has(account.id) ? '已评分' : group.rankedAccounts.has(account.id) ? '样本不完整' : '待评分' }}</small>
+              </span>
+            </span>
+          </div>
+          <p v-else class="group-empty">暂无关联账户</p>
+        </section>
+      </div>
+      <p v-else class="empty">{{ directory ? '远端没有可见分组。' : '读取分组目录和调用记录后显示。' }}</p>
     </Card>
     <IdleProbeResults :model="model" :price-target="priceTarget" :speed-weight="speedWeight" :target="metric === 'duration_ms' ? target : 10" />
   </div>

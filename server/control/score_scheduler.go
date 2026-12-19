@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,18 +111,27 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(409, "incomplete_scores", "样本未读全，本轮不生成调度建议"))
 		return
 	}
+	probeModels := map[string]string{}
+	if p.Model == scoreAllModels {
+		var modelErr error
+		probeModels, modelErr = s.scoreProbeModels(ctx, panel.site.ID)
+		if modelErr != nil {
+			slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
+			probeModels = map[string]string{}
+		}
+	}
 	accounts, err := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	state := scheduleState{SiteID: panel.site.ID, SiteStamp: siteSignature(panel.site), Policy: p, Revision: current.Revision}
 	excluded, err := s.scoreExclusions(ctx, panel.site.ID)
 	if err != nil {
 		problem(w, err)
 		return
 	}
-	samples := p.samples(page)
+	state := scheduleState{SiteID: panel.site.ID, SiteStamp: siteSignature(panel.site), Policy: p, Revision: current.Revision}
+	latestModels := latestScoreModels(page, p)
 	seen := map[int64]bool{}
 	for _, account := range accounts {
 		if account.ID <= 0 || seen[account.ID] {
@@ -129,23 +139,35 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[account.ID] = true
 		id := strconv.FormatInt(account.ID, 10)
-		rows := samples[id]
-		if excluded[id] || len(rows) == 0 {
-			continue
-		}
 		a := account.public()
+		a.ScoreExcluded = excluded[id]
+		detailPending, detailChecked := false, false
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
 		if p.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
+				detailPending = true
 			} else {
 				a = detail.public()
+				detailChecked = true
 			}
 		}
+		a.ScoreExcluded = excluded[id]
 		target := p.newTarget(a)
+		if p.Model == scoreAllModels {
+			target.Model = latestModels[id]
+			if target.Model == "" {
+				target.Model = probeModels[id]
+			}
+		}
+		target.DetailPending = detailPending || target.PriorityMissing || target.BaseLoad == nil
+		if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+			target.DetailPending = true
+		}
+		target.DetailChecked = detailChecked && !target.DetailPending
 		state.Targets = append(state.Targets, target)
-		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
+		state.Decisions = append(state.Decisions, p.decide(target, a, p.samplesForTarget(page, target), page.ReadAt))
 	}
 	// 预览只保留调度字段与账户编号，确认时再从服务端取回规则和候选范围。
 	preview, err := s.storePreview(ctx, panel.site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(state)}})
@@ -172,6 +194,11 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if !*input.Enabled {
+		s.scoreProbeDispatchClosing.Store(true)
+	}
+	s.scoreProbeDispatchMu.Lock()
+	defer s.scoreProbeDispatchMu.Unlock()
 	var saved scheduleState
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
 		rec, state, err := s.scoreState(ctx)
@@ -182,7 +209,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			return stalePreview()
 		}
 		if *input.Enabled {
-			if state.Enabled || len(input.IDs) == 0 || len(input.IDs) > 50 {
+			if state.Enabled || len(input.IDs) == 0 {
 				return invalidAdminInput()
 			}
 			row, preview, err := s.getPreview(ctx, input.PreviewID)
@@ -206,23 +233,32 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			}
 			wanted := map[string]bool{}
 			for _, id := range input.IDs {
-				if excluded[id] {
-					return stalePreview()
-				}
 				wanted[id] = true
 			}
 			state = scheduleState{Enabled: true, SiteID: plan.SiteID, SiteStamp: plan.SiteStamp, Policy: plan.Policy, Status: "等待下一轮检查"}
+			cycleTargets := 0
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
-				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+				if t.ScoreExcluded != excluded[t.ID] {
+					return stalePreview()
+				}
+				cycleEligible := d.ID == t.ID && d.CycleEligible
+				scored := d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整")
+				if cycleEligible {
+					cycleTargets++
+					if !wanted[t.ID] {
+						return invalidAdminInput()
+					}
+				}
+				if wanted[t.ID] && cycleEligible {
+					if scored && (loadValue(t.BaseLoad) <= 0 || t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(d.NextLoad) <= 0) {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)
 					state.Decisions = append(state.Decisions, d)
 				}
 			}
-			if len(state.Targets) != len(input.IDs) {
+			if len(state.Targets) != len(input.IDs) || cycleTargets != len(wanted) {
 				return invalidAdminInput()
 			}
 			if err := s.markPreview(ctx, row, preview, "submitted"); err != nil {
@@ -242,13 +278,17 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			saved = state
+			s.scoreProbeDispatchClosing.Store(!state.Enabled)
 		}
 		return err
 	})
 	if err != nil {
+		// 开关失败不应长期封锁派发，持久化 revision 会在补测开始前再次验证。
+		s.scoreProbeDispatchClosing.Store(false)
 		problem(w, err)
 		return
 	}
+	s.scoreProbeDispatchClosing.Store(!saved.Enabled)
 	s.audit(ctx, "score.scheduler.switch", saved.SiteID, saved.Policy.Model, strconv.FormatBool(saved.Enabled))
 	reply(w, 200, saved)
 }
@@ -280,13 +320,70 @@ func scoreWakeDelay(now, next time.Time) time.Duration {
 	return min(scorePollInterval, next.Sub(now))
 }
 
+// 关闭联动时等待已经开始发送的补测请求写出请求体，避免关闭成功后仍启动新请求。
+func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision string, accountIDs ...int64) (context.Context, func(), bool, error) {
+	s.scoreProbeDispatchMu.Lock()
+	if s.scoreProbeDispatchClosing.Load() {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, nil
+	}
+	checkCtx, checkCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer checkCancel()
+	_, state, err := s.scoreState(checkCtx)
+	if err != nil {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, err
+	}
+	if !state.Enabled || state.SiteID != siteID || state.Revision != revision {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, nil
+	}
+	if len(accountIDs) > 0 && accountIDs[0] > 0 {
+		_, err := s.store.GetByKey(checkCtx, exclusionKind, siteID, strconv.FormatInt(accountIDs[0], 10))
+		if err == nil {
+			s.scoreProbeDispatchMu.Unlock()
+			return ctx, nil, false, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			s.scoreProbeDispatchMu.Unlock()
+			return ctx, nil, false, err
+		}
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(s.scoreProbeDispatchMu.Unlock)
+	}
+	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { release() }}
+	return httptrace.WithClientTrace(ctx, trace), release, true, nil
+}
+
+func (s *Server) pauseScoreCycle(ctx context.Context, revision string, started time.Time, interval time.Duration, reason string) error {
+	return s.store.WithLock(ctx, schedulerKind, func() error {
+		rec, state, err := s.scoreState(ctx)
+		if err != nil || !state.Enabled || state.Revision != revision {
+			return err
+		}
+		if state.Checked != nil && started.Before(state.Checked.Add(interval)) {
+			return nil
+		}
+		state.Checked = &started
+		state.Status = reason
+		state.Decisions = nil
+		rec.Data = jsonData(state)
+		_, err = s.store.Update(ctx, rec)
+		return err
+	})
+}
+
 func (s *Server) runScoreScheduler(parent context.Context) time.Time {
-	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
-	defer cancel()
-	_, initial, err := s.scoreState(ctx)
+	readCtx, readCancel := context.WithTimeout(parent, 10*time.Second)
+	_, initial, err := s.scoreState(readCtx)
+	readCancel()
 	if err != nil || !initial.Enabled {
 		return time.Time{}
 	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	// 以读取账单前的时刻为周期起点，远端读取耗时计入本轮。
 	started := time.Now().UTC()
 	interval := time.Duration(initial.Policy.resolvedIntervalSeconds()) * time.Second
@@ -294,35 +391,107 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 		return initial.Checked.Add(interval)
 	}
 	// 拉取用量期间不持锁。关闭开关或切换规则会使这一轮采样失效。
-	page, readErr := s.recentScores(ctx)
+	sampleCtx, sampleCancel := context.WithTimeout(ctx, 50*time.Second)
+	page, readErr := s.recentScores(sampleCtx)
+	sampleCancel()
 	if readErr == nil && page.Truncated {
 		readErr = issue(409, "incomplete_scores", "样本未读全，暂停本轮调度")
 	}
-	samples := initial.Policy.samples(page)
+	samples := initial.Policy.samplesForTargets(page, initial.Targets)
+	var directoryErr error
+	directoryFailure := ""
+	directoryCanUseSavedTargets := true
 	if readErr == nil {
-		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
-			if accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page"); accountsErr == nil {
-				if excluded, excludedErr := s.scoreExclusions(ctx, panel.site.ID); excludedErr == nil {
-					// 只为新加入且列表信息不足的目标读取详情，已有目标继续使用原写入快照。
+		panel, panelErr := s.localPanel(ctx)
+		if panelErr != nil {
+			directoryErr, directoryFailure = panelErr, "读取账户目录所需的站点配置失败，本轮未完成"
+		} else if initial.SiteID != panel.site.ID || initial.SiteStamp != siteSignature(panel.site) {
+			s.scoreProbeDispatchClosing.Store(true)
+			s.scoreProbeDispatchMu.Lock()
+			closeErr := s.store.WithLock(ctx, schedulerKind, func() error {
+				rec, state, err := s.scoreState(ctx)
+				if err != nil {
+					return err
+				}
+				if !state.Enabled || state.Revision != initial.Revision {
+					s.scoreProbeDispatchClosing.Store(!state.Enabled)
+					return nil
+				}
+				state.Enabled = false
+				state.Revision = randomID(12)
+				state.Status = "站点已变化，联动已关闭"
+				rec.Data = jsonData(state)
+				if _, err = s.store.Update(ctx, rec); err != nil {
+					return err
+				}
+				s.scoreProbeDispatchClosing.Store(true)
+				return nil
+			})
+			s.scoreProbeDispatchMu.Unlock()
+			if closeErr != nil && parent.Err() == nil {
+				s.scoreProbeDispatchClosing.Store(false)
+				slog.Warn("评分调度无法关闭已变化站点", "code", asIssue(closeErr).Code)
+			}
+			return started.Add(interval)
+		} else {
+			accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
+			if accountsErr != nil {
+				directoryErr, directoryFailure = accountsErr, "读取完整账户目录失败，本轮未完成"
+			} else {
+				// 只为新加入且列表信息不足的目标读取详情，已有目标继续使用原写入快照。
+				initial.Targets = expandSchedulerTargets(initial.Targets, accounts, initial.Policy, func(id string) (nativeAccount, error) {
 					detailCtx, done := context.WithTimeout(ctx, 3*time.Second)
-					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, initial.Policy, func(id string) (nativeAccount, error) {
-						return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
-					})
-					done()
-					_ = s.store.WithLock(ctx, schedulerKind, func() error {
-						rec, state, err := s.scoreState(ctx)
-						if err != nil || !state.Enabled || state.Revision != initial.Revision {
-							return err
+					defer done()
+					return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
+				})
+				if initial.Policy.Model == scoreAllModels {
+					probeModels, modelErr := s.scoreProbeModels(ctx, panel.site.ID)
+					if modelErr != nil {
+						slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
+						probeModels = map[string]string{}
+					}
+					latestModels := latestScoreModels(page, initial.Policy)
+					for i := range initial.Targets {
+						target := &initial.Targets[i]
+						target.Model = latestModels[target.ID]
+						if target.Model == "" {
+							target.Model = probeModels[target.ID]
 						}
-						state.Targets = initial.Targets
-						rec.Data = jsonData(state)
-						if _, err = s.store.Update(ctx, rec); err != nil {
-							return err
-						}
-						return s.triggerUnscoredProbes(ctx, panel, initial.Policy, initial.Targets, samples)
-					})
+					}
+				}
+				samples = initial.Policy.samplesForTargets(page, initial.Targets)
+				targetsSaved := false
+				updateErr := s.store.WithLock(ctx, schedulerKind, func() error {
+					rec, state, err := s.scoreState(ctx)
+					if err != nil || !state.Enabled || state.Revision != initial.Revision {
+						return err
+					}
+					state.Targets = initial.Targets
+					rec.Data = jsonData(state)
+					if _, err = s.store.Update(ctx, rec); err != nil {
+						return err
+					}
+					targetsSaved = true
+					return nil
+				})
+				if updateErr != nil {
+					directoryErr, directoryFailure = updateErr, "保存完整账户目录失败，本轮未完成"
+					directoryCanUseSavedTargets = false
+				} else if !targetsSaved {
+					return started.Add(interval)
+				} else if probeErr := s.triggerUnscoredProbes(ctx, panel, initial.Policy, initial.Targets, samples, initial.Revision); probeErr != nil {
+					slog.Warn("未评分渠道主动补测失败", "code", asIssue(probeErr).Code)
 				}
 			}
+		}
+	}
+	if directoryErr != nil {
+		slog.Warn("评分调度账户目录不可用", "code", asIssue(directoryErr).Code)
+		if !directoryCanUseSavedTargets || len(initial.Targets) == 0 {
+			if err := s.pauseScoreCycle(ctx, initial.Revision, started, interval, directoryFailure); err != nil && parent.Err() == nil {
+				slog.Warn("评分调度无法记录账户目录失败状态", "code", asIssue(err).Code)
+			}
+			return started.Add(interval)
 		}
 	}
 	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
@@ -347,6 +516,9 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 				return nil
 			}
 			state.Status = "检查中"
+			if directoryFailure != "" {
+				state.Status = directoryFailure
+			}
 			switch {
 			case readErr != nil:
 				state.Status, stop = asIssue(readErr).Message, true
@@ -357,14 +529,13 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 				if err != nil {
 					state.Status, stop = asIssue(err).Message, true
 				} else if state.SiteStamp != siteSignature(panel.site) || state.SiteID != panel.site.ID {
+					s.scoreProbeDispatchClosing.Store(true)
+					s.scoreProbeDispatchMu.Lock()
 					state.Status, stop = "站点已变化，联动已关闭", true
 					state.Enabled = false
 					state.Revision = randomID(12)
+					s.scoreProbeDispatchMu.Unlock()
 				} else {
-					if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < 10*time.Second {
-						state.Status, stop = "本轮时间不足，下轮从未检查账户继续", true
-						break
-					}
 					target := &state.Targets[i]
 					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
 					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], time.Now().UTC())
@@ -372,12 +543,19 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 					state.Decisions = append(state.Decisions, result)
 					state.Next = (i + 1) % len(state.Targets)
 					if offset+1 == len(state.Targets) {
-						state.Status = schedulerSummary(state.Decisions)
+						if directoryFailure != "" {
+							state.Status = directoryFailure + "，仅检查了已保存目标"
+						} else {
+							state.Status = schedulerSummary(state.Decisions)
+						}
 					}
 				}
 			}
 			rec.Data = jsonData(state)
 			_, err = s.store.Update(ctx, rec)
+			if err == nil && !state.Enabled {
+				s.scoreProbeDispatchClosing.Store(true)
+			}
 			return err
 		})
 		if err != nil || stop {
@@ -390,56 +568,68 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	return started.Add(interval)
 }
 
-func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, policy scorePolicy, detail func(string) (nativeAccount, error)) []scheduleTarget {
+func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, policy scorePolicy, detail func(string) (nativeAccount, error)) []scheduleTarget {
 	tiers := policy.resolvedPriorityTiers()
-	groups := map[string]bool{}
 	seen := map[string]bool{}
 	byID := make(map[string]nativeAccount, len(accounts))
 	for _, account := range accounts {
 		byID[strconv.FormatInt(account.ID, 10)] = account
 	}
 	for i := range targets {
-		if account, ok := byID[targets[i].ID]; ok {
-			targets[i].upgradePriority(account.public(), tiers)
+		account, ok := byID[targets[i].ID]
+		if !ok {
+			continue
 		}
+		listed := account.public()
+		targets[i].upgradePriority(listed, tiers)
+		if targets[i].NeedsReview || schedulerIdentity(listed) != targets[i].Identity ||
+			(!targets[i].DetailPending && (targets[i].DetailChecked || !policy.needsAccountDetail(listed))) ||
+			listed.Status != "active" || !listed.Schedulable || detail == nil {
+			continue
+		}
+		full, err := detail(targets[i].ID)
+		if err != nil {
+			targets[i].DetailPending = true
+			continue
+		}
+		if full.ID != account.ID {
+			targets[i].DetailPending = true
+			continue
+		}
+		targets[i].applyVerifiedAccountDetail(full.public(), policy)
 	}
 	for _, target := range targets {
 		seen[target.ID] = true
-		for _, groupID := range target.GroupIDs {
-			groups[groupID] = true
-		}
 	}
 	for _, account := range accounts {
 		id := strconv.FormatInt(account.ID, 10)
-		if seen[id] || account.ID <= 0 || excluded[id] || account.Status != "active" || !account.Schedulable {
+		if seen[id] || account.ID <= 0 {
 			continue
 		}
-		belongs := false
-		for _, groupID := range account.GroupIDs {
-			if groups[strconv.FormatInt(groupID, 10)] {
-				belongs = true
-				break
-			}
-		}
-		if !belongs {
-			continue
-		}
+		// 调度联动按账户维度生效，目录中的全部账户都进入评分与轮转检查。
 		a := account.public()
-		if policy.needsAccountDetail(a) {
-			full, err := detail(id)
-			if err != nil || full.ID != account.ID || full.Status != "active" || !full.Schedulable {
-				continue
+		detailPending, detailChecked := false, false
+		if policy.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
+			if detail == nil {
+				a.CanReadLoad = false
+				detailPending = true
+			} else {
+				full, err := detail(id)
+				if err != nil || full.ID != account.ID {
+					a.CanReadLoad = false
+					detailPending = true
+				} else {
+					a = full.public()
+					detailChecked = true
+				}
 			}
-			current := full.public()
-			if schedulerIdentity(current) != schedulerIdentity(a) {
-				continue
-			}
-			a = current
 		}
 		target := policy.newTarget(a)
-		if a.PriorityMissing || target.BaseLoad == nil {
-			continue
+		target.DetailPending = detailPending || target.PriorityMissing || target.BaseLoad == nil
+		if policy.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+			target.DetailPending = true
 		}
+		target.DetailChecked = detailChecked && !target.DetailPending
 		targets = append(targets, target)
 		seen[id] = true
 	}
@@ -447,17 +637,99 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 	return targets
 }
 
-// 当本轮没有超过 50 分的渠道时，只对已有专用限额路由的未评分账户发起一次主动补测。
-func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample) error {
+func schedulerProbeModel(policy scorePolicy, keyID, targetModel string, catalog probeCatalog) string {
+	if policy.Model != scoreAllModels {
+		return policy.Model
+	}
+	model := catalog.Resolved[keyID]
+	if model != targetModel {
+		return ""
+	}
+	return model
+}
+
+func (s *Server) scoreProbeModels(ctx context.Context, siteID string) (map[string]string, error) {
+	keys, err := s.keysFor(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	bindingRows, err := s.store.List(ctx, bindingKind, siteID)
+	if err != nil {
+		return nil, err
+	}
+	routes, err := s.store.List(ctx, probeRouteKind, siteID)
+	if err != nil {
+		return nil, err
+	}
+	bindings := make([]bindingDTO, 0, len(bindingRows))
+	for _, row := range bindingRows {
+		binding, decodeErr := decodeBinding(row)
+		if decodeErr == nil {
+			bindings = append(bindings, binding)
+		}
+	}
+	return schedulerProbeModels(bindings, keys, routes, buildProbeCatalog(keys, time.Now())), nil
+}
+
+func schedulerProbeModels(bindings []bindingDTO, keys []GatewayKey, routes []Record, catalog probeCatalog) map[string]string {
+	models := map[string]string{}
+	keyByID := make(map[string]GatewayKey, len(keys))
+	for _, key := range keys {
+		keyByID[key.ID] = key
+	}
+	boundAccountByKey := make(map[string]string, len(bindings))
+	for _, binding := range bindings {
+		if binding.Status != "bound" || binding.KeyID == "" || binding.AccountID == "" {
+			continue
+		}
+		boundAccountByKey[binding.KeyID] = binding.AccountID
+		key, ok := keyByID[binding.KeyID]
+		if !ok || len(catalog.Choices[key.ID]) == 0 || models[binding.AccountID] != "" {
+			continue
+		}
+		models[binding.AccountID] = catalog.Choices[key.ID][0]
+	}
+	for _, row := range routes {
+		var route probeRoute
+		if row.Key == "" || json.Unmarshal(row.Data, &route) != nil || route.AccountID <= 0 {
+			continue
+		}
+		accountID := strconv.FormatInt(route.AccountID, 10)
+		if model := catalog.Resolved[row.Key]; model != "" && boundAccountByKey[row.Key] == accountID {
+			models[accountID] = model
+		}
+	}
+	return models
+}
+
+// 对无匹配账单的目标持续检查专用补测路由，同时保留低分渠道的主动补测行为。
+func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample, revision string) error {
+	excluded, err := s.scoreExclusions(ctx, panel.site.ID)
+	if err != nil {
+		return err
+	}
 	unscored := map[string]bool{}
+	targetModels := map[string]string{}
+	noBill := map[string]bool{}
+	highScore := false
 	for _, target := range targets {
+		if excluded[target.ID] || target.ScoreExcluded {
+			continue
+		}
+		targetModels[target.ID] = target.Model
 		paired, score := p.evaluate(samples[target.ID])
 		if paired > 0 && score != nil && *score > 50 {
-			return nil
+			highScore = true
 		}
 		if score == nil {
 			unscored[target.ID] = true
+			if len(samples[target.ID]) == 0 {
+				noBill[target.ID] = true
+			}
 		}
+	}
+	if highScore {
+		unscored = noBill
 	}
 	if len(unscored) == 0 {
 		return nil
@@ -466,7 +738,14 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 	if err != nil {
 		return err
 	}
-	type candidate struct{ keyID, accountID string }
+	var catalog probeCatalog
+	if p.Model == scoreAllModels {
+		catalog, err = s.probeCatalog(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	type candidate struct{ keyID, accountID, model string }
 	candidates := make([]candidate, 0, len(routes))
 	seen := map[string]bool{}
 	for _, row := range routes {
@@ -478,8 +757,15 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 		if row.Key == "" || !unscored[accountID] || seen[row.Key] {
 			continue
 		}
+		model := schedulerProbeModel(p, row.Key, targetModels[accountID], catalog)
+		if p.Model == scoreAllModels {
+			// 全账户模型模式只用于汇总评分，补测必须使用经目录核验的具体型号。
+			if model == "" {
+				continue
+			}
+		}
 		seen[row.Key] = true
-		candidates = append(candidates, candidate{keyID: row.Key, accountID: accountID})
+		candidates = append(candidates, candidate{keyID: row.Key, accountID: accountID, model: model})
 	}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 8)
@@ -497,7 +783,11 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 				return
 			}
 			defer func() { <-sem }()
-			if _, err := s.probeUnscored(ctx, item.keyID, p.Model, mustInt64(item.accountID)); err != nil && ctx.Err() == nil {
+			_, state, err := s.scoreState(ctx)
+			if err != nil || !state.Enabled || state.Revision != revision || state.SiteID != panel.site.ID {
+				return
+			}
+			if _, err := s.probeUnscoredForScheduler(ctx, item.keyID, item.model, mustInt64(item.accountID), panel.site.ID, revision); err != nil && ctx.Err() == nil {
 				slog.Warn("未评分渠道主动补测失败", "account_id", item.accountID, "code", asIssue(err).Code)
 			}
 		}()
@@ -528,19 +818,31 @@ func schedulerSummary(decisions []scheduleDecision) string {
 }
 
 func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p scorePolicy, t *scheduleTarget, rows []scoreSample, now time.Time) scheduleDecision {
-	d := scheduleDecision{ID: t.ID, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
-	if _, err := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID); !errors.Is(err, ErrNotFound) {
+	model := t.Model
+	if p.Model != scoreAllModels {
+		model = p.Model
+	}
+	d := scheduleDecision{ID: t.ID, Model: model, Before: t.Priority, Priority: t.Priority, Load: t.Load, NextLoad: t.Load}
+	_, exclusionErr := s.store.GetByKey(ctx, exclusionKind, panel.site.ID, t.ID)
+	if exclusionErr == nil {
+		t.ScoreExcluded = true
 		d.Reason = scoreExcluded
-		if err != nil {
-			d.Reason = "无法核对排除规则，跳过调度"
-		}
 		return d
 	}
+	if !errors.Is(exclusionErr, ErrNotFound) {
+		d.Reason = "无法核对排除规则，跳过调度"
+		return d
+	}
+	t.ScoreExcluded = false
 	if t.NeedsReview {
 		d.Reason = "写入待核对，请关闭后重新预览"
 		return d
 	}
 	if len(rows) == 0 {
+		if p.Model == scoreAllModels && t.Model == "" {
+			d.Reason = "未配置可用评分模型"
+			return d
+		}
 		d.Reason = "最近一小时没有匹配账单"
 		return d
 	}
