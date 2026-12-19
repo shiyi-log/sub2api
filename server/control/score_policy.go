@@ -335,7 +335,7 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 			d.Reason = "无需调整"
 		}
 	}
-	d.CycleEligible = d.Reason != "账户或分组已变化" && !target.NeedsReview && d.Reason != "写入待核对，请关闭后重新预览"
+	d.CycleEligible = a.ID > 0 && schedulerIdentity(a) == target.Identity && !target.NeedsReview
 	return d
 }
 

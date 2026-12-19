@@ -242,6 +242,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			for _, id := range input.IDs {
 				wanted[id] = true
 			}
+			// 全量轮转要求确认时包含本周期内所有身份可核验的目标。
 			state = scheduleState{Enabled: true, SiteID: plan.SiteID, SiteStamp: plan.SiteStamp, Policy: plan.Policy, Status: "等待下一轮检查"}
 			cycleTargets := 0
 			for i, t := range plan.Targets {
@@ -257,7 +258,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 						return invalidAdminInput()
 					}
 				}
-				if wanted[t.ID] && cycleEligible {
+				if cycleEligible {
 					if scored && (loadValue(t.BaseLoad) <= 0 || t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(d.NextLoad) <= 0) {
 						return stalePreview()
 					}
