@@ -283,7 +283,7 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	releaseDispatch := func() {}
 	if urgent != nil && urgent.revision != "" {
 		var allowed bool
-		dispatchCtx, releaseDispatch, allowed, err = s.beginScoreProbeDispatch(ctx, urgent.siteID, urgent.revision)
+		dispatchCtx, releaseDispatch, allowed, err = s.beginScoreProbeDispatch(ctx, urgent.siteID, urgent.revision, urgent.accountID)
 		if err != nil || !allowed {
 			return false, err
 		}

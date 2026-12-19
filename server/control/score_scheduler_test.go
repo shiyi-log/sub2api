@@ -583,6 +583,19 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(store, nil, nil)
+	if _, err = store.Insert(ctx, Record{Kind: exclusionKind, Scope: state.SiteID, Key: "7"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision, 7); err != nil || allowed {
+		t.Fatalf("当前已排除的账户不得开始补测，allowed=%v err=%v", allowed, err)
+	}
+	exclusion, err := store.GetByKey(ctx, exclusionKind, state.SiteID, "7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Delete(ctx, exclusion.Kind, exclusion.ID, exclusion.Version); err != nil {
+		t.Fatal(err)
+	}
 	dispatchCtx, release, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision)
 	if err != nil || !allowed {
 		t.Fatalf("有效联动应准许补测派发，allowed=%v err=%v", allowed, err)
@@ -839,6 +852,22 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatal("默认开启")
 	}
 	p := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 80, AdjustLoad: true}
+	badKey, err := store.Insert(ctx, Record{Kind: gatewayKeyKind, ID: "malformed-key", Data: []byte(`{"enabled":"invalid"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wildcardPreview adminPreviewData
+	wildcard := p
+	wildcard.Model = scoreAllModels
+	call("POST", "/preview", wildcard, 200, &wildcardPreview)
+	var wildcardState scheduleState
+	if json.Unmarshal(wildcardPreview.After, &wildcardState) != nil || len(wildcardState.Targets) != 1 ||
+		wildcardState.Targets[0].Model != "m" || wildcardState.Decisions[0].Model != "m" || wildcardState.Decisions[0].Samples != 1 || wildcardState.Decisions[0].Score == nil {
+		t.Fatalf("网关密钥目录读取失败不应阻断已有样本的全模型评分预览 %+v", wildcardState.Decisions)
+	}
+	if err = store.Delete(ctx, badKey.Kind, badKey.ID, badKey.Version); err != nil {
+		t.Fatal(err)
+	}
 	var preview adminPreviewData
 	legacy := p
 	legacy.AdjustLoad = false

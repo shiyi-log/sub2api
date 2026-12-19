@@ -37,6 +37,9 @@ func (s *Server) setScoreExclusion(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	siteID := r.PathValue("site")
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
+		// 排除状态变更与评分补测派发串行，返回成功后不会再启动旧状态下的新请求。
+		s.scoreProbeDispatchMu.Lock()
+		defer s.scoreProbeDispatchMu.Unlock()
 		if _, _, err := s.siteRecord(ctx, siteID, ownedSite); err != nil {
 			return err
 		}

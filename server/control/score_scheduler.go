@@ -102,14 +102,6 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
-	probeModels := map[string]string{}
-	if p.Model == scoreAllModels {
-		probeModels, err = s.scoreProbeModels(ctx, panel.site.ID)
-		if err != nil {
-			problem(w, err)
-			return
-		}
-	}
 	page, err := s.recentScores(ctx)
 	if err != nil {
 		problem(w, err)
@@ -118,6 +110,15 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	if page.Truncated {
 		problem(w, issue(409, "incomplete_scores", "样本未读全，本轮不生成调度建议"))
 		return
+	}
+	probeModels := map[string]string{}
+	if p.Model == scoreAllModels {
+		var modelErr error
+		probeModels, modelErr = s.scoreProbeModels(ctx, panel.site.ID)
+		if modelErr != nil {
+			slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
+			probeModels = map[string]string{}
+		}
 	}
 	accounts, err := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
 	if err != nil {
@@ -320,7 +321,7 @@ func scoreWakeDelay(now, next time.Time) time.Duration {
 }
 
 // 关闭联动时等待已经开始发送的补测请求写出请求体，避免关闭成功后仍启动新请求。
-func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision string) (context.Context, func(), bool, error) {
+func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision string, accountIDs ...int64) (context.Context, func(), bool, error) {
 	s.scoreProbeDispatchMu.Lock()
 	if s.scoreProbeDispatchClosing.Load() {
 		s.scoreProbeDispatchMu.Unlock()
@@ -334,6 +335,17 @@ func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision s
 	if !state.Enabled || state.SiteID != siteID || state.Revision != revision {
 		s.scoreProbeDispatchMu.Unlock()
 		return ctx, nil, false, nil
+	}
+	if len(accountIDs) > 0 && accountIDs[0] > 0 {
+		_, err := s.store.GetByKey(ctx, exclusionKind, siteID, strconv.FormatInt(accountIDs[0], 10))
+		if err == nil {
+			s.scoreProbeDispatchMu.Unlock()
+			return ctx, nil, false, nil
+		}
+		if !errors.Is(err, ErrNotFound) {
+			s.scoreProbeDispatchMu.Unlock()
+			return ctx, nil, false, err
+		}
 	}
 	var once sync.Once
 	release := func() {
@@ -690,11 +702,18 @@ func schedulerProbeModels(bindings []bindingDTO, keys []GatewayKey, routes []Rec
 
 // 对无匹配账单的目标持续检查专用补测路由，同时保留低分渠道的主动补测行为。
 func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample, revision string) error {
+	excluded, err := s.scoreExclusions(ctx, panel.site.ID)
+	if err != nil {
+		return err
+	}
 	unscored := map[string]bool{}
 	targetModels := map[string]string{}
 	noBill := map[string]bool{}
 	highScore := false
 	for _, target := range targets {
+		if excluded[target.ID] || target.ScoreExcluded {
+			continue
+		}
 		targetModels[target.ID] = target.Model
 		paired, score := p.evaluate(samples[target.ID])
 		if paired > 0 && score != nil && *score > 50 {
@@ -738,7 +757,7 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 		}
 		model := schedulerProbeModel(p, row.Key, targetModels[accountID], catalog)
 		if p.Model == scoreAllModels {
-			// wildcard 只用于汇总评分。补测必须使用该密钥计划经目录核验的具体型号。
+			// 全账户模型模式只用于汇总评分，补测必须使用经目录核验的具体型号。
 			if model == "" {
 				continue
 			}
