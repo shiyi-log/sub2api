@@ -203,6 +203,9 @@ func probeDue(key GatewayKey, now time.Time) bool {
 		return false
 	}
 	if key.ProbeSchedule.IdleOnly {
+		if key.ProbeCooling {
+			return true
+		}
 		due := idleDueAt(key, time.Time{})
 		return due == nil || !now.Before(*due)
 	}
@@ -287,12 +290,14 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	if account.paused(now) {
 		return postpone("paused", retry)
 	}
-	cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
-	if err != nil {
-		return false, err
-	}
-	if cooled {
-		return false, nil
+	if config.IdleOnly {
+		cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
+		if err != nil {
+			return false, err
+		}
+		if cooled {
+			return false, nil
+		}
 	}
 	if urgent == nil && config.IdleOnly && account.LastUsedAt != nil {
 		due := account.LastUsedAt.Add(time.Duration(config.IntervalMinutes) * time.Minute)
