@@ -238,7 +238,7 @@ function label(row: LiveSample) {
       </div>
       <p v-else class="empty">{{ directory ? '远端没有可见分组。' : '读取分组目录和调用记录后显示。' }}</p>
     </Card>
-    <IdleProbeResults :model="model" :price-target="priceTarget" :speed-weight="speedWeight" :target="metric === 'duration_ms' ? target : 10" />
+    <IdleProbeResults :model="model === '*' ? '' : model" :price-target="priceTarget" :speed-weight="speedWeight" :target="metric === 'duration_ms' ? target : 10" />
   </div>
 </template>
 

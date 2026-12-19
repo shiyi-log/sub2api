@@ -855,8 +855,9 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changedSite.Owned = false
+	changedSite.GatewayURL = fixture.URL + "/proxy/v1"
 	siteRow.Data = jsonData(changedSite)
+	siteRow.Secret = nil
 	if _, err = store.Update(ctx, siteRow); err != nil {
 		t.Fatal(err)
 	}
@@ -865,7 +866,7 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if _, err = store.Update(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, initial.SiteID, state.Revision); allowed {
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, initial.SiteID, state.Revision); err != nil || allowed {
 		t.Fatalf("站点指纹过期后不得派发补测，allowed=%v err=%v", allowed, err)
 	}
 	rec, _, err = s.scoreState(ctx)
