@@ -17,14 +17,18 @@ type unscoredProbe struct {
 const unscoredProbeInterval = 2 * time.Hour
 const probeRouteCoolingAfter = 3 * time.Hour
 
-func probeCoolingDecision(cooling bool, coolingAt, lastUsed *time.Time, now time.Time) (nextCooling, resumed bool) {
+func probeCoolingDecision(cooling bool, coolingAt, lastUsed, lastProbe *time.Time, now time.Time) (nextCooling, resumed bool) {
 	if cooling {
 		if coolingAt != nil && lastUsed != nil && lastUsed.After(*coolingAt) {
 			return false, true
 		}
 		return true, false
 	}
-	if lastUsed == nil || now.Sub(*lastUsed) >= probeRouteCoolingAfter {
+	baseline := lastUsed
+	if baseline == nil {
+		baseline = lastProbe
+	}
+	if baseline != nil && now.Sub(*baseline) >= probeRouteCoolingAfter {
 		return true, false
 	}
 	return false, false
