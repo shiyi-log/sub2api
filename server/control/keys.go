@@ -68,6 +68,8 @@ type GatewayKey struct {
 	ProbedProtocol       string         `json:"probed_protocol,omitempty"`
 	ProbeSource          string         `json:"probe_source,omitempty"`
 	ProbeStatus          string         `json:"probe_status,omitempty"`
+	ProbeCooling         bool           `json:"probe_cooling,omitempty"`
+	ProbeCoolingAt       *time.Time     `json:"probe_cooling_at,omitempty"`
 	ProbedModel          string         `json:"probed_model,omitempty"`
 	ProbedAt             *time.Time     `json:"probed_at,omitempty"`
 	DirectoryStatus      string         `json:"directory_status,omitempty"`

@@ -18,6 +18,7 @@ export function probeBillQuery(row: ProbeBill) {
 
 export const idleLabels: Record<string, string> = {
   active: '近期有调用', paused: '暂停补测', unavailable: '状态待核对', running: '补测中', waiting: '等待空闲',
+  cooldown: '连续 3 小时无主动调用，补测已暂停',
   billing_pending: '只核账，不重发', billing_mismatch: '账单不符，请核对', inference_unconfirmed: '账单已记，响应待确认',
   route_unavailable: '请检查本机专用路由', billing_unavailable: '无法读取本地账单',
 };

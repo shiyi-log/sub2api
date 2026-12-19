@@ -15,6 +15,20 @@ type unscoredProbe struct {
 }
 
 const unscoredProbeInterval = 2 * time.Hour
+const probeRouteCoolingAfter = 3 * time.Hour
+
+func probeCoolingDecision(cooling bool, coolingAt, lastUsed *time.Time, now time.Time) (nextCooling, resumed bool) {
+	if cooling {
+		if coolingAt != nil && lastUsed != nil && lastUsed.After(*coolingAt) {
+			return false, true
+		}
+		return true, false
+	}
+	if lastUsed == nil || now.Sub(*lastUsed) >= probeRouteCoolingAfter {
+		return true, false
+	}
+	return false, false
+}
 
 func (u unscoredProbe) eligible(k GatewayKey, now time.Time) bool {
 	p := k.ProbeSchedule
