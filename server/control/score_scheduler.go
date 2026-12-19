@@ -197,10 +197,10 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 	if !*input.Enabled {
 		s.scoreProbeDispatchClosing.Store(true)
 	}
+	s.scoreProbeDispatchMu.Lock()
+	defer s.scoreProbeDispatchMu.Unlock()
 	var saved scheduleState
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
-		s.scoreProbeDispatchMu.Lock()
-		defer s.scoreProbeDispatchMu.Unlock()
 		rec, state, err := s.scoreState(ctx)
 		if err != nil {
 			return err
@@ -327,7 +327,9 @@ func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision s
 		s.scoreProbeDispatchMu.Unlock()
 		return ctx, nil, false, nil
 	}
-	_, state, err := s.scoreState(ctx)
+	checkCtx, checkCancel := context.WithTimeout(ctx, 3*time.Second)
+	defer checkCancel()
+	_, state, err := s.scoreState(checkCtx)
 	if err != nil {
 		s.scoreProbeDispatchMu.Unlock()
 		return ctx, nil, false, err
@@ -337,7 +339,7 @@ func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision s
 		return ctx, nil, false, nil
 	}
 	if len(accountIDs) > 0 && accountIDs[0] > 0 {
-		_, err := s.store.GetByKey(ctx, exclusionKind, siteID, strconv.FormatInt(accountIDs[0], 10))
+		_, err := s.store.GetByKey(checkCtx, exclusionKind, siteID, strconv.FormatInt(accountIDs[0], 10))
 		if err == nil {
 			s.scoreProbeDispatchMu.Unlock()
 			return ctx, nil, false, nil
@@ -405,9 +407,8 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			directoryErr, directoryFailure = panelErr, "读取账户目录所需的站点配置失败，本轮未完成"
 		} else if initial.SiteID != panel.site.ID || initial.SiteStamp != siteSignature(panel.site) {
 			s.scoreProbeDispatchClosing.Store(true)
+			s.scoreProbeDispatchMu.Lock()
 			closeErr := s.store.WithLock(ctx, schedulerKind, func() error {
-				s.scoreProbeDispatchMu.Lock()
-				defer s.scoreProbeDispatchMu.Unlock()
 				rec, state, err := s.scoreState(ctx)
 				if err != nil {
 					return err
@@ -426,6 +427,7 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 				s.scoreProbeDispatchClosing.Store(true)
 				return nil
 			})
+			s.scoreProbeDispatchMu.Unlock()
 			if closeErr != nil && parent.Err() == nil {
 				s.scoreProbeDispatchClosing.Store(false)
 				slog.Warn("评分调度无法关闭已变化站点", "code", asIssue(closeErr).Code)
