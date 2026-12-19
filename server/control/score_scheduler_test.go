@@ -434,6 +434,11 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 			mismatched.GroupIDs = []int64{8}
 			return mismatched, nil
 		}
+		if calls == 3 {
+			partial := full
+			partial.Concurrency = nil
+			return partial, nil
+		}
 		return full, nil
 	}
 	first := expandSchedulerTargets([]scheduleTarget{anchor}, []nativeAccount{listed}, policy, detail)
@@ -445,12 +450,17 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 		t.Fatalf("详情身份暂时不一致时应保留待核状态 calls=%d targets=%+v", calls, second)
 	}
 	third := expandSchedulerTargets(second, []nativeAccount{listed}, policy, detail)
-	if calls != 3 || len(third) != 2 || third[1].DetailPending || !third[1].DetailChecked ||
-		third[1].Priority != priority || loadValue(third[1].Load) != load || loadValue(third[1].BaseLoad) != capacity {
+	if calls != 3 || len(third) != 2 || !third[1].DetailPending || third[1].DetailChecked ||
+		third[1].Priority != priority || loadValue(third[1].Load) != load || third[1].BaseLoad != nil {
+		t.Fatalf("详情未返回并发基准时应继续待核 calls=%d targets=%+v", calls, third)
+	}
+	fourth := expandSchedulerTargets(third, []nativeAccount{listed}, policy, detail)
+	if calls != 4 || len(fourth) != 2 || fourth[1].DetailPending || !fourth[1].DetailChecked ||
+		fourth[1].Priority != priority || loadValue(fourth[1].Load) != load || loadValue(fourth[1].BaseLoad) != capacity {
 		t.Fatalf("详情恢复后应补齐负载基准并保留核验值 calls=%d targets=%+v", calls, third)
 	}
 	ms, price := int64(500), 0.05
-	decision := policy.decide(third[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+	decision := policy.decide(fourth[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
 	if !decision.CycleEligible || decision.Score == nil || decision.Reason != "" {
 		t.Fatalf("详情恢复后账户应能生成调度建议 %+v", decision)
 	}

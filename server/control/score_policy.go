@@ -232,7 +232,12 @@ func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePol
 			t.BaseLoad = schedulerLoad(a)
 		}
 	}
-	t.DetailPending, t.DetailChecked = false, true
+	missingBaseline := t.BaseLoad == nil
+	if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+		missingBaseline = true
+	}
+	t.DetailPending = t.PriorityMissing || missingBaseline
+	t.DetailChecked = !t.DetailPending
 }
 
 // 只迁移旧版档位，保留原有写入快照和负载基准，供后续核对人工调整。

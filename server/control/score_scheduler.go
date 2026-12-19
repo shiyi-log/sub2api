@@ -147,7 +147,11 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a.ScoreExcluded = excluded[id]
 		target := p.newTarget(a)
-		target.DetailPending, target.DetailChecked = detailPending, detailChecked
+		target.DetailPending = detailPending || target.PriorityMissing || target.BaseLoad == nil
+		if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+			target.DetailPending = true
+		}
+		target.DetailChecked = detailChecked && !target.DetailPending
 		state.Targets = append(state.Targets, target)
 		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
 	}
@@ -578,7 +582,11 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 			}
 		}
 		target := policy.newTarget(a)
-		target.DetailPending, target.DetailChecked = detailPending, detailChecked
+		target.DetailPending = detailPending || target.PriorityMissing || target.BaseLoad == nil
+		if policy.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
+			target.DetailPending = true
+		}
+		target.DetailChecked = detailChecked && !target.DetailPending
 		targets = append(targets, target)
 		seen[id] = true
 	}
