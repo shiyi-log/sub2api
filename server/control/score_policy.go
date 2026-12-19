@@ -236,7 +236,7 @@ func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePol
 	if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
 		missingBaseline = true
 	}
-	t.DetailPending = t.PriorityMissing || missingBaseline
+	t.DetailPending = t.PriorityMissing || a.PriorityMissing || missingBaseline
 	t.DetailChecked = !t.DetailPending
 }
 

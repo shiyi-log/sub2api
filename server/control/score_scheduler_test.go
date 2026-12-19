@@ -436,6 +436,11 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 		}
 		if calls == 3 {
 			partial := full
+			partial.Priority = nil
+			return partial, nil
+		}
+		if calls == 4 {
+			partial := full
 			partial.Concurrency = nil
 			return partial, nil
 		}
@@ -451,16 +456,21 @@ func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) 
 	}
 	third := expandSchedulerTargets(second, []nativeAccount{listed}, policy, detail)
 	if calls != 3 || len(third) != 2 || !third[1].DetailPending || third[1].DetailChecked ||
-		third[1].Priority != priority || loadValue(third[1].Load) != load || third[1].BaseLoad != nil {
-		t.Fatalf("详情未返回并发基准时应继续待核 calls=%d targets=%+v", calls, third)
+		third[1].Priority != priority || loadValue(third[1].Load) != load || loadValue(third[1].BaseLoad) != capacity {
+		t.Fatalf("详情未返回优先级时应继续待核 calls=%d targets=%+v", calls, third)
 	}
 	fourth := expandSchedulerTargets(third, []nativeAccount{listed}, policy, detail)
-	if calls != 4 || len(fourth) != 2 || fourth[1].DetailPending || !fourth[1].DetailChecked ||
+	if calls != 4 || len(fourth) != 2 || !fourth[1].DetailPending || fourth[1].DetailChecked ||
 		fourth[1].Priority != priority || loadValue(fourth[1].Load) != load || loadValue(fourth[1].BaseLoad) != capacity {
-		t.Fatalf("详情恢复后应补齐负载基准并保留核验值 calls=%d targets=%+v", calls, third)
+		t.Fatalf("详情未返回并发基准时应继续待核 calls=%d targets=%+v", calls, fourth)
+	}
+	fifth := expandSchedulerTargets(fourth, []nativeAccount{listed}, policy, detail)
+	if calls != 5 || len(fifth) != 2 || fifth[1].DetailPending || !fifth[1].DetailChecked ||
+		fifth[1].Priority != priority || loadValue(fifth[1].Load) != load || loadValue(fifth[1].BaseLoad) != capacity {
+		t.Fatalf("详情恢复后应补齐所有字段并保留核验值 calls=%d targets=%+v", calls, fifth)
 	}
 	ms, price := int64(500), 0.05
-	decision := policy.decide(fourth[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+	decision := policy.decide(fifth[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
 	if !decision.CycleEligible || decision.Score == nil || decision.Reason != "" {
 		t.Fatalf("详情恢复后账户应能生成调度建议 %+v", decision)
 	}
