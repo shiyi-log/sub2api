@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/netip"
 	"os"
 	"strconv"
@@ -413,6 +414,75 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	}
 }
 
+func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
+	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("需要隔离的 PostgreSQL 测试库")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	store, err := NewStore(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	state := scheduleState{Enabled: true, SiteID: "site", Revision: "revision", Policy: scorePolicy{Model: "m"}}
+	if _, err = store.Insert(ctx, Record{Kind: schedulerKind, ID: schedulerID, Data: jsonData(state)}); err != nil {
+		t.Fatal(err)
+	}
+	s := New(store, nil, nil)
+	dispatchCtx, release, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision)
+	if err != nil || !allowed {
+		t.Fatalf("有效联动应准许补测派发，allowed=%v err=%v", allowed, err)
+	}
+	defer release()
+	trace := httptrace.ContextClientTrace(dispatchCtx)
+	if trace == nil || trace.WroteRequest == nil {
+		t.Fatal("补测请求缺少派发同步点")
+	}
+	mux := http.NewServeMux()
+	s.registerScores(mux)
+	started, done := make(chan struct{}), make(chan int, 1)
+	go func() {
+		close(started)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": state.Revision}))))
+		done <- w.Code
+	}()
+	<-started
+	deadline := time.After(time.Second)
+	for !s.scoreProbeDispatchClosing.Load() {
+		select {
+		case <-deadline:
+			t.Fatal("关闭请求未进入补测派发保护")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case code := <-done:
+		t.Fatalf("请求写出前关闭不应返回，状态 %d", code)
+	case <-time.After(20 * time.Millisecond):
+	}
+	trace.WroteRequest(httptrace.WroteRequestInfo{})
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("关闭联动状态 %d", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("请求写出后关闭未完成")
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || allowed {
+		t.Fatalf("关闭成功后旧规则不得再派发补测，allowed=%v err=%v", allowed, err)
+	}
+}
+
 func TestScoreSchedulerSwitch(t *testing.T) {
 	dsn := os.Getenv("MANAGER_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -435,7 +505,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var writes, reads, priority, load, legacyTier atomic.Int32
 	priority.Store(50)
 	load.Store(100)
-	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority atomic.Bool
+	var paused, uncertain, multi, hold, ignoreLoad, zeroPriority, omitPriority, directoryUnavailable atomic.Bool
 	entered, resume := make(chan struct{}), make(chan struct{})
 	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-API-Key") != "test-local" {
@@ -470,6 +540,10 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			}
 			data = map[string]any{"total": len(items), "items": items}
 		case "GET /api/v1/admin/accounts":
+			if directoryUnavailable.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if legacyTier.Load() == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
@@ -633,6 +707,28 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	call("PUT", "", input, 409, nil)
 	s = New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
 	s.SetLocalBillingURL(fixture.URL)
+	multi.Store(true)
+	directoryUnavailable.Store(true)
+	paused.Store(true)
+	writesBeforeDirectoryFailure := writes.Load()
+	failedNext := s.runScoreScheduler(ctx)
+	call("GET", "", nil, 200, &state)
+	if state.Checked == nil || state.Status != "读取完整账户目录失败，本轮未完成，仅检查了已保存目标" || len(state.Decisions) != 1 ||
+		state.Decisions[0].ID != "7" || !state.Checked.Add(time.Minute).Equal(failedNext) || writes.Load() != writesBeforeDirectoryFailure {
+		t.Fatalf("账户目录不完整时不应宣称周期完成 %+v", state)
+	}
+	directoryUnavailable.Store(false)
+	multi.Store(false)
+	paused.Store(false)
+	rec, state, err := s.scoreState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Checked = nil
+	rec.Data = jsonData(state)
+	if _, err = store.Update(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
 	next := s.runScoreScheduler(ctx)
 	readsAfterFirst := reads.Load()
 	if retry := s.runScoreScheduler(ctx); !retry.Equal(next) || reads.Load() != readsAfterFirst {
@@ -797,7 +893,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 			t.Fatalf("%s 未按详情升级并成对写入，错误 %v，调度状态 %+v", name, err, saved)
 		}
 	}
-	rec, _, err := s.scoreState(ctx)
+	rec, _, err = s.scoreState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}

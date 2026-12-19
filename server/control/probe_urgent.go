@@ -10,6 +10,8 @@ import (
 type unscoredProbe struct {
 	accountID int64
 	model     string
+	siteID    string
+	revision  string
 }
 
 const unscoredProbeInterval = 2 * time.Hour
@@ -30,17 +32,24 @@ func (u unscoredProbe) eligible(k GatewayKey, now time.Time) bool {
 	return k.IdleStatus != "paused" && (k.ProbeStartedAt == nil || now.Sub(*k.ProbeStartedAt) >= unscoredProbeInterval)
 }
 
-// 调用方持有评分调度锁并选定未评分的目标。先跳过不合格计划，拿锁后再按当前配置判断。
+// 调用方已选定未评分目标。请求派发前会再次核对联动版本，关闭开关时最多等待请求发出。
 // 返回 true 表示已持久化本次尝试，即使之后网关超时或核账失败，本轮也不能再发请求。
 func (s *Server) probeUnscored(ctx context.Context, keyID, model string, accountID int64) (bool, error) {
-	if keyID == "" || model == "" || accountID <= 0 {
+	return s.probeUnscoredTarget(ctx, keyID, unscoredProbe{accountID: accountID, model: model})
+}
+
+func (s *Server) probeUnscoredForScheduler(ctx context.Context, keyID, model string, accountID int64, siteID, revision string) (bool, error) {
+	return s.probeUnscoredTarget(ctx, keyID, unscoredProbe{accountID: accountID, model: model, siteID: siteID, revision: revision})
+}
+
+func (s *Server) probeUnscoredTarget(ctx context.Context, keyID string, u unscoredProbe) (bool, error) {
+	if keyID == "" || u.model == "" || u.accountID <= 0 {
 		return false, nil
 	}
 	row, err := s.store.Get(ctx, gatewayKeyKind, keyID)
 	if err != nil {
 		return false, err
 	}
-	u := unscoredProbe{accountID: accountID, model: model}
 	k, err := keyRecord(row)
 	if err != nil || !u.eligible(k, time.Now()) {
 		return false, err
@@ -58,7 +67,7 @@ func (s *Server) probeUnscored(ctx context.Context, keyID, model string, account
 			    WHERE data->>'key_id'=$3 AND data->>'account_id'=$4 AND data->>'status'='bound'
 			)=1
 			FROM manager_records WHERE kind=$1 AND scope=$2 AND (data->>'key_id'=$3 OR data->>'account_id'=$4)`,
-			bindingKind, panel.site.ID, keyID, strconv.FormatInt(accountID, 10)).Scan(&unique)
+			bindingKind, panel.site.ID, keyID, strconv.FormatInt(u.accountID, 10)).Scan(&unique)
 		if err != nil || !unique {
 			return err
 		}
