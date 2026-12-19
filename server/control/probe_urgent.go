@@ -12,6 +12,8 @@ type unscoredProbe struct {
 	model     string
 }
 
+const unscoredProbeInterval = 2 * time.Hour
+
 func (u unscoredProbe) eligible(k GatewayKey, now time.Time) bool {
 	p := k.ProbeSchedule
 	if p == nil || !p.IdleOnly || !protocolAllowed(p.Protocol) || !k.StoredSecret || !freshModels(k, now) ||
@@ -24,7 +26,8 @@ func (u unscoredProbe) eligible(k GatewayKey, now time.Time) bool {
 		return false
 	}
 	// 本机核账标识与发起时间在请求前一起保存，重启或同一分钟重复执行也不能再次扣费。
-	return k.IdleStatus != "paused" && (k.ProbeStartedAt == nil || now.Sub(*k.ProbeStartedAt) >= time.Hour)
+	// 无匹配账单的账户最多每两小时主动请求一次，成功核账后才会进入评分和调度。
+	return k.IdleStatus != "paused" && (k.ProbeStartedAt == nil || now.Sub(*k.ProbeStartedAt) >= unscoredProbeInterval)
 }
 
 // 调用方持有评分调度锁并选定未评分的目标。先跳过不合格计划，拿锁后再按当前配置判断。

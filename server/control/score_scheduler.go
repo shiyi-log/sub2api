@@ -72,6 +72,38 @@ func (p scorePolicy) needsAccountDetail(a managedAccount) bool {
 	return a.LoadFactor == nil || a.PriorityMissing || (p.UseConcurrencyBase && a.Concurrency == nil)
 }
 
+// 返回已经配置本机专用补测路由的账户。路由仍会在真正请求前再次核对绑定、计划和账单权限。
+func (s *Server) scoreProbeAccounts(ctx context.Context, siteID, model string) (map[string]bool, error) {
+	records, err := s.store.List(ctx, probeRouteKind, siteID)
+	if err != nil {
+		return nil, err
+	}
+	accounts := make(map[string]bool, len(records))
+	now := time.Now().UTC()
+	for _, record := range records {
+		if record.Key == "" || len(record.Secret) == 0 {
+			continue
+		}
+		var route probeRoute
+		if json.Unmarshal(record.Data, &route) != nil || route.AccountID <= 0 {
+			continue
+		}
+		gatewayRecord, keyErr := s.store.Get(ctx, gatewayKeyKind, record.Key)
+		if keyErr != nil {
+			if errors.Is(keyErr, ErrNotFound) {
+				continue
+			}
+			return nil, keyErr
+		}
+		key, keyErr := keyRecord(gatewayRecord)
+		if keyErr != nil || !route.matches(key) || !(unscoredProbe{accountID: route.AccountID, model: model}).eligible(key, now) {
+			continue
+		}
+		accounts[strconv.FormatInt(route.AccountID, 10)] = true
+	}
+	return accounts, nil
+}
+
 func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	var p scorePolicy
 	if err := decode(r, &p); err != nil {
@@ -121,6 +153,11 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		problem(w, err)
 		return
 	}
+	probeAccounts, err := s.scoreProbeAccounts(ctx, panel.site.ID, p.Model)
+	if err != nil {
+		problem(w, err)
+		return
+	}
 	samples := p.samples(page)
 	seen := map[int64]bool{}
 	for _, account := range accounts {
@@ -130,7 +167,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		seen[account.ID] = true
 		id := strconv.FormatInt(account.ID, 10)
 		rows := samples[id]
-		if excluded[id] || len(rows) == 0 {
+		if excluded[id] || len(rows) == 0 && !probeAccounts[id] {
 			continue
 		}
 		a := account.public()
@@ -145,7 +182,9 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		target := p.newTarget(a)
 		state.Targets = append(state.Targets, target)
-		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
+		decision := p.decide(target, a, rows, page.ReadAt)
+		decision.ProbeRoute = probeAccounts[id]
+		state.Decisions = append(state.Decisions, decision)
 	}
 	// 预览只保留调度字段与账户编号，确认时再从服务端取回规则和候选范围。
 	preview, err := s.storePreview(ctx, panel.site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(state)}})
@@ -214,8 +253,10 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 			state = scheduleState{Enabled: true, SiteID: plan.SiteID, SiteStamp: plan.SiteStamp, Policy: plan.Policy, Status: "等待下一轮检查"}
 			for i, t := range plan.Targets {
 				d := plan.Decisions[i]
-				if wanted[t.ID] && d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整") {
-					if t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(t.BaseLoad) <= 0 || loadValue(d.NextLoad) <= 0 {
+				probeOnly := d.ID == t.ID && d.Score == nil && d.Samples == 0 && d.ProbeRoute && d.Reason == "最近一小时没有匹配账单"
+				scored := d.ID == t.ID && d.Score != nil && (d.Reason == "" || d.Reason == "无需调整")
+				if wanted[t.ID] && (probeOnly || scored) {
+					if loadValue(t.BaseLoad) <= 0 || (scored && (t.PriorityStep == 0 || t.FixedPriority != nil || d.Priority != targetPriority(t, *d.Score) || loadValue(d.NextLoad) <= 0)) {
 						return stalePreview()
 					}
 					state.Targets = append(state.Targets, t)
@@ -303,11 +344,15 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 		if panel, panelErr := s.localPanel(ctx); panelErr == nil {
 			if accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page"); accountsErr == nil {
 				if excluded, excludedErr := s.scoreExclusions(ctx, panel.site.ID); excludedErr == nil {
+					probeAccounts, probeErr := s.scoreProbeAccounts(ctx, panel.site.ID, initial.Policy.Model)
+					if probeErr != nil {
+						probeAccounts = nil
+					}
 					// 只为新加入且列表信息不足的目标读取详情，已有目标继续使用原写入快照。
 					detailCtx, done := context.WithTimeout(ctx, 3*time.Second)
 					initial.Targets = expandSchedulerTargets(initial.Targets, accounts, excluded, initial.Policy, func(id string) (nativeAccount, error) {
 						return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
-					})
+					}, probeAccounts)
 					done()
 					_ = s.store.WithLock(ctx, schedulerKind, func() error {
 						rec, state, err := s.scoreState(ctx)
@@ -390,10 +435,14 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	return started.Add(interval)
 }
 
-func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, policy scorePolicy, detail func(string) (nativeAccount, error)) []scheduleTarget {
+func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, excluded map[string]bool, policy scorePolicy, detail func(string) (nativeAccount, error), probeAccounts ...map[string]bool) []scheduleTarget {
 	tiers := policy.resolvedPriorityTiers()
 	groups := map[string]bool{}
 	seen := map[string]bool{}
+	routed := map[string]bool{}
+	if len(probeAccounts) > 0 && probeAccounts[0] != nil {
+		routed = probeAccounts[0]
+	}
 	byID := make(map[string]nativeAccount, len(accounts))
 	for _, account := range accounts {
 		byID[strconv.FormatInt(account.ID, 10)] = account
@@ -421,7 +470,7 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 				break
 			}
 		}
-		if !belongs {
+		if !belongs && !routed[id] {
 			continue
 		}
 		a := account.public()
@@ -447,17 +496,25 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 	return targets
 }
 
-// 当本轮没有超过 50 分的渠道时，只对已有专用限额路由的未评分账户发起一次主动补测。
+// 对无匹配账单的目标持续检查专用补测路由，同时保留低分渠道的主动补测行为。
 func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample) error {
 	unscored := map[string]bool{}
+	noBill := map[string]bool{}
+	highScore := false
 	for _, target := range targets {
 		paired, score := p.evaluate(samples[target.ID])
 		if paired > 0 && score != nil && *score > 50 {
-			return nil
+			highScore = true
 		}
 		if score == nil {
 			unscored[target.ID] = true
+			if len(samples[target.ID]) == 0 {
+				noBill[target.ID] = true
+			}
 		}
+	}
+	if highScore {
+		unscored = noBill
 	}
 	if len(unscored) == 0 {
 		return nil

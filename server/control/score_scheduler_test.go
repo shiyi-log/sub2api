@@ -142,6 +142,16 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 	}
 }
 
+func TestExpandSchedulerTargetsIncludesRoutedAccountWithoutRecentBill(t *testing.T) {
+	priority := 50
+	account := nativeAccount{ID: 8, Name: "无账单渠道", Status: "active", GroupIDs: []int64{9}, Priority: &priority, LoadFactor: json.RawMessage("100"), Schedulable: true}
+	targets := []scheduleTarget{{ID: "7", GroupIDs: []string{"2"}}}
+	got := expandSchedulerTargets(targets, []nativeAccount{account}, nil, scorePolicy{}, nil, map[string]bool{"8": true})
+	if len(got) != 2 || got[1].ID != "8" || got[1].GroupIDs[0] != "9" {
+		t.Fatalf("已有补测路由的无账单账户未加入调度目标 %+v", got)
+	}
+}
+
 func TestPriorityUpgradePreservesManualChangesAndIdentity(t *testing.T) {
 	load, base, fixed := 118, 100, 0
 	a := managedAccount{ID: 7, Name: "过夜车", Priority: fixed, LoadFactor: &load, CanReadLoad: true, Schedulable: true, Status: "active"}
@@ -348,7 +358,7 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	if calls != 1 || len(got) != 2 || loadValue(got[1].Load) != 670 || loadValue(got[1].BaseLoad) != 1000 {
 		t.Fatalf("首次加入时应核实详情，后续保留负载快照 %+v", got)
 	}
-	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "没有同时具备有效耗时和价格的账单" {
+	if d := p.decide(got[1], detail.public(), nil, time.Now()); d.Reason != "最近一小时没有匹配账单" {
 		t.Fatalf("详情负载不应被误判为手动调整 %+v", d)
 	}
 	detail.LoadFactor = json.RawMessage("800")

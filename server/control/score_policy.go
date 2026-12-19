@@ -86,6 +86,7 @@ type scheduleDecision struct {
 	ID              string     `json:"id"`
 	Samples         int        `json:"samples"`
 	Score           *int       `json:"score,omitempty"`
+	ProbeRoute      bool       `json:"probe_route,omitempty"`
 	Before          int        `json:"before"`
 	Priority        int        `json:"priority"`
 	Load            *int       `json:"load,omitempty"`
@@ -274,6 +275,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		(p.UseConcurrencyBase && loadValue(a.Concurrency) != *target.BaseLoad) ||
 		(loadValue(target.Load) <= 0 && *currentLoad != *target.BaseLoad):
 		d.Reason = "已手动调整，请重新预览"
+	case len(rows) == 0:
+		d.Reason = "最近一小时没有匹配账单"
 	case d.Score == nil:
 		d.Reason = "没有同时具备有效耗时和价格的账单"
 	default:

@@ -29,9 +29,9 @@ func TestUnscoredProbeEligibility(t *testing.T) {
 		k.ProbeSchedule.IntervalMinutes = minutes
 		k.ProbeStartedAt = &now
 		k.IdleNextAt = idleDueAt(k, now)
-		if u.eligible(k, now.Add(time.Hour-time.Nanosecond)) || !u.eligible(k, now.Add(time.Hour)) ||
+		if u.eligible(k, now.Add(2*time.Hour-time.Nanosecond)) || !u.eligible(k, now.Add(2*time.Hour)) ||
 			probeDue(k, now.Add(time.Hour)) || !probeDue(k, now.Add(time.Duration(minutes)*time.Minute)) {
-			t.Errorf("主动补测应间隔至少一小时，普通计划仍按 %d 分钟执行", minutes)
+			t.Errorf("主动补测应间隔至少两小时，普通计划仍按 %d 分钟执行", minutes)
 		}
 	}
 	for name, change := range map[string]func(*GatewayKey){
