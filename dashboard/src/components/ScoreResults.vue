@@ -2,7 +2,7 @@
 import { computed, shallowRef, watch } from 'vue';
 import { Button, Card } from '@vben-core/shadcn-ui';
 import { unitLabels } from '../requestSamples';
-import { minimumSamples, rankingAccounts, scoreGroupDirectory, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
+import { minimumSamples, rankingAccounts, samplesForAccountModels, scoreGroupDirectory, scoreRoutes, type LiveSample, type Metric, type ScoreGroup } from '../scoring';
 import IdleProbeResults from './IdleProbeResults.vue';
 import ScoreScheduler from './ScoreScheduler.vue';
 import { accountName, externalSiteName, groupName, seconds } from '../reportDisplay';
@@ -16,7 +16,9 @@ const priceTarget = shallowRef(0.1);
 const speedWeight = shallowRef(50);
 const selectedGroup = shallowRef('');
 const models = computed(() => [...new Set(props.rows.map(row => row.model))].sort());
-const selected = computed(() => props.rows.filter(row => !model.value || model.value === '*' || row.model === model.value));
+const selected = computed(() => model.value === '*'
+  ? samplesForAccountModels(props.rows, metric.value)
+  : props.rows.filter(row => !model.value || row.model === model.value));
 const allGroups = computed(() => scoreRoutes(selected.value, metric.value, target.value, priceTarget.value, speedWeight.value, scope.value));
 const groups = computed(() => allGroups.value.filter(group => {
   if (scope.value !== 'group' || !selectedGroup.value) return true;

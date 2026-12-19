@@ -27,7 +27,7 @@ type Server struct {
 	billingCache              *redis.Client
 	billingWindows            chan remote.BillingQuery
 	scoreProbeDispatchMu      sync.Mutex
-	scoreProbeDispatchClosing atomic.Bool
+	scoreProbeDispatchClosing atomic.Int32
 }
 
 func New(store *Store, auth *Auth, allowPrivate []netip.Prefix) *Server {

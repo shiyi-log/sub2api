@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import test from 'node:test';
-import { rankingAccounts, recentSamples, scoreGroupDirectory, scoreRoutes } from '../src/scoring.ts';
+import { rankingAccounts, recentSamples, samplesForAccountModels, scoreGroupDirectory, scoreRoutes } from '../src/scoring.ts';
 
 const now = Date.parse('2026-12-16T00:05:00+08:00');
 function row(i, fields = {}) {
@@ -54,6 +54,46 @@ test('每个账户独立截取最新 20 条，较早的低价高速样本不改�
   const result = score([...older,...current,...other]);
   assert.deepEqual(result.map(g => [g.first.account_id,g.rows.length,g.stats.score]), [['1',20,50],['2',5,50]]);
   assert.equal(score([...older, ...batch({upstream_ratio:null},20)])[0].stats.score,null);
+});
+
+test('按账户模型模式分别保留每个账户最新的有效模型账单', () => {
+  const rows = [
+    row(4, { model: 'A', account_id: '1' }),
+    row(2, { model: 'B', account_id: '1' }),
+    row(1, { model: 'C', account_id: '2' }),
+    row(0, { model: 'A', account_id: '2' }),
+  ];
+  assert.deepEqual(samplesForAccountModels(rows, 'first_token_ms').map(item => item.model), ['B', 'A']);
+});
+
+test('最新缺价账单不会取代账户最近一笔有效评分模型', () => {
+  const rows = [
+    row(3, { model: 'complete', account_id: '1' }),
+    row(0, { model: 'newer-missing-price', account_id: '1', upstream_ratio: null }),
+    row(1, { model: 'missing-timing', account_id: '2', first_token_ms: null }),
+    row(2, { model: 'valid-fallback', account_id: '2', duration_fallback: true, first_token_ms: null }),
+  ];
+  assert.deepEqual(samplesForAccountModels(rows, 'first_token_ms').map(item => item.model), ['complete', 'valid-fallback']);
+});
+
+test('时刻相同按十进制账单编号长度和字典序选择最新模型', () => {
+  const timestamp = new Date(now).toISOString();
+  const rows = [
+    row(1, { id: '9007199254740992', model: 'smaller', created_at: timestamp, account_id: '1' }),
+    row(2, { id: '9007199254740993', model: 'larger', created_at: timestamp, account_id: '1' }),
+    row(3, { id: '10', model: 'two-digit', created_at: timestamp, account_id: '2' }),
+    row(4, { id: '9', model: 'one-digit', created_at: timestamp, account_id: '2' }),
+  ];
+  assert.deepEqual(samplesForAccountModels(rows, 'first_token_ms').map(item => item.model), ['larger', 'two-digit']);
+});
+
+test('非流式总耗时回退仅参与首 Token 模式的模型选择', () => {
+  const rows = [
+    row(1, { model: 'fallback', duration_fallback: true, first_token_ms: null, duration_ms: 1500, account_id: '1' }),
+  ];
+  assert.equal(samplesForAccountModels(rows, 'first_token_ms').length, 1);
+  assert.equal(samplesForAccountModels(rows, 'duration_ms').length, 1);
+  assert.equal(samplesForAccountModels([row(1, { model: 'no-fallback', first_token_ms: null, account_id: '1' })], 'first_token_ms').length, 0);
 });
 
 test('最新样本影响更大，新增慢请求或涨价会即时扣分', () => {

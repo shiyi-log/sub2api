@@ -131,7 +131,7 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := scheduleState{SiteID: panel.site.ID, SiteStamp: siteSignature(panel.site), Policy: p, Revision: current.Revision}
-	latestModels := latestScoreModels(page, p)
+	managedByID := make(map[string]managedAccount, len(accounts))
 	seen := map[int64]bool{}
 	for _, account := range accounts {
 		if account.ID <= 0 || seen[account.ID] {
@@ -155,19 +155,18 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		}
 		a.ScoreExcluded = excluded[id]
 		target := p.newTarget(a)
-		if p.Model == scoreAllModels {
-			target.Model = latestModels[id]
-			if target.Model == "" {
-				target.Model = probeModels[id]
-			}
-		}
 		target.DetailPending = detailPending || target.PriorityMissing || target.BaseLoad == nil
 		if p.UseConcurrencyBase && (a.Concurrency == nil || *a.Concurrency <= 0) {
 			target.DetailPending = true
 		}
 		target.DetailChecked = detailChecked && !target.DetailPending
 		state.Targets = append(state.Targets, target)
-		state.Decisions = append(state.Decisions, p.decide(target, a, p.samplesForTarget(page, target), page.ReadAt))
+		managedByID[id] = a
+	}
+	assignScoreTargetModels(p, page, state.Targets, probeModels)
+	sampleGroups := p.samplesForTargets(page, state.Targets)
+	for _, target := range state.Targets {
+		state.Decisions = append(state.Decisions, p.decide(target, managedByID[target.ID], sampleGroups[target.ID], page.ReadAt))
 	}
 	// 预览只保留调度字段与账户编号，确认时再从服务端取回规则和候选范围。
 	preview, err := s.storePreview(ctx, panel.site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(state)}})
@@ -194,13 +193,15 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if !*input.Enabled {
-		s.scoreProbeDispatchClosing.Store(true)
+	closingIntent := !*input.Enabled
+	if closingIntent {
+		releaseClosing := s.beginScoreProbeClosing()
+		defer releaseClosing()
 	}
-	s.scoreProbeDispatchMu.Lock()
-	defer s.scoreProbeDispatchMu.Unlock()
 	var saved scheduleState
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
+		s.scoreProbeDispatchMu.Lock()
+		defer s.scoreProbeDispatchMu.Unlock()
 		rec, state, err := s.scoreState(ctx)
 		if err != nil {
 			return err
@@ -278,19 +279,21 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			saved = state
-			s.scoreProbeDispatchClosing.Store(!state.Enabled)
 		}
 		return err
 	})
 	if err != nil {
-		// 开关失败不应长期封锁派发，持久化 revision 会在补测开始前再次验证。
-		s.scoreProbeDispatchClosing.Store(false)
 		problem(w, err)
 		return
 	}
-	s.scoreProbeDispatchClosing.Store(!saved.Enabled)
 	s.audit(ctx, "score.scheduler.switch", saved.SiteID, saved.Policy.Model, strconv.FormatBool(saved.Enabled))
 	reply(w, 200, saved)
+}
+
+func (s *Server) beginScoreProbeClosing() func() {
+	s.scoreProbeDispatchClosing.Add(1)
+	var once sync.Once
+	return func() { once.Do(func() { s.scoreProbeDispatchClosing.Add(-1) }) }
 }
 
 const scorePollInterval = 5 * time.Second
@@ -320,10 +323,35 @@ func scoreWakeDelay(now, next time.Time) time.Duration {
 	return min(scorePollInterval, next.Sub(now))
 }
 
+func (s *Server) closeChangedScoreSite(ctx context.Context, initial scheduleState) error {
+	releaseClosing := s.beginScoreProbeClosing()
+	defer releaseClosing()
+	err := s.store.WithLock(ctx, schedulerKind, func() error {
+		s.scoreProbeDispatchMu.Lock()
+		defer s.scoreProbeDispatchMu.Unlock()
+		rec, state, err := s.scoreState(ctx)
+		if err != nil {
+			return err
+		}
+		if !state.Enabled || state.Revision != initial.Revision {
+			return nil
+		}
+		state.Enabled = false
+		state.Revision = randomID(12)
+		state.Status = "站点已变化，联动已关闭"
+		rec.Data = jsonData(state)
+		if _, err = s.store.Update(ctx, rec); err != nil {
+			return err
+		}
+		return nil
+	})
+	return err
+}
+
 // 关闭联动时等待已经开始发送的补测请求写出请求体，避免关闭成功后仍启动新请求。
 func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision string, accountIDs ...int64) (context.Context, func(), bool, error) {
 	s.scoreProbeDispatchMu.Lock()
-	if s.scoreProbeDispatchClosing.Load() {
+	if s.scoreProbeDispatchClosing.Load() > 0 {
 		s.scoreProbeDispatchMu.Unlock()
 		return ctx, nil, false, nil
 	}
@@ -335,6 +363,19 @@ func (s *Server) beginScoreProbeDispatch(ctx context.Context, siteID, revision s
 		return ctx, nil, false, err
 	}
 	if !state.Enabled || state.SiteID != siteID || state.Revision != revision {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, nil
+	}
+	if state.SiteStamp == "" {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, nil
+	}
+	panel, err := s.localPanel(checkCtx)
+	if err != nil {
+		s.scoreProbeDispatchMu.Unlock()
+		return ctx, nil, false, err
+	}
+	if panel.site.ID != siteID || siteSignature(panel.site) != state.SiteStamp {
 		s.scoreProbeDispatchMu.Unlock()
 		return ctx, nil, false, nil
 	}
@@ -397,7 +438,15 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	if readErr == nil && page.Truncated {
 		readErr = issue(409, "incomplete_scores", "样本未读全，暂停本轮调度")
 	}
+	if initial.Policy.Model == scoreAllModels {
+		assignScoreTargetModels(initial.Policy, page, initial.Targets, nil)
+	}
 	samples := initial.Policy.samplesForTargets(page, initial.Targets)
+	selectedModels := make(map[string]string, len(initial.Targets))
+	probeModelsCurrent := map[string]string{}
+	for _, target := range initial.Targets {
+		selectedModels[target.ID] = target.Model
+	}
 	var directoryErr error
 	directoryFailure := ""
 	directoryCanUseSavedTargets := true
@@ -406,34 +455,24 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 		if panelErr != nil {
 			directoryErr, directoryFailure = panelErr, "读取账户目录所需的站点配置失败，本轮未完成"
 		} else if initial.SiteID != panel.site.ID || initial.SiteStamp != siteSignature(panel.site) {
-			s.scoreProbeDispatchClosing.Store(true)
-			s.scoreProbeDispatchMu.Lock()
-			closeErr := s.store.WithLock(ctx, schedulerKind, func() error {
-				rec, state, err := s.scoreState(ctx)
-				if err != nil {
-					return err
-				}
-				if !state.Enabled || state.Revision != initial.Revision {
-					s.scoreProbeDispatchClosing.Store(!state.Enabled)
-					return nil
-				}
-				state.Enabled = false
-				state.Revision = randomID(12)
-				state.Status = "站点已变化，联动已关闭"
-				rec.Data = jsonData(state)
-				if _, err = s.store.Update(ctx, rec); err != nil {
-					return err
-				}
-				s.scoreProbeDispatchClosing.Store(true)
-				return nil
-			})
-			s.scoreProbeDispatchMu.Unlock()
+			closeErr := s.closeChangedScoreSite(ctx, initial)
 			if closeErr != nil && parent.Err() == nil {
-				s.scoreProbeDispatchClosing.Store(false)
 				slog.Warn("评分调度无法关闭已变化站点", "code", asIssue(closeErr).Code)
 			}
 			return started.Add(interval)
 		} else {
+			if initial.Policy.Model == scoreAllModels {
+				var modelErr error
+				probeModelsCurrent, modelErr = s.scoreProbeModels(ctx, panel.site.ID)
+				if modelErr != nil {
+					slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
+				}
+				assignScoreTargetModels(initial.Policy, page, initial.Targets, probeModelsCurrent)
+				for _, target := range initial.Targets {
+					selectedModels[target.ID] = target.Model
+				}
+				samples = initial.Policy.samplesForTargets(page, initial.Targets)
+			}
 			accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
 			if accountsErr != nil {
 				directoryErr, directoryFailure = accountsErr, "读取完整账户目录失败，本轮未完成"
@@ -445,18 +484,10 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 					return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
 				})
 				if initial.Policy.Model == scoreAllModels {
-					probeModels, modelErr := s.scoreProbeModels(ctx, panel.site.ID)
-					if modelErr != nil {
-						slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
-						probeModels = map[string]string{}
-					}
-					latestModels := latestScoreModels(page, initial.Policy)
-					for i := range initial.Targets {
-						target := &initial.Targets[i]
-						target.Model = latestModels[target.ID]
-						if target.Model == "" {
-							target.Model = probeModels[target.ID]
-						}
+					assignScoreTargetModels(initial.Policy, page, initial.Targets, probeModelsCurrent)
+					clear(selectedModels)
+					for _, target := range initial.Targets {
+						selectedModels[target.ID] = target.Model
 					}
 				}
 				samples = initial.Policy.samplesForTargets(page, initial.Targets)
@@ -498,6 +529,7 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	for offset := range initial.Targets {
 		i := (initial.Next + offset) % len(initial.Targets)
 		stop := false
+		siteChanged := false
 		err = s.store.WithLock(ctx, schedulerKind, func() error {
 			rec, state, err := s.scoreState(ctx)
 			if err != nil || !state.Enabled || state.Revision != initial.Revision {
@@ -529,14 +561,13 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 				if err != nil {
 					state.Status, stop = asIssue(err).Message, true
 				} else if state.SiteStamp != siteSignature(panel.site) || state.SiteID != panel.site.ID {
-					s.scoreProbeDispatchClosing.Store(true)
-					s.scoreProbeDispatchMu.Lock()
 					state.Status, stop = "站点已变化，联动已关闭", true
-					state.Enabled = false
-					state.Revision = randomID(12)
-					s.scoreProbeDispatchMu.Unlock()
+					siteChanged = true
 				} else {
 					target := &state.Targets[i]
+					if state.Policy.Model == scoreAllModels {
+						target.Model = selectedModels[target.ID]
+					}
 					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
 					result := s.applyScoreTarget(attempt, panel, state.Policy, target, samples[target.ID], time.Now().UTC())
 					cancel()
@@ -553,11 +584,14 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			}
 			rec.Data = jsonData(state)
 			_, err = s.store.Update(ctx, rec)
-			if err == nil && !state.Enabled {
-				s.scoreProbeDispatchClosing.Store(true)
-			}
 			return err
 		})
+		if siteChanged {
+			if closeErr := s.closeChangedScoreSite(ctx, initial); closeErr != nil && parent.Err() == nil {
+				slog.Warn("评分调度无法关闭已变化站点", "code", asIssue(closeErr).Code)
+			}
+			break
+		}
 		if err != nil || stop {
 			break
 		}
@@ -713,7 +747,7 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 	noBill := map[string]bool{}
 	highScore := false
 	for _, target := range targets {
-		if excluded[target.ID] || target.ScoreExcluded {
+		if excluded[target.ID] {
 			continue
 		}
 		targetModels[target.ID] = target.Model
@@ -859,6 +893,7 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		current := native.public()
 		// 列表读取失败或未包含目标时，仍可用写入前的账户详情核对旧规则。
 		t.upgradePriority(current, p.resolvedPriorityTiers())
+		t.applyVerifiedAccountDetail(current, p)
 		validRows := rows
 		if len(rows) > 0 {
 			validRows = make([]scoreSample, 0, len(rows))

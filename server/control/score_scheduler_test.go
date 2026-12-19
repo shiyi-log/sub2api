@@ -39,6 +39,27 @@ func TestScoreWakeDelay(t *testing.T) {
 	}
 }
 
+func TestScoreProbeClosingIntentsAreIndependent(t *testing.T) {
+	s := New(nil, nil, nil)
+	releaseFirst := s.beginScoreProbeClosing()
+	releaseSecond := s.beginScoreProbeClosing()
+	if got := s.scoreProbeDispatchClosing.Load(); got != 2 {
+		t.Fatalf("应分别记录两个待关闭操作，计数为 %d", got)
+	}
+	releaseFirst()
+	if got := s.scoreProbeDispatchClosing.Load(); got != 1 {
+		t.Fatalf("一个旧请求结束时不得清除另一个关闭闸门，计数为 %d", got)
+	}
+	releaseFirst()
+	if got := s.scoreProbeDispatchClosing.Load(); got != 1 {
+		t.Fatalf("重复结束同一关闭操作不得修改其他闸门，计数为 %d", got)
+	}
+	releaseSecond()
+	if got := s.scoreProbeDispatchClosing.Load(); got != 0 {
+		t.Fatalf("所有关闭操作结束后应开放闸门，计数为 %d", got)
+	}
+}
+
 func TestNonStreamingScoreTiming(t *testing.T) {
 	ms, price, stream := int64(500), 0.4, false
 	bill := remote.BillingItem{DurationMS: &ms, UpstreamRatio: &price, Stream: &stream}
@@ -118,6 +139,51 @@ func TestLatestScoreModelSkipsNewerIncompleteRow(t *testing.T) {
 	models := latestScoreModels(page, scorePolicy{Metric: "first_token_ms"})
 	if models["7"] != "scored-model" {
 		t.Fatalf("无完整价格的较新账单不能覆盖可评分模型 %+v", models)
+	}
+}
+
+func TestScoreAllModelsIncludesValidRetainedProbe(t *testing.T) {
+	now := time.Now().UTC()
+	latency, price := int64(450), 0.05
+	until := now.Add(time.Minute)
+	retained := scoreSample{ID: "101", AccountID: "7", Model: "retained-model", CreatedAt: now.Add(-90 * time.Minute), FirstTokenMS: &latency, UpstreamRatio: &price, ProbeValidUntil: &until}
+	page := recentScorePage{ReadAt: now, Items: []scoreSample{retained}}
+	policy := scorePolicy{Model: scoreAllModels, Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50}
+	if got := latestScoreModels(page, policy)["7"]; got != retained.Model {
+		t.Fatalf("仍在有效期内的补测应决定账户评分模型，得到 %q", got)
+	}
+	if rows := policy.samplesForTargets(page, []scheduleTarget{{ID: "7", Model: retained.Model}})["7"]; len(rows) != 1 {
+		t.Fatalf("有效补测样本未进入评分集合 %+v", rows)
+	}
+	until = now
+	if got := latestScoreModels(page, policy)["7"]; got != "" {
+		t.Fatalf("到期补测不应再决定模型，得到 %q", got)
+	}
+}
+
+func TestScoreAllModelsRefreshesSavedModelFromBillsWhenDirectoryFails(t *testing.T) {
+	now := time.Now().UTC()
+	latency, price := int64(450), 0.05
+	page := recentScorePage{ReadAt: now, Items: []scoreSample{{
+		ID: "200", AccountID: "7", Model: "new-model", CreatedAt: now.Add(-time.Minute), FirstTokenMS: &latency, UpstreamRatio: &price,
+	}}}
+	targets := []scheduleTarget{{ID: "7", Model: "saved-old-model"}}
+	assignScoreTargetModels(scorePolicy{Model: scoreAllModels, Metric: "first_token_ms"}, page, targets, nil)
+	rows := (scorePolicy{Model: scoreAllModels}).samplesForTargets(page, targets)
+	if targets[0].Model != "new-model" || len(rows["7"]) != 1 || rows["7"][0].Model != targets[0].Model {
+		t.Fatalf("即使账户目录不可读，也必须用本轮最新账单模型更新目标和样本 %+v %+v", targets, rows)
+	}
+}
+
+func TestScoreDecisionWaitsForPendingAccountDetail(t *testing.T) {
+	now := time.Now().UTC()
+	latency, price, load := int64(500), 0.05, 100
+	account := managedAccount{ID: 7, Priority: 1000, LoadFactor: &load, CanReadLoad: true, Status: "active", Schedulable: true}
+	target := schedulerTarget(account)
+	target.DetailPending, target.PriorityMissing = true, true
+	decision := (scorePolicy{Model: "model", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}).decide(target, account, []scoreSample{{FirstTokenMS: &latency, UpstreamRatio: &price}}, now)
+	if decision.Reason != "无法核对优先级" || decision.Score == nil {
+		t.Fatalf("快照未核验时应禁止调整但仍报告可算得分，结果 %+v", decision)
 	}
 }
 
@@ -488,7 +554,7 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	if len(unverifiable) != 2 || loadValue(unverifiable[1].BaseLoad) != 0 {
 		t.Fatalf("并发基准不可核实时仍应纳入周期检查且不能猜测基准 %+v", unverifiable)
 	}
-	if decision := p.decide(unverifiable[1], detail.public(), nil, time.Now()); !decision.CycleEligible || decision.Reason != "缺少负载因子基准，请关闭后重新预览" {
+	if decision := p.decide(unverifiable[1], detail.public(), nil, time.Now()); !decision.CycleEligible || decision.Reason != "账户详情待核验" {
 		t.Fatalf("缺少基准的账户应进入检查但不写入 %+v", decision)
 	}
 	detail.Concurrency = &capacity
@@ -578,11 +644,22 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if err = store.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	state := scheduleState{Enabled: true, SiteID: "site", Revision: "revision", Policy: scorePolicy{Model: "m"}}
+	fixture := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, map[string]any{"code": 0, "data": map[string]any{}})
+	}))
+	defer fixture.Close()
+	site := Site{Name: "local", Kind: "sub2api", BaseURL: fixture.URL, Owned: true, Poll: true}
+	siteRecord, err := store.Insert(ctx, Record{Kind: "site", Key: "sub2api:" + fixture.URL, Data: jsonData(site), Secret: jsonData(remote.Auth{Token: "test-local", AdminKey: true})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	site.ID = siteRecord.ID
+	state := scheduleState{Enabled: true, SiteID: site.ID, SiteStamp: siteSignature(site), Revision: "revision", Policy: scorePolicy{Model: "m"}}
 	if _, err = store.Insert(ctx, Record{Kind: schedulerKind, ID: schedulerID, Data: jsonData(state)}); err != nil {
 		t.Fatal(err)
 	}
-	s := New(store, nil, nil)
+	s := New(store, nil, []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})
+	s.SetLocalBillingURL(fixture.URL)
 	if _, err = store.Insert(ctx, Record{Kind: exclusionKind, Scope: state.SiteID, Key: "7"}); err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +693,7 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	}()
 	<-started
 	deadline := time.After(time.Second)
-	for !s.scoreProbeDispatchClosing.Load() {
+	for s.scoreProbeDispatchClosing.Load() == 0 {
 		select {
 		case <-deadline:
 			t.Fatal("关闭请求未进入补测派发保护")
@@ -649,7 +726,9 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if _, err = store.Update(ctx, rec); err != nil {
 		t.Fatal(err)
 	}
-	s.scoreProbeDispatchClosing.Store(false)
+	if s.scoreProbeDispatchClosing.Load() != 0 {
+		t.Fatal("第一次关闭操作结束后闸门未释放")
+	}
 	locked, unlock := make(chan struct{}), make(chan struct{})
 	lockDone := make(chan error, 1)
 	go func() {
@@ -669,7 +748,7 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 		cancelDone <- w.Code
 	}()
 	cancelDeadline := time.After(time.Second)
-	for !s.scoreProbeDispatchClosing.Load() {
+	for s.scoreProbeDispatchClosing.Load() == 0 {
 		select {
 		case <-cancelDeadline:
 			cancelRequest()
@@ -689,17 +768,118 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	if err = <-lockDone; err != nil {
 		t.Fatal(err)
 	}
-	if s.scoreProbeDispatchClosing.Load() {
+	if s.scoreProbeDispatchClosing.Load() != 0 {
 		t.Fatal("关闭请求取消后不应永久封锁派发")
 	}
-	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision); err != nil || !allowed {
+	_, probeRelease, allowed, err := s.beginScoreProbeDispatch(ctx, state.SiteID, state.Revision)
+	if probeRelease != nil {
+		probeRelease()
+	}
+	if err != nil || !allowed {
 		t.Fatalf("取消的关闭请求未修改数据库中的联动规则，仍应允许补测，allowed=%v err=%v", allowed, err)
+	}
+	initial := state
+	locked, unlock = make(chan struct{}), make(chan struct{})
+	lockDone = make(chan error, 1)
+	go func() {
+		lockDone <- store.WithLock(ctx, schedulerKind, func() error {
+			close(locked)
+			<-unlock
+			return nil
+		})
+	}()
+	<-locked
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- s.closeChangedScoreSite(ctx, initial) }()
+	deadline = time.After(time.Second)
+	for s.scoreProbeDispatchClosing.Load() == 0 {
+		select {
+		case <-deadline:
+			close(unlock)
+			t.Fatal("站点关闭任务未登记派发闸门")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	staleCtx, cancelStale := context.WithCancel(ctx)
+	staleDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": "stale"}))).WithContext(staleCtx)
+		mux.ServeHTTP(w, request)
+		staleDone <- w.Code
+	}()
+	deadline = time.After(time.Second)
+	for s.scoreProbeDispatchClosing.Load() < 2 {
+		select {
+		case <-deadline:
+			cancelStale()
+			close(unlock)
+			t.Fatal("并发旧关闭请求未登记独立闸门")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	cancelStale()
+	select {
+	case <-staleDone:
+	case <-time.After(time.Second):
+		close(unlock)
+		t.Fatal("失效开关请求未因取消而返回")
+	}
+	if s.scoreProbeDispatchClosing.Load() != 1 {
+		close(unlock)
+		t.Fatal("失效开关请求错误清除了站点关闭任务的闸门")
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, initial.SiteID, initial.Revision); err != nil || allowed {
+		close(unlock)
+		t.Fatalf("等待关闭期间仍不得派发旧站点请求，allowed=%v err=%v", allowed, err)
+	}
+	close(unlock)
+	if err = <-lockDone; err != nil {
+		t.Fatal(err)
+	}
+	if err = <-closeDone; err != nil {
+		t.Fatal(err)
+	}
+	if s.scoreProbeDispatchClosing.Load() != 0 {
+		t.Fatal("并发关闭任务结束后闸门仍然封锁")
+	}
+	rec, state, err = s.scoreState(ctx)
+	if err != nil || state.Enabled || state.Status != "站点已变化，联动已关闭" {
+		t.Fatalf("站点变化未持久化关闭状态 %+v err=%v", state, err)
+	}
+	siteRow, err := store.Get(ctx, "site", siteRecord.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedSite, err := siteDTO(siteRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedSite.Owned = false
+	siteRow.Data = jsonData(changedSite)
+	if _, err = store.Update(ctx, siteRow); err != nil {
+		t.Fatal(err)
+	}
+	state.Enabled, state.Revision = true, randomID(12)
+	rec.Data = jsonData(state)
+	if _, err = store.Update(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, allowed, err = s.beginScoreProbeDispatch(ctx, initial.SiteID, state.Revision); allowed {
+		t.Fatalf("站点指纹过期后不得派发补测，allowed=%v err=%v", allowed, err)
 	}
 	rec, _, err = s.scoreState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err = store.Delete(ctx, schedulerKind, rec.ID, rec.Version); err != nil {
+		t.Fatal(err)
+	}
+	siteRow, err = store.Get(ctx, "site", siteRecord.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Delete(ctx, "site", siteRow.ID, siteRow.Version); err != nil {
 		t.Fatal(err)
 	}
 }
