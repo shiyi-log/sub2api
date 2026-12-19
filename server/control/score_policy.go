@@ -68,19 +68,22 @@ func (p scorePolicy) valid() bool {
 }
 
 type scheduleTarget struct {
-	NeedsReview   bool       `json:"needs_review,omitempty"`
-	ScoreExcluded bool       `json:"score_excluded,omitempty"`
-	ID            string     `json:"id"`
-	GroupIDs      []string   `json:"group_ids,omitempty"`
-	Priority      int        `json:"priority"`
-	MinPriority   int        `json:"min_priority,omitempty"`
-	PriorityStep  int        `json:"priority_step,omitempty"`
-	FixedPriority *int       `json:"fixed_priority,omitempty"`
-	Load          *int       `json:"load"`
-	Identity      string     `json:"identity"`
-	BaseLoad      *int       `json:"base_load"`
-	LastChange    *time.Time `json:"last_change,omitempty"`
-	LastScore     *int       `json:"last_score,omitempty"`
+	NeedsReview     bool       `json:"needs_review,omitempty"`
+	ScoreExcluded   bool       `json:"score_excluded,omitempty"`
+	PriorityMissing bool       `json:"priority_missing,omitempty"`
+	DetailPending   bool       `json:"detail_pending,omitempty"`
+	DetailChecked   bool       `json:"detail_checked,omitempty"`
+	ID              string     `json:"id"`
+	GroupIDs        []string   `json:"group_ids,omitempty"`
+	Priority        int        `json:"priority"`
+	MinPriority     int        `json:"min_priority,omitempty"`
+	PriorityStep    int        `json:"priority_step,omitempty"`
+	FixedPriority   *int       `json:"fixed_priority,omitempty"`
+	Load            *int       `json:"load"`
+	Identity        string     `json:"identity"`
+	BaseLoad        *int       `json:"base_load"`
+	LastChange      *time.Time `json:"last_change,omitempty"`
+	LastScore       *int       `json:"last_score,omitempty"`
 }
 
 type scheduleDecision struct {
@@ -191,7 +194,7 @@ func (p scorePolicy) newTarget(a managedAccount) scheduleTarget {
 }
 
 func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget {
-	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a), ScoreExcluded: a.ScoreExcluded}
+	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, PriorityMissing: a.PriorityMissing, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a), ScoreExcluded: a.ScoreExcluded}
 	tiers := defaultPriorityTiers()
 	if len(tiersArg) > 0 {
 		tiers = tiersArg[0]
@@ -207,6 +210,29 @@ func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget
 		t.MinPriority, t.PriorityStep = tiers.Ordinary.Min, tiers.Ordinary.Step
 	}
 	return t
+}
+
+func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePolicy) {
+	if t.ID != strconv.FormatInt(a.ID, 10) || schedulerIdentity(a) != t.Identity {
+		t.DetailPending, t.DetailChecked = false, true
+		return
+	}
+	if t.PriorityMissing && !a.PriorityMissing {
+		t.Priority, t.PriorityMissing = a.Priority, false
+	}
+	if t.Load == nil && a.LoadFactor != nil {
+		t.Load = a.LoadFactor
+	}
+	if t.BaseLoad == nil {
+		if p.UseConcurrencyBase {
+			if a.CanReadLoad && a.Concurrency != nil && *a.Concurrency > 0 {
+				t.BaseLoad = a.Concurrency
+			}
+		} else {
+			t.BaseLoad = schedulerLoad(a)
+		}
+	}
+	t.DetailPending, t.DetailChecked = false, true
 }
 
 // 只迁移旧版档位，保留原有写入快照和负载基准，供后续核对人工调整。

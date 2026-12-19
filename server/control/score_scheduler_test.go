@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -411,6 +412,38 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	changedGroup := expand([]scheduleTarget{anchor})
 	if len(changedGroup) != 2 || changedGroup[1].GroupIDs[0] != "8" {
 		t.Fatalf("其他分组账户也应进入周期检查 %+v", changedGroup)
+	}
+}
+
+func TestExpandSchedulerRetriesAccountDetailAfterTransientFailure(t *testing.T) {
+	priority, capacity, load := 50, 100, 80
+	listed := nativeAccount{ID: 2, Name: "待核账户", Status: "active", GroupIDs: []int64{7}, Priority: &priority, Schedulable: true}
+	full := listed
+	full.Concurrency = &capacity
+	full.LoadFactor = json.RawMessage(strconv.Itoa(load))
+	policy := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true, UseConcurrencyBase: true}
+	anchor := scheduleTarget{ID: "1", GroupIDs: []string{"1"}}
+	calls := 0
+	detail := func(string) (nativeAccount, error) {
+		calls++
+		if calls == 1 {
+			return nativeAccount{}, errors.New("temporary detail failure")
+		}
+		return full, nil
+	}
+	first := expandSchedulerTargets([]scheduleTarget{anchor}, []nativeAccount{listed}, policy, detail)
+	if len(first) != 2 || !first[1].DetailPending || first[1].BaseLoad != nil {
+		t.Fatalf("详情暂时失败时应保留待核账户并标记重试 %+v", first)
+	}
+	second := expandSchedulerTargets(first, []nativeAccount{listed}, policy, detail)
+	if calls != 2 || len(second) != 2 || second[1].DetailPending || !second[1].DetailChecked ||
+		second[1].Priority != priority || loadValue(second[1].Load) != load || loadValue(second[1].BaseLoad) != capacity {
+		t.Fatalf("详情恢复后应补齐负载基准并保留核验值 calls=%d targets=%+v", calls, second)
+	}
+	ms, price := int64(500), 0.05
+	decision := policy.decide(second[1], full.public(), []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+	if !decision.CycleEligible || decision.Score == nil || decision.Reason != "" {
+		t.Fatalf("详情恢复后账户应能生成调度建议 %+v", decision)
 	}
 }
 

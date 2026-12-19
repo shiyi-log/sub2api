@@ -133,17 +133,21 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 		rows := samples[id]
 		a := account.public()
 		a.ScoreExcluded = excluded[id]
+		detailPending, detailChecked := false, false
 		// 部分受限管理接口的列表将显式负载返回为 null，先用详情核实再确定基准。
 		if p.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
 			detail, err := adminRead[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath+"/"+id)
 			if err != nil || detail.ID != account.ID {
 				a.CanReadLoad = false
+				detailPending = true
 			} else {
 				a = detail.public()
+				detailChecked = true
 			}
 		}
 		a.ScoreExcluded = excluded[id]
 		target := p.newTarget(a)
+		target.DetailPending, target.DetailChecked = detailPending, detailChecked
 		state.Targets = append(state.Targets, target)
 		state.Decisions = append(state.Decisions, p.decide(target, a, rows, page.ReadAt))
 	}
@@ -175,10 +179,10 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 	if !*input.Enabled {
 		s.scoreProbeDispatchClosing.Store(true)
 	}
-	s.scoreProbeDispatchMu.Lock()
-	defer s.scoreProbeDispatchMu.Unlock()
 	var saved scheduleState
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
+		s.scoreProbeDispatchMu.Lock()
+		defer s.scoreProbeDispatchMu.Unlock()
 		rec, state, err := s.scoreState(ctx)
 		if err != nil {
 			return err
@@ -256,6 +260,7 @@ func (s *Server) schedulerSwitch(w http.ResponseWriter, r *http.Request) {
 		}
 		if err == nil {
 			saved = state
+			s.scoreProbeDispatchClosing.Store(!state.Enabled)
 		}
 		return err
 	})
@@ -449,9 +454,12 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 				if err != nil {
 					state.Status, stop = asIssue(err).Message, true
 				} else if state.SiteStamp != siteSignature(panel.site) || state.SiteID != panel.site.ID {
+					s.scoreProbeDispatchClosing.Store(true)
+					s.scoreProbeDispatchMu.Lock()
 					state.Status, stop = "站点已变化，联动已关闭", true
 					state.Enabled = false
 					state.Revision = randomID(12)
+					s.scoreProbeDispatchMu.Unlock()
 				} else {
 					target := &state.Targets[i]
 					attempt, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -470,6 +478,9 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			}
 			rec.Data = jsonData(state)
 			_, err = s.store.Update(ctx, rec)
+			if err == nil && !state.Enabled {
+				s.scoreProbeDispatchClosing.Store(true)
+			}
 			return err
 		})
 		if err != nil || stop {
@@ -490,9 +501,27 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 		byID[strconv.FormatInt(account.ID, 10)] = account
 	}
 	for i := range targets {
-		if account, ok := byID[targets[i].ID]; ok {
-			targets[i].upgradePriority(account.public(), tiers)
+		account, ok := byID[targets[i].ID]
+		if !ok {
+			continue
 		}
+		listed := account.public()
+		targets[i].upgradePriority(listed, tiers)
+		if targets[i].NeedsReview || schedulerIdentity(listed) != targets[i].Identity ||
+			(!targets[i].DetailPending && (targets[i].DetailChecked || !policy.needsAccountDetail(listed))) ||
+			listed.Status != "active" || !listed.Schedulable || detail == nil {
+			continue
+		}
+		full, err := detail(targets[i].ID)
+		if err != nil {
+			targets[i].DetailPending = true
+			continue
+		}
+		if full.ID != account.ID {
+			targets[i].DetailPending = true
+			continue
+		}
+		targets[i].applyVerifiedAccountDetail(full.public(), policy)
 	}
 	for _, target := range targets {
 		seen[target.ID] = true
@@ -504,18 +533,24 @@ func expandSchedulerTargets(targets []scheduleTarget, accounts []nativeAccount, 
 		}
 		// 调度联动按账户维度生效，目录中的全部账户都进入评分与轮转检查。
 		a := account.public()
-		if policy.needsAccountDetail(a) {
-			full, err := detail(id)
-			if err != nil {
+		detailPending, detailChecked := false, false
+		if policy.needsAccountDetail(a) && a.Status == "active" && a.Schedulable {
+			if detail == nil {
 				a.CanReadLoad = false
-			} else if full.ID != account.ID {
-				a.CanReadLoad = false
+				detailPending = true
 			} else {
-				current := full.public()
-				a = current
+				full, err := detail(id)
+				if err != nil || full.ID != account.ID {
+					a.CanReadLoad = false
+					detailPending = true
+				} else {
+					a = full.public()
+					detailChecked = true
+				}
 			}
 		}
 		target := policy.newTarget(a)
+		target.DetailPending, target.DetailChecked = detailPending, detailChecked
 		targets = append(targets, target)
 		seen[id] = true
 	}
