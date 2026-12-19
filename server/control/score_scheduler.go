@@ -114,13 +114,17 @@ func (s *Server) schedulerPreview(w http.ResponseWriter, r *http.Request) {
 	probeModels := map[string]string{}
 	if p.Model == scoreAllModels {
 		var modelErr error
-		probeModels, modelErr = s.scoreProbeModels(ctx, panel.site.ID)
+		modelCtx, modelCancel := context.WithTimeout(ctx, 5*time.Second)
+		probeModels, modelErr = s.scoreProbeModels(modelCtx, panel.site.ID)
+		modelCancel()
 		if modelErr != nil {
 			slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
 			probeModels = map[string]string{}
 		}
 	}
-	accounts, err := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
+	directoryCtx, directoryCancel := context.WithTimeout(ctx, 10*time.Second)
+	accounts, err := adminPage[nativeAccount](directoryCtx, panel.client, panel.auth, subAccountsPath, nil, "page")
+	directoryCancel()
 	if err != nil {
 		problem(w, err)
 		return
@@ -326,7 +330,9 @@ func scoreWakeDelay(now, next time.Time) time.Duration {
 func (s *Server) closeChangedScoreSite(ctx context.Context, initial scheduleState) error {
 	releaseClosing := s.beginScoreProbeClosing()
 	defer releaseClosing()
-	err := s.store.WithLock(ctx, schedulerKind, func() error {
+	closeCtx, closeCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer closeCancel()
+	err := s.store.WithLock(closeCtx, schedulerKind, func() error {
 		s.scoreProbeDispatchMu.Lock()
 		defer s.scoreProbeDispatchMu.Unlock()
 		rec, state, err := s.scoreState(ctx)
@@ -438,20 +444,26 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	if readErr == nil && page.Truncated {
 		readErr = issue(409, "incomplete_scores", "样本未读全，暂停本轮调度")
 	}
-	if initial.Policy.Model == scoreAllModels {
-		assignScoreTargetModels(initial.Policy, page, initial.Targets, nil)
-	}
-	samples := initial.Policy.samplesForTargets(page, initial.Targets)
 	selectedModels := make(map[string]string, len(initial.Targets))
 	probeModelsCurrent := map[string]string{}
 	for _, target := range initial.Targets {
 		selectedModels[target.ID] = target.Model
 	}
+	if initial.Policy.Model == scoreAllModels {
+		refreshScoreTargetModelsAfterRead(readErr, initial.Policy, page, initial.Targets, selectedModels)
+		clear(selectedModels)
+		for _, target := range initial.Targets {
+			selectedModels[target.ID] = target.Model
+		}
+	}
+	samples := initial.Policy.samplesForTargets(page, initial.Targets)
 	var directoryErr error
 	directoryFailure := ""
 	directoryCanUseSavedTargets := true
 	if readErr == nil {
-		panel, panelErr := s.localPanel(ctx)
+		panelCtx, panelCancel := context.WithTimeout(ctx, 5*time.Second)
+		panel, panelErr := s.localPanel(panelCtx)
+		panelCancel()
 		if panelErr != nil {
 			directoryErr, directoryFailure = panelErr, "读取账户目录所需的站点配置失败，本轮未完成"
 		} else if initial.SiteID != panel.site.ID || initial.SiteStamp != siteSignature(panel.site) {
@@ -461,19 +473,27 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			}
 			return started.Add(interval)
 		} else {
+			var modelErr error
 			if initial.Policy.Model == scoreAllModels {
-				var modelErr error
-				probeModelsCurrent, modelErr = s.scoreProbeModels(ctx, panel.site.ID)
+				modelCtx, modelCancel := context.WithTimeout(ctx, 5*time.Second)
+				probeModelsCurrent, modelErr = s.scoreProbeModels(modelCtx, panel.site.ID)
+				modelCancel()
 				if modelErr != nil {
 					slog.Warn("无法读取评分补测模型", "code", asIssue(modelErr).Code)
 				}
-				assignScoreTargetModels(initial.Policy, page, initial.Targets, probeModelsCurrent)
+				modelFallback := probeModelsCurrent
+				if modelErr != nil {
+					modelFallback = selectedModels
+				}
+				assignScoreTargetModels(initial.Policy, page, initial.Targets, modelFallback)
 				for _, target := range initial.Targets {
 					selectedModels[target.ID] = target.Model
 				}
 				samples = initial.Policy.samplesForTargets(page, initial.Targets)
 			}
-			accounts, accountsErr := adminPage[nativeAccount](ctx, panel.client, panel.auth, subAccountsPath, nil, "page")
+			directoryCtx, directoryCancel := context.WithTimeout(ctx, 10*time.Second)
+			accounts, accountsErr := adminPage[nativeAccount](directoryCtx, panel.client, panel.auth, subAccountsPath, nil, "page")
+			directoryCancel()
 			if accountsErr != nil {
 				directoryErr, directoryFailure = accountsErr, "读取完整账户目录失败，本轮未完成"
 			} else {
@@ -484,7 +504,11 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 					return adminRead[nativeAccount](detailCtx, panel.client, panel.auth, subAccountsPath+"/"+id)
 				})
 				if initial.Policy.Model == scoreAllModels {
-					assignScoreTargetModels(initial.Policy, page, initial.Targets, probeModelsCurrent)
+					modelFallback := probeModelsCurrent
+					if modelErr != nil {
+						modelFallback = selectedModels
+					}
+					assignScoreTargetModels(initial.Policy, page, initial.Targets, modelFallback)
 					clear(selectedModels)
 					for _, target := range initial.Targets {
 						selectedModels[target.ID] = target.Model
@@ -557,7 +581,9 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			case !state.Policy.valid() || i < 0 || i >= len(state.Targets):
 				state.Status, stop = "调度策略无效，请关闭后重新预览", true
 			default:
-				panel, err := s.localPanel(ctx)
+				panelCtx, panelCancel := context.WithTimeout(ctx, 5*time.Second)
+				panel, err := s.localPanel(panelCtx)
+				panelCancel()
 				if err != nil {
 					state.Status, stop = asIssue(err).Message, true
 				} else if state.SiteStamp != siteSignature(panel.site) || state.SiteID != panel.site.ID {
@@ -738,7 +764,9 @@ func schedulerProbeModels(bindings []bindingDTO, keys []GatewayKey, routes []Rec
 
 // 对无匹配账单的目标持续检查专用补测路由，同时保留低分渠道的主动补测行为。
 func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p scorePolicy, targets []scheduleTarget, samples map[string][]scoreSample, revision string) error {
-	excluded, err := s.scoreExclusions(ctx, panel.site.ID)
+	exclusionCtx, exclusionCancel := context.WithTimeout(ctx, 5*time.Second)
+	excluded, err := s.scoreExclusions(exclusionCtx, panel.site.ID)
+	exclusionCancel()
 	if err != nil {
 		return err
 	}
@@ -768,13 +796,17 @@ func (s *Server) triggerUnscoredProbes(ctx context.Context, panel localPanel, p 
 	if len(unscored) == 0 {
 		return nil
 	}
-	routes, err := s.store.List(ctx, probeRouteKind, panel.site.ID)
+	routeCtx, routeCancel := context.WithTimeout(ctx, 5*time.Second)
+	routes, err := s.store.List(routeCtx, probeRouteKind, panel.site.ID)
+	routeCancel()
 	if err != nil {
 		return err
 	}
 	var catalog probeCatalog
 	if p.Model == scoreAllModels {
-		catalog, err = s.probeCatalog(ctx)
+		catalogCtx, catalogCancel := context.WithTimeout(ctx, 5*time.Second)
+		catalog, err = s.probeCatalog(catalogCtx)
+		catalogCancel()
 		if err != nil {
 			return err
 		}

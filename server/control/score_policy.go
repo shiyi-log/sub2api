@@ -428,6 +428,12 @@ func assignScoreTargetModels(policy scorePolicy, page recentScorePage, targets [
 	}
 }
 
+func refreshScoreTargetModelsAfterRead(readErr error, policy scorePolicy, page recentScorePage, targets []scheduleTarget, fallback map[string]string) {
+	if readErr == nil {
+		assignScoreTargetModels(policy, page, targets, fallback)
+	}
+}
+
 func (p scorePolicy) samplesForModel(page recentScorePage, model string) map[string][]scoreSample {
 	groups := map[string][]scoreSample{}
 	for _, r := range page.Items {

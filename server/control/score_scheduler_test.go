@@ -175,6 +175,17 @@ func TestScoreAllModelsRefreshesSavedModelFromBillsWhenDirectoryFails(t *testing
 	}
 }
 
+func TestScoreAllModelsPreservesSavedModelWhenBillReadFails(t *testing.T) {
+	targets := []scheduleTarget{{ID: "7", Model: "saved-plan-model"}}
+	page := recentScorePage{}
+	fallback := map[string]string{"7": targets[0].Model}
+	readErr := errors.New("暂时无法读取账单")
+	refreshScoreTargetModelsAfterRead(readErr, scorePolicy{Model: scoreAllModels}, page, targets, fallback)
+	if targets[0].Model != "saved-plan-model" {
+		t.Fatalf("账单读取失败不得清空已保存的评分模型，得到 %+v", targets)
+	}
+}
+
 func TestScoreDecisionWaitsForPendingAccountDetail(t *testing.T) {
 	now := time.Now().UTC()
 	latency, price, load := int64(500), 0.05, 100
