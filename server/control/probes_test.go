@@ -32,3 +32,22 @@ func TestProbeScheduleEligibility(t *testing.T) {
 		t.Fatal("切换分组未撤销测速配置")
 	}
 }
+
+func TestProbeRouteCooling(t *testing.T) {
+	now := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	old := now.Add(-3 * time.Hour)
+	if cooling, resumed := probeCoolingDecision(false, nil, &old, now); !cooling || resumed {
+		t.Fatalf("三小时无主动调用应进入冷却，cooling=%v resumed=%v", cooling, resumed)
+	}
+	coolingAt := now.Add(-time.Minute)
+	recent := now.Add(-time.Second)
+	if cooling, resumed := probeCoolingDecision(true, &coolingAt, &recent, now); cooling || !resumed {
+		t.Fatalf("冷却期间出现主动调用应恢复，cooling=%v resumed=%v", cooling, resumed)
+	}
+	if cooling, resumed := probeCoolingDecision(true, &coolingAt, &old, now); !cooling || resumed {
+		t.Fatalf("没有新的主动调用不得恢复，cooling=%v resumed=%v", cooling, resumed)
+	}
+	if cooling, resumed := probeCoolingDecision(false, nil, &recent, now); cooling || resumed {
+		t.Fatalf("近期主动调用不应进入冷却，cooling=%v resumed=%v", cooling, resumed)
+	}
+}

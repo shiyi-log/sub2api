@@ -179,6 +179,25 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 	}
 }
 
+func (s *Server) syncProbeCooling(ctx context.Context, row *Record, key *GatewayKey, account probeAccount, now time.Time) (bool, error) {
+	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, now)
+	if nextCooling == key.ProbeCooling && !resumed {
+		return nextCooling, nil
+	}
+	if nextCooling {
+		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus, key.IdleNextAt = true, &now, "cooldown", nil
+	} else {
+		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus = false, nil, "waiting"
+		key.IdleNextAt = idleDueAt(*key, row.CreatedAt)
+	}
+	row.Data, row.Secret = jsonData(*key), nil
+	updated, err := s.store.Update(ctx, *row)
+	if err == nil {
+		*row = updated
+	}
+	return nextCooling, err
+}
+
 func probeDue(key GatewayKey, now time.Time) bool {
 	if key.ProbeSchedule == nil || !activeGatewayKey(key, now) {
 		return false
@@ -267,6 +286,13 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	}
 	if account.paused(now) {
 		return postpone("paused", retry)
+	}
+	cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
+	if err != nil {
+		return false, err
+	}
+	if cooled {
+		return false, nil
 	}
 	if urgent == nil && config.IdleOnly && account.LastUsedAt != nil {
 		due := account.LastUsedAt.Add(time.Duration(config.IntervalMinutes) * time.Minute)
