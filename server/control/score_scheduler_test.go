@@ -60,6 +60,25 @@ func TestScoreProbeClosingIntentsAreIndependent(t *testing.T) {
 	}
 }
 
+func TestScoreProbeDispatchLockRespectsCancellation(t *testing.T) {
+	s := New(nil, nil, nil)
+	s.scoreProbeDispatchMu.Lock()
+	ctx, cancel := context.WithCancel(context.Background())
+	locked := make(chan bool, 1)
+	go func() { locked <- s.lockScoreProbeDispatch(ctx) }()
+	cancel()
+	select {
+	case acquired := <-locked:
+		if acquired {
+			s.scoreProbeDispatchMu.Unlock()
+			t.Fatal("取消后仍获取了派发锁")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("取消的派发锁等待未及时返回")
+	}
+	s.scoreProbeDispatchMu.Unlock()
+}
+
 func TestNonStreamingScoreTiming(t *testing.T) {
 	ms, price, stream := int64(500), 0.4, false
 	bill := remote.BillingItem{DurationMS: &ms, UpstreamRatio: &price, Stream: &stream}

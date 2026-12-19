@@ -333,9 +333,11 @@ func (s *Server) closeChangedScoreSite(ctx context.Context, initial scheduleStat
 	closeCtx, closeCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer closeCancel()
 	err := s.store.WithLock(closeCtx, schedulerKind, func() error {
-		s.scoreProbeDispatchMu.Lock()
+		if !s.lockScoreProbeDispatch(closeCtx) {
+			return closeCtx.Err()
+		}
 		defer s.scoreProbeDispatchMu.Unlock()
-		rec, state, err := s.scoreState(ctx)
+		rec, state, err := s.scoreState(closeCtx)
 		if err != nil {
 			return err
 		}
@@ -346,12 +348,34 @@ func (s *Server) closeChangedScoreSite(ctx context.Context, initial scheduleStat
 		state.Revision = randomID(12)
 		state.Status = "站点已变化，联动已关闭"
 		rec.Data = jsonData(state)
-		if _, err = s.store.Update(ctx, rec); err != nil {
+		if _, err = s.store.Update(closeCtx, rec); err != nil {
 			return err
 		}
 		return nil
 	})
 	return err
+}
+
+func (s *Server) lockScoreProbeDispatch(ctx context.Context) bool {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if ctx.Err() != nil {
+			return false
+		}
+		if s.scoreProbeDispatchMu.TryLock() {
+			if ctx.Err() != nil {
+				s.scoreProbeDispatchMu.Unlock()
+				return false
+			}
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
 }
 
 // 关闭联动时等待已经开始发送的补测请求写出请求体，避免关闭成功后仍启动新请求。
