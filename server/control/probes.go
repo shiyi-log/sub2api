@@ -77,7 +77,7 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(409, "probe_pending", "本次补测尚待核对，请先查看本地账单"))
 		return
 	}
-	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
+	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus, key.ProbeCooling, key.ProbeCoolingAt = nil, nil, "", false, nil
 	if *input.Enabled {
 		input.Model = strings.TrimSpace(input.Model)
 		if !protocolAllowed(input.Protocol) {

@@ -324,6 +324,7 @@ func (key *GatewayKey) resetGatewayChecks() {
 	key.DirectoryStatus, key.Model, key.Protocol = "", "", ""
 	key.ProbedAt, key.ProbeLatencyMS, key.ProbeSchedule, key.ProbeStartedAt = nil, nil, nil, nil
 	key.ProbeStatus, key.ProbedModel, key.ProbedProtocol, key.ProbeSource = "", "", "", ""
+	key.ProbeCooling, key.ProbeCoolingAt = false, nil
 }
 
 func putRemoteKey(key *GatewayKey, item remote.Key) {
