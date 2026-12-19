@@ -69,6 +69,7 @@ func (p scorePolicy) valid() bool {
 
 type scheduleTarget struct {
 	NeedsReview   bool       `json:"needs_review,omitempty"`
+	ScoreExcluded bool       `json:"score_excluded,omitempty"`
 	ID            string     `json:"id"`
 	GroupIDs      []string   `json:"group_ids,omitempty"`
 	Priority      int        `json:"priority"`
@@ -86,7 +87,7 @@ type scheduleDecision struct {
 	ID              string     `json:"id"`
 	Samples         int        `json:"samples"`
 	Score           *int       `json:"score,omitempty"`
-	ProbeRoute      bool       `json:"probe_route,omitempty"`
+	CycleEligible   bool       `json:"cycle_eligible,omitempty"`
 	Before          int        `json:"before"`
 	Priority        int        `json:"priority"`
 	Load            *int       `json:"load,omitempty"`
@@ -190,7 +191,7 @@ func (p scorePolicy) newTarget(a managedAccount) scheduleTarget {
 }
 
 func schedulerTarget(a managedAccount, tiersArg ...priorityTiers) scheduleTarget {
-	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a)}
+	t := scheduleTarget{ID: strconv.FormatInt(a.ID, 10), GroupIDs: slices.Clone(a.GroupIDs), Identity: schedulerIdentity(a), Priority: a.Priority, MinPriority: 1000, PriorityStep: 500, Load: a.LoadFactor, BaseLoad: schedulerLoad(a), ScoreExcluded: a.ScoreExcluded}
 	tiers := defaultPriorityTiers()
 	if len(tiersArg) > 0 {
 		tiers = tiersArg[0]
@@ -261,6 +262,8 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 		d.Reason = "写入待核对，请关闭后重新预览"
 	case a.ID <= 0 || schedulerIdentity(a) != target.Identity:
 		d.Reason = "账户或分组已变化"
+	case target.ScoreExcluded || a.ScoreExcluded:
+		d.Reason = scoreExcluded
 	case target.PriorityStep == 0 || target.FixedPriority != nil:
 		d.Reason = "优先级规则已变化，请重新预览"
 	case a.Status != "active" || !a.Schedulable:
@@ -288,6 +291,7 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 			d.Reason = "无需调整"
 		}
 	}
+	d.CycleEligible = d.Reason != "账户或分组已变化" && !target.NeedsReview && d.Reason != "写入待核对，请关闭后重新预览"
 	return d
 }
 

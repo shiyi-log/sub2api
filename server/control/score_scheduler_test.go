@@ -134,7 +134,7 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 		{ID: "7", GroupIDs: []string{"2"}, Priority: 0, MinPriority: 1000, FixedPriority: &overnightPriority, Load: &load, BaseLoad: &load, Identity: schedulerIdentity(accounts[0].public())},
 		{ID: "8", GroupIDs: []string{"2"}, Priority: 50, MinPriority: 1000, Load: &load, BaseLoad: &load, Identity: schedulerIdentityForProfile(accounts[1].public(), "ordinary")},
 	}
-	got := expandSchedulerTargets(targets, accounts, nil, scorePolicy{}, nil)
+	got := expandSchedulerTargets(targets, accounts, scorePolicy{}, nil)
 	if len(got) != 2 || got[0].MinPriority != 0 || got[0].PriorityStep != 25 || got[0].FixedPriority != nil ||
 		got[1].MinPriority != 11000 || got[1].PriorityStep != 25 || got[1].Priority != selfPriority ||
 		got[1].Identity != schedulerIdentity(accounts[1].public()) {
@@ -142,11 +142,11 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 	}
 }
 
-func TestExpandSchedulerTargetsIncludesRoutedAccountWithoutRecentBill(t *testing.T) {
+func TestExpandSchedulerTargetsIncludesAccountFromAnotherGroup(t *testing.T) {
 	priority := 50
 	account := nativeAccount{ID: 8, Name: "无账单渠道", Status: "active", GroupIDs: []int64{9}, Priority: &priority, LoadFactor: json.RawMessage("100"), Schedulable: true}
 	targets := []scheduleTarget{{ID: "7", GroupIDs: []string{"2"}}}
-	got := expandSchedulerTargets(targets, []nativeAccount{account}, nil, scorePolicy{}, nil, map[string]bool{"8": true})
+	got := expandSchedulerTargets(targets, []nativeAccount{account}, scorePolicy{}, nil)
 	if len(got) != 2 || got[1].ID != "8" || got[1].GroupIDs[0] != "9" {
 		t.Fatalf("已有补测路由的无账单账户未加入调度目标 %+v", got)
 	}
@@ -172,7 +172,7 @@ func TestPriorityUpgradePreservesManualChangesAndIdentity(t *testing.T) {
 			}
 			renamed := account
 			renamed.Name = "自用"
-			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, nil, scorePolicy{}, nil)[0]
+			got := expandSchedulerTargets([]scheduleTarget{current}, []nativeAccount{renamed}, scorePolicy{}, nil)[0]
 			got.upgradePriority(renamed.public())
 			if d := p.decide(got, renamed.public(), nil, time.Now()); d.Reason != "账户或分组已变化" || got.Identity != original.Identity {
 				t.Fatalf("身份迁移不应接受后续跨区间改名 %+v", got)
@@ -227,6 +227,9 @@ func TestScoreDecision(t *testing.T) {
 	}
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 1000, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
+	if decision := p.decide(target, a, nil, now); !decision.CycleEligible || decision.Score != nil {
+		t.Fatalf("无账单账户应进入周期检查并保留待评分状态 %+v", decision)
+	}
 	d := p.decide(target, a, rows, now)
 	if d.Samples != 20 || *d.Score != 68 || d.Priority != 4000 || *d.NextLoad != 118 || d.Reason != "" {
 		t.Fatal(d)
@@ -268,6 +271,26 @@ func TestScoreDecision(t *testing.T) {
 	a.GroupIDs = []string{"2"}
 	if p.decide(target, a, rows, now).Reason == "" {
 		t.Fatal("分组变化后仍参与")
+	}
+}
+
+func TestScoreDecisionCycleIncludesPausedExcludedAndInvalidAccounts(t *testing.T) {
+	load := 100
+	policy := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	for _, account := range []managedAccount{
+		{ID: 8, Status: "active", Schedulable: true, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 9, Status: "active", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 10, Status: "error", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 11, Status: "active", Schedulable: true, Priority: 50, LoadFactor: &load, CanReadLoad: true, ScoreExcluded: true},
+	} {
+		target := schedulerTarget(account)
+		decision := policy.decide(target, account, nil, time.Now())
+		if !decision.CycleEligible {
+			t.Fatalf("账户 %d 未进入周期检查 %+v", account.ID, decision)
+		}
+		if account.ScoreExcluded && decision.Reason != scoreExcluded {
+			t.Fatalf("排除状态未反映在预览 %+v", decision)
+		}
 	}
 }
 
@@ -352,7 +375,7 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 		return detail, nil
 	}
 	expand := func(targets []scheduleTarget) []scheduleTarget {
-		return expandSchedulerTargets(targets, []nativeAccount{item}, nil, p, fetch)
+		return expandSchedulerTargets(targets, []nativeAccount{item}, p, fetch)
 	}
 	got := expand(expand([]scheduleTarget{anchor}))
 	if calls != 1 || len(got) != 2 || loadValue(got[1].Load) != 670 || loadValue(got[1].BaseLoad) != 1000 {
@@ -375,13 +398,18 @@ func TestExpandSchedulerConcurrencyBase(t *testing.T) {
 	if !p.needsAccountDetail(detail.public()) {
 		t.Fatal("列表返回显式负载却缺少并发上限时，需先核对详情")
 	}
-	if len(expand([]scheduleTarget{anchor})) != 1 {
-		t.Fatal("并发不可核实时不应加入")
+	unverifiable := expand([]scheduleTarget{anchor})
+	if len(unverifiable) != 2 || loadValue(unverifiable[1].BaseLoad) != 0 {
+		t.Fatalf("并发基准不可核实时仍应纳入周期检查且不能猜测基准 %+v", unverifiable)
+	}
+	if decision := p.decide(unverifiable[1], detail.public(), nil, time.Now()); !decision.CycleEligible || decision.Reason != "缺少负载因子基准，请关闭后重新预览" {
+		t.Fatalf("缺少基准的账户应进入检查但不写入 %+v", decision)
 	}
 	detail.Concurrency = &capacity
 	detail.GroupIDs = []int64{8}
-	if len(expand([]scheduleTarget{anchor})) != 1 {
-		t.Fatal("详情分组变化时不应加入")
+	changedGroup := expand([]scheduleTarget{anchor})
+	if len(changedGroup) != 2 || changedGroup[1].GroupIDs[0] != "8" {
+		t.Fatalf("其他分组账户也应进入周期检查 %+v", changedGroup)
 	}
 }
 
@@ -589,8 +617,9 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	var blocked adminPreviewData
 	call("POST", "/preview", p, 200, &blocked)
 	var blockedState scheduleState
-	if json.Unmarshal(blocked.After, &blockedState) != nil || len(blockedState.Targets) != 0 {
-		t.Fatal("预览包含排除账户")
+	if json.Unmarshal(blocked.After, &blockedState) != nil || len(blockedState.Targets) != 1 ||
+		!blockedState.Targets[0].ScoreExcluded || !blockedState.Decisions[0].CycleEligible || blockedState.Decisions[0].Reason != scoreExcluded {
+		t.Fatalf("排除账户应继续显示并进入周期检查 %+v", blockedState)
 	}
 	denied := s.applyScoreTarget(ctx, panelForExclusion, p, &scheduleTarget{ID: "7"}, nil, time.Now())
 	if denied.Reason != "已排除自动调度" || writes.Load() != 0 {

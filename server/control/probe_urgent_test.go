@@ -277,7 +277,7 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 
 	advance := func() {
 		t.Helper()
-		if _, err := db.Exec(`UPDATE manager_records SET data=jsonb_set(data,'{probe_started_at}',to_jsonb(now()-interval '61 minutes')) WHERE id=$1`, keyID); err != nil {
+		if _, err := db.Exec(`UPDATE manager_records SET data=jsonb_set(data,'{probe_started_at}',to_jsonb(now()-interval '2 hours 1 minute')) WHERE id=$1`, keyID); err != nil {
 			t.Fatal(err)
 		}
 	}

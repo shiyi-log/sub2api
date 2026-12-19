@@ -13,7 +13,7 @@ type PriorityTier = { min: number; step: number };
 type PriorityTiers = { overnight: PriorityTier; long_term: PriorityTier; ordinary: PriorityTier; self: PriorityTier };
 type Policy = { model: string; metric: Metric; target: number; price: number; speed: number; adjust_load: boolean; interval_seconds: number; priority_tiers: PriorityTiers; use_concurrency_base?: boolean };
 type Decision = {
-  id: string; samples: number; score?: number; probe_route?: boolean; before: number; priority: number;
+  id: string; samples: number; score?: number; cycle_eligible?: boolean; before: number; priority: number;
   load?: number | null; next_load?: number | null; reason: string; probe_valid_until?: string;
 };
 type Target = {
@@ -58,13 +58,9 @@ const options = computed(() => {
   const plan = preview.value?.after;
   const bases = new Map(plan?.targets?.map(t => [t.id, t.base_load]));
   return (plan?.decisions ?? []).map(item => {
-    const scored = item.samples >= minimumSamples && item.score != null && (!item.reason || item.reason === '无需调整');
-    const probeOnly = item.samples === 0 && item.probe_route === true && item.reason === '最近一小时没有匹配账单';
-    const eligible = scored || probeOnly;
-    const hasLoad = (item.next_load ?? bases.get(item.id) ?? 0) > 0;
+    const cycleEligible = item.cycle_eligible === true;
     return {
-      ...item, selectable: eligible && hasLoad, loadText: loadChange(item, bases.get(item.id)),
-      reason: eligible && !hasLoad ? '缺少目标负载因子，请重新预览' : item.reason,
+      ...item, selectable: cycleEligible, loadText: loadChange(item, bases.get(item.id)),
     };
   });
 });
@@ -117,6 +113,7 @@ function showPreview() {
     if (!plan.after.policy.adjust_load) throw new Error('预览未包含负载因子，请更新管理服务后重试。');
     if (!!plan.after.policy.use_concurrency_base !== draft.use_concurrency_base) throw new Error('预览中的负载基准与所选设置不符，请刷新后重试。');
     preview.value = plan;
+    selected.value = (plan.after.decisions ?? []).filter(item => item.cycle_eligible).map(item => item.id);
   });
 }
 function save(enable: boolean) {
@@ -205,7 +202,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
   <PanelDialog v-if="preview" title="预览上游调度联动" wide :busy="busy" @close="close">
     <div class="form-stack">
       <p>{{ describe(preview.after.policy) }}</p>
-      <p class="hint">确认后每 {{ displayInterval(preview.after.policy.interval_seconds) }} 秒重新评分，同时调整所选本机账户的优先级和负载因子。两项设置对账户的所有模型和分组生效。</p>
+      <p class="hint">确认后每 {{ displayInterval(preview.after.policy.interval_seconds) }} 秒重新评分并逐个检查本周期纳入的账户。具备有效样本和负载基准的账户会同时调整优先级和负载因子，两项设置对账户的所有模型和分组生效。标记为「已排除自动调度」的账户只进入检查，不自动写入或补测。</p>
       <details class="hint">
         <summary>优先级区间由 API 请求中的 priority_tiers 配置。数值越小越优先。查看当前配置</summary>
         <ul class="bands"><li>过夜车 {{ preview.after.policy.priority_tiers.overnight.min }} 起，每档 {{ preview.after.policy.priority_tiers.overnight.step }}</li><li>长效车 {{ preview.after.policy.priority_tiers.long_term.min }} 起，每档 {{ preview.after.policy.priority_tiers.long_term.step }}</li><li>普通 {{ preview.after.policy.priority_tiers.ordinary.min }} 起，每档 {{ preview.after.policy.priority_tiers.ordinary.step }}</li><li>自用 {{ preview.after.policy.priority_tiers.self.min }} 起，每档 {{ preview.after.policy.priority_tiers.self.step }}</li></ul>
@@ -214,9 +211,9 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <p class="hint">负载因子 = 开启时的基准值 ×（50 + 实际综合分）%，四舍五入后取 1 至 10000。{{ preview.after.policy.use_concurrency_base ? '使用已核对的并发上限作为基准，当前负载因子用于核对人工调整。' : '优先使用已设置的负载因子，缺失时使用已核对的并发数。' }}调度不改变并发上限。</p>
       <div v-if="options.length" class="table-scroll">
         <table class="data-table">
-          <thead><tr><th>参与账户</th><th>有效样本</th><th>综合分</th><th>优先级</th><th>负载因子</th><th>状态</th></tr></thead>
+          <thead><tr><th>账户</th><th>本周期</th><th>有效样本</th><th>综合分</th><th>优先级</th><th>负载因子</th><th>状态</th></tr></thead>
           <tbody><tr v-for="item in options" :key="item.id">
-            <td><label class="checkrow"><input v-model="selected" :value="item.id" type="checkbox" :disabled="busy || !item.selectable" />{{ names.get(item.id) || '账户 #' + item.id }}</label></td>
+            <td>{{ names.get(item.id) || '账户 #' + item.id }}</td><td>{{ item.selectable ? '纳入' : '需重新预览' }}</td>
             <td>{{ item.samples }}
               <span v-if="item.probe_valid_until" class="subtext">沿用补测，有效至 {{ localTime(item.probe_valid_until) }}</span>
             </td>
@@ -231,7 +228,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <p class="hint">预览有效至 {{ localTime(preview.expires_at) }}。关闭联动不会恢复历史调度值。</p>
       <div class="form-actions">
         <Button variant="outline" :disabled="busy" @click="close">取消</Button>
-        <Button :disabled="busy || !selected.length || selected.length > 50" @click="save(true)">确认开启（{{ selected.length }}/50）</Button>
+        <Button :disabled="busy || !selected.length" @click="save(true)">确认开启（{{ selected.length }} 个账户）</Button>
       </div>
     </div>
   </PanelDialog>
