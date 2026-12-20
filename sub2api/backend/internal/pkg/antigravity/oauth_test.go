@@ -165,7 +165,7 @@ func TestGetClientSecret_环境变量未设置(t *testing.T) {
 
 func TestGetClientSecret_环境变量含空格(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "   "
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	_, err := getClientSecret()
@@ -176,7 +176,7 @@ func TestGetClientSecret_环境变量含空格(t *testing.T) {
 
 func TestGetClientSecret_环境变量有前后空格(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "  valid-secret  "
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	secret, err := getClientSecret()
@@ -786,12 +786,12 @@ func TestConstants_值正确(t *testing.T) {
 	if ClientID != "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com" {
 		t.Errorf("ClientID 不匹配: got %s", ClientID)
 	}
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	secret, err := getClientSecret()
 	if err != nil {
 		t.Fatalf("getClientSecret 应返回默认值，但报错: %v", err)
 	}
-	if secret != "test-client-secret" {
+	if secret != "test-secret" {
 		t.Errorf("默认 client_secret 不匹配: got %s", secret)
 	}
 	if RedirectURI != "http://localhost:8085/callback" {

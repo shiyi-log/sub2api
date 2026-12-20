@@ -142,11 +142,11 @@ func TestExpandSchedulerTargetsUpgradesNamedPriorityTiers(t *testing.T) {
 	}
 }
 
-func TestExpandSchedulerTargetsIncludesRoutedAccountWithoutRecentBill(t *testing.T) {
+func TestExpandSchedulerTargetsIncludesAccountFromAnotherGroup(t *testing.T) {
 	priority := 50
 	account := nativeAccount{ID: 8, Name: "无账单渠道", Status: "active", GroupIDs: []int64{9}, Priority: &priority, LoadFactor: json.RawMessage("100"), Schedulable: true}
 	targets := []scheduleTarget{{ID: "7", GroupIDs: []string{"2"}}}
-	got := expandSchedulerTargets(targets, []nativeAccount{account}, nil, scorePolicy{}, nil, map[string]bool{"8": true})
+	got := expandSchedulerTargets(targets, []nativeAccount{account}, nil, scorePolicy{}, nil)
 	if len(got) != 2 || got[1].ID != "8" || got[1].GroupIDs[0] != "9" {
 		t.Fatalf("已有补测路由的无账单账户未加入调度目标 %+v", got)
 	}
@@ -227,6 +227,9 @@ func TestScoreDecision(t *testing.T) {
 	}
 	a := managedAccount{ID: 7, Status: "active", Schedulable: true, Priority: 1000, LoadFactor: &load, CanReadLoad: true}
 	target := schedulerTarget(a)
+	if decision := p.decide(target, a, nil, now); !decision.CycleEligible || decision.Score != nil {
+		t.Fatalf("无账单账户应进入周期检查并保留待评分状态 %+v", decision)
+	}
 	d := p.decide(target, a, rows, now)
 	if d.Samples != 20 || *d.Score != 68 || d.Priority != 4000 || *d.NextLoad != 118 || d.Reason != "" {
 		t.Fatal(d)
@@ -268,6 +271,21 @@ func TestScoreDecision(t *testing.T) {
 	a.GroupIDs = []string{"2"}
 	if p.decide(target, a, rows, now).Reason == "" {
 		t.Fatal("分组变化后仍参与")
+	}
+}
+
+func TestScoreDecisionCycleIncludesPausedExcludedAndInvalidAccounts(t *testing.T) {
+	load := 100
+	policy := scorePolicy{Model: "m", Metric: "first_token_ms", Target: 2, Price: 0.1, Speed: 50, AdjustLoad: true}
+	for _, account := range []managedAccount{
+		{ID: 8, Status: "active", Schedulable: true, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 9, Status: "active", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+		{ID: 10, Status: "error", Schedulable: false, Priority: 50, LoadFactor: &load, CanReadLoad: true},
+	} {
+		target := schedulerTarget(account)
+		if decision := policy.decide(target, account, nil, time.Now()); !decision.CycleEligible {
+			t.Fatalf("账户 %d 未进入周期检查 %+v", account.ID, decision)
+		}
 	}
 }
 

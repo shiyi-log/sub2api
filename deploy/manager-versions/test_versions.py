@@ -89,6 +89,38 @@ class PipelineTests(unittest.TestCase):
 
 
 class ArchiveTests(unittest.TestCase):
+    def test_extracted_dashboard_directories_are_traversable_under_restricted_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / 'bundle.tar.gz'
+            entries = {
+                'release/manager': b'\x7fELF\x02\x01' + b'\x00' * 12 + b'\x3e\x00',
+                'release/dashboard/dist/index.html': b'<script src="/assets/index.js"></script>',
+                'release/dashboard/dist/assets/index.js': b'console.log("ok")',
+                'release/dashboard/dist/assets/nested/theme.css': b'.ok { color: green; }',
+            }
+            with tarfile.open(archive, 'w:gz') as tar:
+                for name, contents in entries.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(contents)
+                    info.mode = 0o600
+                    tar.addfile(info, io.BytesIO(contents))
+
+            previous_umask = os.umask(0o077)
+            try:
+                v.extract(archive, 'release', root / 'out')
+            finally:
+                os.umask(previous_umask)
+
+            dist = root / 'out/dashboard/dist'
+            directories = [dist, *(path for path in dist.rglob('*') if path.is_dir())]
+            self.assertTrue(directories)
+            for path in directories:
+                with self.subTest(path=path.relative_to(dist)):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((dist / 'index.html').stat().st_mode & 0o777, 0o644)
+            self.assertEqual((root / 'out/manager').stat().st_mode & 0o777, 0o755)
+
     def test_archives_with_external_paths_or_links_are_denied(self):
         for name, kind in (('release/../unexpected', tarfile.REGTYPE),
                            ('/release/manager', tarfile.REGTYPE),
@@ -149,6 +181,60 @@ class StateTests(unittest.TestCase):
                 backup.assert_called_once()
                 recreate.assert_not_called()
                 self.assertEqual(v.selected(config.read_bytes()), 'sub2api-manager:old')
+
+    def test_readiness_checks_dashboard_scripts_and_stylesheets(self):
+        candidate = 'sub2api-manager:test-assets'
+        digest = 'sha256:' + 'a' * 64
+        page = (b'<html><head><script type="module" src="/assets/main.js"></script>'
+                b'<link rel="modulepreload" href="/assets/chunk.js">'
+                b'<link rel="stylesheet" href="/assets/main.css"></head></html>')
+        responses = {
+            '/': (200, page, 'text/html'),
+            '/assets/main.js': (200, b'javascript', 'text/javascript'),
+            '/assets/chunk.js': (200, b'javascript', 'application/javascript'),
+            '/assets/main.css': (200, b'css', 'text/css'),
+            '/healthz': (200, b'{"status":"ok"}', 'application/json'),
+            '/api/v1/auth/session': (401, b'{"error":"unauthenticated"}', 'application/json'),
+        }
+        with (patch.object(v, 'live', return_value=(candidate, digest)),
+              patch.object(v, 'get_manager', side_effect=lambda path: responses[path]),
+              patch.object(v, 'migrate_versions', return_value=[1])):
+            v.ready(candidate, digest, [1])
+
+    def test_readiness_rejects_dashboard_asset_403(self):
+        candidate = 'sub2api-manager:test-assets'
+        digest = 'sha256:' + 'a' * 64
+        page = b'<script src="/assets/main.js"></script><link rel="stylesheet" href="/assets/main.css">'
+        responses = {
+            '/': (200, page, 'text/html'),
+            '/assets/main.js': (403, b'Forbidden', 'text/plain'),
+            '/assets/main.css': (200, b'css', 'text/css'),
+            '/healthz': (200, b'{"status":"ok"}', 'application/json'),
+            '/api/v1/auth/session': (401, b'{"error":"unauthenticated"}', 'application/json'),
+        }
+        with (patch.object(v, 'live', return_value=(candidate, digest)),
+              patch.object(v, 'get_manager', side_effect=lambda path: responses[path]),
+              patch.object(v, 'migrate_versions', return_value=[1])):
+            with self.assertRaisesRegex(v.UpdateError, '静态资源验收失败'):
+                v.ready(candidate, digest, [1])
+
+    def test_dashboard_asset_must_be_nonempty_and_have_expected_content_type(self):
+        page = b'<script src="/assets/main.js"></script><link rel="stylesheet" href="/assets/main.css">'
+        for path, response in (
+            ('/assets/main.js', (200, b'', 'text/javascript')),
+            ('/assets/main.js', (200, b'js', 'text/html')),
+            ('/assets/main.css', (200, b'css', 'text/javascript')),
+        ):
+            responses = {
+                '/': (200, page, 'text/html'),
+                '/assets/main.js': (200, b'js', 'application/javascript'),
+                '/assets/main.css': (200, b'css', 'text/css'),
+            }
+            responses[path] = response
+            with self.subTest(response=response), patch.object(
+                    v, 'get_manager', side_effect=lambda path: responses[path]):
+                with self.assertRaises(v.UpdateError):
+                    v.check_dashboard_assets()
 
 
 class CaddyTests(unittest.TestCase):

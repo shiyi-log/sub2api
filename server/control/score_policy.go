@@ -86,7 +86,7 @@ type scheduleDecision struct {
 	ID              string     `json:"id"`
 	Samples         int        `json:"samples"`
 	Score           *int       `json:"score,omitempty"`
-	ProbeRoute      bool       `json:"probe_route,omitempty"`
+	CycleEligible   bool       `json:"cycle_eligible,omitempty"`
 	Before          int        `json:"before"`
 	Priority        int        `json:"priority"`
 	Load            *int       `json:"load,omitempty"`
@@ -288,6 +288,7 @@ func (p scorePolicy) decide(target scheduleTarget, a managedAccount, rows []scor
 			d.Reason = "无需调整"
 		}
 	}
+	d.CycleEligible = d.Reason != "账户或分组已变化" && !target.NeedsReview && d.Reason != "写入待核对，请关闭后重新预览"
 	return d
 }
 

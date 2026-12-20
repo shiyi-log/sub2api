@@ -13,7 +13,7 @@ type PriorityTier = { min: number; step: number };
 type PriorityTiers = { overnight: PriorityTier; long_term: PriorityTier; ordinary: PriorityTier; self: PriorityTier };
 type Policy = { model: string; metric: Metric; target: number; price: number; speed: number; adjust_load: boolean; interval_seconds: number; priority_tiers: PriorityTiers; use_concurrency_base?: boolean };
 type Decision = {
-  id: string; samples: number; score?: number; probe_route?: boolean; before: number; priority: number;
+  id: string; samples: number; score?: number; check_only?: boolean; before: number; priority: number;
   load?: number | null; next_load?: number | null; reason: string; probe_valid_until?: string;
 };
 type Target = {
@@ -59,11 +59,11 @@ const options = computed(() => {
   const bases = new Map(plan?.targets?.map(t => [t.id, t.base_load]));
   return (plan?.decisions ?? []).map(item => {
     const scored = item.samples >= minimumSamples && item.score != null && (!item.reason || item.reason === '无需调整');
-    const probeOnly = item.samples === 0 && item.probe_route === true && item.reason === '最近一小时没有匹配账单';
-    const eligible = scored || probeOnly;
+    const checkOnly = item.check_only === true;
+    const eligible = scored || checkOnly;
     const hasLoad = (item.next_load ?? bases.get(item.id) ?? 0) > 0;
     return {
-      ...item, selectable: eligible && hasLoad, loadText: loadChange(item, bases.get(item.id)),
+      ...item, selectable: checkOnly || scored && hasLoad, loadText: loadChange(item, bases.get(item.id)),
       reason: eligible && !hasLoad ? '缺少目标负载因子，请重新预览' : item.reason,
     };
   });
@@ -117,6 +117,7 @@ function showPreview() {
     if (!plan.after.policy.adjust_load) throw new Error('预览未包含负载因子，请更新管理服务后重试。');
     if (!!plan.after.policy.use_concurrency_base !== draft.use_concurrency_base) throw new Error('预览中的负载基准与所选设置不符，请刷新后重试。');
     preview.value = plan;
+    selected.value = (plan.after.targets ?? []).map(item => item.id);
   });
 }
 function save(enable: boolean) {
@@ -231,7 +232,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
       <p class="hint">预览有效至 {{ localTime(preview.expires_at) }}。关闭联动不会恢复历史调度值。</p>
       <div class="form-actions">
         <Button variant="outline" :disabled="busy" @click="close">取消</Button>
-        <Button :disabled="busy || !selected.length || selected.length > 50" @click="save(true)">确认开启（{{ selected.length }}/50）</Button>
+        <Button :disabled="busy || !selected.length" @click="save(true)">确认开启（{{ selected.length }} 个账户）</Button>
       </div>
     </div>
   </PanelDialog>
