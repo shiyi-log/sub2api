@@ -92,6 +92,23 @@ func bindingPlatformCompatible(accountPlatform, protocol string) bool {
 	return sourcePlatform == "openai" && (accountPlatform == "deepseek" || accountPlatform == "grok")
 }
 
+func effectiveBindingAccountID(input bindingInput, prior bindingDTO) string {
+	if input.AccountID != "" {
+		return input.AccountID
+	}
+	return prior.AccountID
+}
+
+func bindingGroupCompatible(targetPlatform, protocol, groupPlatform string) bool {
+	if groupPlatform == "composite" {
+		return true
+	}
+	if targetPlatform != "" {
+		return groupPlatform == targetPlatform
+	}
+	return groupPlatform == platformForBinding(protocol)
+}
+
 func nativeBindingURL(raw, protocol string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
@@ -245,11 +262,12 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 		return stage, err
 	}
 	var beforeManaged any
-	if input.AccountID != "" {
-		if _, err := numericID(input.AccountID); err != nil {
+	effectiveAccountID := effectiveBindingAccountID(input, prior)
+	if effectiveAccountID != "" {
+		if _, err := numericID(effectiveAccountID); err != nil {
 			return stage, err
 		}
-		native, err := adminRead[nativeAccount](ctx, client, auth, subAccountsPath+"/"+input.AccountID)
+		native, err := adminRead[nativeAccount](ctx, client, auth, subAccountsPath+"/"+effectiveAccountID)
 		if err != nil {
 			return stage, err
 		}
@@ -286,12 +304,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 			return stage, err
 		}
 		group, ok := groupByID[v]
-		compatibleGroup := group.Platform == "composite"
-		if stage.targetPlatform != "" {
-			compatibleGroup = compatibleGroup || group.Platform == stage.targetPlatform
-		} else {
-			compatibleGroup = compatibleGroup || group.Platform == platform
-		}
+		compatibleGroup := bindingGroupCompatible(stage.targetPlatform, input.Protocol, group.Platform)
 		if !ok || !compatibleGroup {
 			return stage, issue(400, "incompatible_group", "目标分组与上游协议不兼容，或凭证无权读取该分组")
 		}

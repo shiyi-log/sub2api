@@ -23,3 +23,31 @@ func TestBindingPlatformCompatible(t *testing.T) {
 		}
 	}
 }
+
+func TestBindingGroupCompatibilityUsesTargetPlatform(t *testing.T) {
+	tests := []struct {
+		target, protocol, group string
+		want                    bool
+	}{
+		{"deepseek", "openai_chat", "deepseek", true},
+		{"deepseek", "openai_chat", "openai", false},
+		{"grok", "openai_chat", "grok", true},
+		{"grok", "openai_chat", "composite", true},
+		{"", "openai_chat", "openai", true},
+		{"", "openai_chat", "deepseek", false},
+	}
+	for _, test := range tests {
+		if got := bindingGroupCompatible(test.target, test.protocol, test.group); got != test.want {
+			t.Errorf("bindingGroupCompatible(%q, %q, %q) = %t, want %t", test.target, test.protocol, test.group, got, test.want)
+		}
+	}
+}
+
+func TestEffectiveBindingAccountIDPrefersExplicitThenExisting(t *testing.T) {
+	if got := effectiveBindingAccountID(bindingInput{AccountID: "50"}, bindingDTO{AccountID: "60"}); got != "50" {
+		t.Fatalf("explicit account id got %q", got)
+	}
+	if got := effectiveBindingAccountID(bindingInput{}, bindingDTO{AccountID: "60"}); got != "60" {
+		t.Fatalf("existing binding account id got %q", got)
+	}
+}
