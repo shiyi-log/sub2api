@@ -2,13 +2,15 @@ name: Sync shiyi-work main
 
 on:
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '11,26,41,56 * * * *'
   workflow_dispatch:
   pull_request:
     paths:
       - '.github/workflows/sync-shiyi-work-main.yml'
       - '.github/scripts/sync_main.py'
       - '.github/scripts/test_sync_main.py'
+      - '.github/scripts/sync_review_agent.py'
+      - '.github/scripts/test_sync_review_agent.py'
   check_run:
     types: [completed]
   workflow_run:
@@ -29,7 +31,7 @@ jobs:
         with:
           persist-credentials: false
       - name: 验证同步逻辑
-        run: python3 -B -m unittest discover -s .github/scripts -p 'test_sync_main.py' -v
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_sync*.py' -v
 
   sync:
     concurrency:
@@ -37,8 +39,9 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: write
-      pull-requests: write
+      pull-requests: read
       checks: read
+      actions: read
     if: >-
       github.event_name != 'pull_request' &&
       github.repository == 'shiyi-log/sub2api' &&
@@ -56,7 +59,17 @@ jobs:
         with:
           ref: refs/heads/main
           fetch-depth: 0
-      - name: 检查组织主分支，发起审查或执行快进
+      - name: 检查组织主分支，记录待审提交或执行快进
+        id: compare
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/sync_main.py
+      # 定时任务只发布两个提交编号。本机从该次运行读取信号，用已登录的 gh 创建审查 PR。
+      - name: 发布定时审查信号
+        if: github.event_name == 'schedule' && github.run_attempt == '1' && steps.compare.outputs.target != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: sync-review-${{ github.sha }}-${{ steps.compare.outputs.target }}
+          path: ${{ runner.temp }}/sync-review.txt
+          if-no-files-found: error
+          retention-days: 1

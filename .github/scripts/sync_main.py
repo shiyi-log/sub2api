@@ -1,8 +1,9 @@
-"""从组织主分支同步到个人仓库。只建立审查 PR，满足检查后只做普通快进。"""
+"""从组织主分支同步到个人仓库。定时发出审查信号，满足检查后只做普通快进。"""
 
 import json
 import os
 import subprocess
+from pathlib import Path
 from typing import Any
 
 PERSONAL = "shiyi-log/sub2api"
@@ -11,10 +12,17 @@ SOURCE = f"https://github.com/{UPSTREAM}.git"
 BRANCH = "refs/heads/main"
 REVIEW_APP = 6141786
 REVIEW_NAME = "PR Agent - Review"
+ACTIONS_APP = 15368
+# 两个不带路径筛选的工作流每次 PR 都必须执行，等待批准时可能还没有任何检查记录。
+CI_JOBS = {
+    ".github/workflows/backend-ci.yml": {"shell", "frontend", "golangci-lint", "test", "release-helpers"},
+    ".github/workflows/security-scan.yml": {"frontend-security", "backend-security"},
+}
+REQUIRED_CI = set().union(*CI_JOBS.values())
 
 
 def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=90).strip()
 
 
 def api(path: str, *args: str) -> Any:
@@ -37,8 +45,45 @@ def sync_request(target: str) -> dict[str, Any] | None:
     return closed
 
 
-def reviewed(target: str) -> bool:
+def ci_suites(target: str, pr: dict) -> dict[str, int]:
+    """将必需的作业绑定到本次跨仓 PR 的最新工作流运行。"""
+    pages = api(f"actions/runs?event=pull_request&head_sha={target}&per_page=100", "--paginate", "--slurp")
+    runs = [item for page in pages for item in page["workflow_runs"]]
+    if any(page["total_count"] != len(runs) for page in pages) or len({r["id"] for r in runs}) != len(runs):
+        return {}
+    latest = {}
+    for item in runs:
+        path = item["path"]
+        if (
+            path not in CI_JOBS
+            or item["event"] != "pull_request"
+            or item["repository"]["full_name"] != PERSONAL
+            or (item.get("head_repository") or {}).get("full_name") != UPSTREAM
+            or item["head_branch"] != "main"
+            or item["head_sha"] != target
+            or item["created_at"] < pr["created_at"]
+        ):
+            continue
+        # 跨仓运行的 pull_requests 可能为空，此时按来源、创建时间和请求标题共同核对。
+        if item["pull_requests"]:
+            if not any(p["number"] == pr["number"] for p in item["pull_requests"]):
+                continue
+        elif item["display_title"] != pr["title"]:
+            continue
+        if path not in latest or item["id"] > latest[path]["id"]:
+            latest[path] = item
+    if latest.keys() != CI_JOBS.keys() or any(
+        r["status"] != "completed" or r["conclusion"] != "success" for r in latest.values()
+    ):
+        return {}
+    return {job: latest[path]["check_suite_id"] for path, jobs in CI_JOBS.items() for job in jobs}
+
+
+def reviewed(target: str, pr: dict) -> bool:
     """要求目标提交上存在指定 App 的完整检查，不能用其他来源的同名结果替代。"""
+    suites = ci_suites(target, pr)
+    if not suites:
+        return False
     pages = api(f"commits/{target}/check-runs?filter=latest&per_page=100", "--paginate", "--slurp")
     checks = [check for page in pages for check in page["check_runs"]]
     # 分页期间检查可能重跑或新增。缺页和重复记录均需下一轮重读。
@@ -48,6 +93,7 @@ def reviewed(target: str) -> bool:
         print("分页检查结果发生变化，暂不更新。")
         return False
     found = False
+    passed = set()
     for check in checks:
         if check["head_sha"] != target or check["status"] != "completed":
             return False
@@ -56,9 +102,14 @@ def reviewed(target: str) -> bool:
             if check["conclusion"] not in ("success", "neutral"):
                 return False
             found = True
+        elif check["app"]["id"] == ACTIONS_APP and check["name"] in REQUIRED_CI:
+            if check["conclusion"] != "success":
+                return False
+            if check["check_suite"]["id"] == suites[check["name"]]:
+                passed.add(check["name"])
         elif check["conclusion"] not in ("success", "neutral", "skipped"):
             return False
-    return found
+    return found and passed == REQUIRED_CI
 
 
 def remote_tip(remote: str) -> str:
@@ -80,34 +131,28 @@ def sync() -> None:
 
     pr = sync_request(target)
     if pr is None:
-        # 直接使用组织主分支，同一条 PR 可跟随后续组织提交，避免额外的同步分支。
-        body = (
-            "请审查组织主分支的最新提交。可快进时，检查完成后由工作流更新个人主分支。"
-            "如有分叉，请人工处理。工作流不会批准或合并 PR。"
-        )
-        result = api(
-            "pulls",
-            "--method",
-            "POST",
-            "-f",
-            "base=main",
-            "-f",
-            "head=shiyi-work:main",
-            "-f",
-            "title=同步 shiyi-work/main 到个人主分支",
-            "-f",
-            f"body={body}",
-            "-F",
-            "maintainer_can_modify=false",
-        )
-        print(f"已创建审查 PR #{result['number']}，本轮不更新主分支。")
+        if os.environ.get("GITHUB_EVENT_NAME") != "schedule" or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+            print("暂无审查 PR，等待下一次自然定时运行。")
+            return
+        if (
+            os.environ.get("GITHUB_SHA") != current
+            or remote_tip("origin") != current
+            or remote_tip(SOURCE) != target
+        ):
+            print("定时运行期间分支发生变化，等待下一次核对。")
+            return
+        signal = Path(os.environ["RUNNER_TEMP"]) / "sync-review.txt"
+        signal.write_text(f"{current}\n{target}\n", encoding="ascii")
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            print(f"target={target}", file=output)
+        print("已记录定时审查信号，等待本机建 PR。")
         return
 
     print(f"同步审查 PR #{pr['number']}")
     if common != current:
         print("主分支已分叉，保留双方提交，等待人工处理。")
         return
-    if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != target or not reviewed(target):
+    if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != target or not reviewed(target, pr):
         print("等待当前提交的审查及检查完成，已关闭的 PR 不会自动重开。")
         return
 
