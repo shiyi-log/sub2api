@@ -75,12 +75,14 @@ def tick() -> None:
         "-f",
         "head=shiyi-work:main",
         "-f",
-        "title=同步 shiyi-work/main 到个人主分支",
+        f"title=同步 shiyi-work/main 到个人主分支（定时运行 {int(event['id'])}）",
         "-f",
         f"body=本机定时服务收到 [GitHub 定时信号]({proof})，请审查组织提交 `{target}`。检查完成后由个人仓库工作流核对并快进，分叉时保留双方历史。",
         "-F",
         "maintainer_can_modify=false",
     )
+    if result["head"]["sha"] != target or result["base"]["sha"] != current:
+        raise SystemExit(f"PR #{result['number']} 创建期间分支已变化，请核对信号 {event['id']}。")
     print(f"schedule={event['id']} target={target} PR=#{result['number']}", flush=True)
 
 

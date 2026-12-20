@@ -41,6 +41,7 @@ jobs:
       contents: write
       pull-requests: read
       checks: read
+      actions: read
     if: >-
       github.event_name != 'pull_request' &&
       github.repository == 'shiyi-log/sub2api' &&
