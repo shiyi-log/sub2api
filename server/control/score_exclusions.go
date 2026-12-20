@@ -37,7 +37,9 @@ func (s *Server) setScoreExclusion(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	siteID := r.PathValue("site")
 	err := s.store.WithLock(ctx, schedulerKind, func() error {
-		s.scoreProbeDispatchMu.Lock()
+		if !s.lockScoreProbeDispatch(ctx) {
+			return ctx.Err()
+		}
 		defer s.scoreProbeDispatchMu.Unlock()
 		if _, _, err := s.siteRecord(ctx, siteID, ownedSite); err != nil {
 			return err

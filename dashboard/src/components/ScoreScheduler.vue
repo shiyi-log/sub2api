@@ -22,6 +22,7 @@ type Target = {
 };
 type State = {
   has_probe_routes?: boolean;
+  all_accounts?: boolean;
   enabled: boolean; revision: string; status: string; checked?: string; policy: Policy;
   decisions: Decision[] | null; targets: Target[] | null;
 };
@@ -175,6 +176,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
     <template v-if="enabled">
       <p v-if="!state?.policy.adjust_load" role="alert" class="feedback feedback-error">旧规则仅包含优先级。请关闭联动，重新预览并确认开启，才能同时调整负载因子。</p>
       <p v-else class="hint">每 {{ displayInterval(state.policy.interval_seconds) }} 秒按已保存的规则检查。页面筛选和权重调整不影响运行中的规则。关闭后停止写入，保留已应用的值。</p>
+      <p v-if="!state?.all_accounts" class="hint" role="status">当前规则只检查已经确认的账户。要自动纳入新增账户，请关闭联动，重新预览并确认开启。</p>
       <p v-if="state?.has_probe_routes === false" class="hint" role="status">当前站点未配置专用补测路由。无有效账单的账户仍会留在周期检查中，但不会主动请求。若要启用主动补测，请在「API Key」配置本机专用路由和空闲计划。满足条件后后台按周期尝试，每把密钥两次主动请求至少间隔两小时。</p>
       <ul v-if="props.showHistory !== false && state?.checked && history.length" class="history">
         <li v-for="{ target, item } in history" :key="target.id">
@@ -202,7 +204,7 @@ onUnmounted(() => { ++seq; window.clearInterval(timer); });
   <PanelDialog v-if="preview" title="预览上游调度联动" wide :busy="busy" @close="close">
     <div class="form-stack">
       <p>{{ describe(preview.after.policy) }}</p>
-      <p class="hint">确认后每 {{ displayInterval(preview.after.policy.interval_seconds) }} 秒重新评分并逐个检查本周期纳入的账户。{{ preview.after.policy.model === '*' ? '每个账户按近期最新调用模型评分，有专用补测计划时按计划模型补测。' : '所有账户按 ' + preview.after.policy.model + ' 评分。' }}具备有效样本和负载基准的账户会同时调整优先级和负载因子，两项设置对账户的所有模型和分组生效。标记为「已排除自动调度」的账户只进入检查，不自动写入或补测。</p>
+      <p class="hint">确认后每 {{ displayInterval(preview.after.policy.interval_seconds) }} 秒重新评分并逐个检查本周期纳入的账户。<template v-if="preview.after.all_accounts">后续新增的账户也会自动加入。</template>{{ preview.after.policy.model === '*' ? '每个账户按近期最新调用模型评分，有专用补测计划时按计划模型补测。' : '所有账户按 ' + preview.after.policy.model + ' 评分。' }}具备有效样本和负载基准的账户会同时调整优先级和负载因子，两项设置对账户的所有模型和分组生效。标记为「已排除自动调度」的账户只进入检查，不自动写入或补测。</p>
       <details class="hint">
         <summary>优先级区间由 API 请求中的 priority_tiers 配置。数值越小越优先。查看当前配置</summary>
         <ul class="bands"><li>过夜车 {{ preview.after.policy.priority_tiers.overnight.min }} 起，每档 {{ preview.after.policy.priority_tiers.overnight.step }}</li><li>长效车 {{ preview.after.policy.priority_tiers.long_term.min }} 起，每档 {{ preview.after.policy.priority_tiers.long_term.step }}</li><li>普通 {{ preview.after.policy.priority_tiers.ordinary.min }} 起，每档 {{ preview.after.policy.priority_tiers.ordinary.step }}</li><li>自用 {{ preview.after.policy.priority_tiers.self.min }} 起，每档 {{ preview.after.policy.priority_tiers.self.step }}</li></ul>

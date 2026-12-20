@@ -77,7 +77,8 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		problem(w, issue(409, "probe_pending", "本次补测尚待核对，请先查看本地账单"))
 		return
 	}
-	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus, key.ProbeCooling, key.ProbeCoolingAt = nil, nil, "", false, nil
+	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
+	key.ProbeCooling, key.ProbeCoolingAt, key.ProbeIdleSince = false, nil, nil
 	if *input.Enabled {
 		input.Model = strings.TrimSpace(input.Model)
 		if !protocolAllowed(input.Protocol) {
@@ -180,13 +181,14 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 }
 
 func (s *Server) syncProbeCooling(ctx context.Context, row *Record, key *GatewayKey, account probeAccount, now time.Time) (bool, error) {
-	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, key.ProbeStartedAt, now)
+	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, key.idleBaseline(), now)
 	if nextCooling == key.ProbeCooling && !resumed {
 		return nextCooling, nil
 	}
 	if nextCooling {
 		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus, key.IdleNextAt = true, &now, "cooldown", nil
 	} else {
+		key.ProbeIdleSince = account.LastUsedAt
 		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus = false, nil, "waiting"
 		key.IdleNextAt = idleDueAt(*key, row.CreatedAt)
 	}
@@ -291,6 +293,7 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		return postpone("paused", retry)
 	}
 	if config.IdleOnly {
+		account.LastUsedAt = key.businessUse(account.LastUsedAt)
 		cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
 		if err != nil {
 			return false, err
@@ -325,6 +328,9 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		return false, err
 	}
 	// 先按版本占用本轮并保存核账标识，重启后只查询正在等待的账单。
+	if config.IdleOnly {
+		key.recordIdleProbe(account.LastUsedAt, now)
+	}
 	key.ProbeStartedAt, key.ProbeAttemptID, key.ProbeStatus = &now, attempt.ID, "billing_pending"
 	key.probeReceipt, key.ProbeLatencyMS = probeReceipt{}, nil
 	key.IdleNextAt = nil

@@ -68,6 +68,7 @@ type GatewayKey struct {
 	ProbedProtocol       string         `json:"probed_protocol,omitempty"`
 	ProbeSource          string         `json:"probe_source,omitempty"`
 	ProbeStatus          string         `json:"probe_status,omitempty"`
+	ProbeIdleSince       *time.Time     `json:"probe_idle_since,omitempty"`
 	ProbeCooling         bool           `json:"probe_cooling,omitempty"`
 	ProbeCoolingAt       *time.Time     `json:"probe_cooling_at,omitempty"`
 	ProbedModel          string         `json:"probed_model,omitempty"`
@@ -324,7 +325,7 @@ func (key *GatewayKey) resetGatewayChecks() {
 	key.DirectoryStatus, key.Model, key.Protocol = "", "", ""
 	key.ProbedAt, key.ProbeLatencyMS, key.ProbeSchedule, key.ProbeStartedAt = nil, nil, nil, nil
 	key.ProbeStatus, key.ProbedModel, key.ProbedProtocol, key.ProbeSource = "", "", "", ""
-	key.ProbeCooling, key.ProbeCoolingAt = false, nil
+	key.ProbeCooling, key.ProbeCoolingAt, key.ProbeIdleSince = false, nil, nil
 }
 
 func putRemoteKey(key *GatewayKey, item remote.Key) {

@@ -223,7 +223,8 @@ func (t *scheduleTarget) applyVerifiedAccountDetail(a managedAccount, p scorePol
 	if t.PriorityMissing && !a.PriorityMissing {
 		t.Priority, t.PriorityMissing = a.Priority, false
 	}
-	if t.Load == nil && a.LoadFactor != nil {
+	// 已核验的空负载代表使用默认并发数。写入前看到的显式值属于人工变更。
+	if t.DetailPending && !t.DetailChecked && t.BaseLoad == nil && t.Load == nil && a.LoadFactor != nil {
 		t.Load = a.LoadFactor
 	}
 	if t.BaseLoad == nil {

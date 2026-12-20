@@ -17,7 +17,41 @@ type unscoredProbe struct {
 const unscoredProbeInterval = 2 * time.Hour
 const probeRouteCoolingAfter = 3 * time.Hour
 
-func probeCoolingDecision(cooling bool, coolingAt, lastUsed, lastProbe *time.Time, now time.Time) (nextCooling, resumed bool) {
+// 补测自身也会更新上游最后使用时间。与已核账补测重合的时间不能延长空闲期。
+func (k GatewayKey) businessUse(lastUsed *time.Time) *time.Time {
+	if lastUsed == nil || k.ProbeSource != "idle" || k.ProbeStartedAt == nil || k.ProbeBillAt == nil {
+		return lastUsed
+	}
+	end := *k.ProbeBillAt
+	if k.ProbedAt != nil && k.ProbedAt.After(end) {
+		end = *k.ProbedAt
+	}
+	if !lastUsed.Before(k.ProbeStartedAt.Truncate(time.Second)) && lastUsed.Unix() <= end.Unix() {
+		return nil
+	}
+	return lastUsed
+}
+
+// 旧记录只保存最近一次尝试。首次迁移后固定基准，后续补测只更新限频时间。
+func (k GatewayKey) idleBaseline() *time.Time {
+	if k.ProbeIdleSince == nil && k.ProbeSource == "idle" && k.IdleStatus != "waiting" {
+		return k.ProbeStartedAt
+	}
+	return k.ProbeIdleSince
+}
+
+func (k *GatewayKey) recordIdleProbe(lastUsed *time.Time, now time.Time) {
+	baseline := k.idleBaseline()
+	if lastUsed != nil {
+		baseline = lastUsed
+	}
+	if baseline == nil {
+		baseline = &now
+	}
+	k.ProbeIdleSince = baseline
+}
+
+func probeCoolingDecision(cooling bool, coolingAt, lastUsed, idleSince *time.Time, now time.Time) (nextCooling, resumed bool) {
 	if cooling {
 		if coolingAt != nil && lastUsed != nil && lastUsed.After(*coolingAt) {
 			return false, true
@@ -26,7 +60,7 @@ func probeCoolingDecision(cooling bool, coolingAt, lastUsed, lastProbe *time.Tim
 	}
 	baseline := lastUsed
 	if baseline == nil {
-		baseline = lastProbe
+		baseline = idleSince
 	}
 	if baseline != nil && now.Sub(*baseline) >= probeRouteCoolingAfter {
 		return true, false

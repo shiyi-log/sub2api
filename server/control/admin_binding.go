@@ -261,6 +261,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if err := sourceClient.ValidateGateway(ctx); err != nil {
 		return stage, err
 	}
+	stage.targetPlatform = platform
 	var beforeManaged any
 	effectiveAccountID := effectiveBindingAccountID(input, prior)
 	if effectiveAccountID != "" {
@@ -352,13 +353,8 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if err := checkBindingCycle(sites, site, next, bindings); err != nil {
 		return stage, err
 	}
-	if next.AccountID != "" {
-	}
 	stage.before = jsonData(beforeManaged)
 	stage.after, stage.secret, stage.platform = next, key, platform
-	if stage.targetPlatform == "" {
-		stage.targetPlatform = platform
-	}
 	stampDetails := nativeStamp(stage.native)
 	stage.stamp = adminSignature([]any{next, stage.before, chosen, adminSignature(key), stage.current.Version, stampDetails})
 	return stage, nil

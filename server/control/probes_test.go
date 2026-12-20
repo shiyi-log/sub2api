@@ -57,3 +57,40 @@ func TestProbeRouteCooling(t *testing.T) {
 		t.Fatalf("补测尝试超过三小时且无业务调用应进入冷却，cooling=%v resumed=%v", cooling, resumed)
 	}
 }
+
+func TestIdleProbesDoNotRefreshCoolingBaseline(t *testing.T) {
+	start := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	for _, reportProbe := range []bool{false, true} {
+		key := GatewayKey{}
+		var lastUsed *time.Time
+		for hour := 0; hour <= 4; hour += 2 {
+			now := start.Add(time.Duration(hour) * time.Hour)
+			active := key.businessUse(lastUsed)
+			cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now)
+			if cooling != (hour >= 3) {
+				t.Fatalf("已空闲 %d 小时，补测不应推迟冷却，cooling=%t", hour, cooling)
+			}
+			if cooling {
+				break
+			}
+			key.recordIdleProbe(active, now)
+			finished := now.Add(200 * time.Millisecond)
+			key.ProbeStartedAt, key.ProbedAt, key.ProbeBillAt, key.ProbeSource = &now, &finished, &finished, "idle"
+			if reportProbe {
+				lastUsed = &finished
+			}
+		}
+		business := start.Add(4*time.Hour + time.Minute)
+		if key.businessUse(&business) == nil || !key.ProbeIdleSince.Equal(start) {
+			t.Fatal("应识别新业务调用并保留首次补测时间")
+		}
+		key.recordIdleProbe(&business, business)
+		if !key.ProbeIdleSince.Equal(business) {
+			t.Fatal("业务活动未刷新空闲基准")
+		}
+		key.resetGatewayChecks()
+		if key.ProbeIdleSince != nil {
+			t.Fatal("切换路由未重置空闲基准")
+		}
+	}
+}

@@ -714,6 +714,24 @@ func TestSchedulerDisableWaitsUntilProbeRequestIsWritten(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	s.registerScores(mux)
+	// 已持有派发锁时，取消关闭联动应立即释放配置锁和关闭意图。
+	cancelCtx, cancelClose := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelClose()
+	cancelled := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPut, "/api/v1/local/score-scheduler", bytes.NewReader(jsonData(map[string]any{"enabled": false, "revision": state.Revision})))
+		mux.ServeHTTP(w, r.WithContext(cancelCtx))
+		cancelled <- w.Code
+	}()
+	select {
+	case status := <-cancelled:
+		if status == http.StatusOK || s.scoreProbeDispatchClosing.Load() != 0 {
+			t.Fatal("关闭请求取消后仍有未释放的关闭意图或已修改规则")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("取消关闭后仍在等补测派发锁")
+	}
 	started, done := make(chan struct{}), make(chan int, 1)
 	go func() {
 		close(started)
@@ -1106,6 +1124,15 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		loadValue(capacityPlan.Decisions[0].NextLoad) != 1180 || capacityPlan.Policy.IntervalSeconds != 5 {
 		t.Fatal("并发基准预览未使用详情中的并发上限")
 	}
+	// 旧预览没有全量确认标记，即使字段和当前规则完全一致也要重新生成。
+	legacyPreview := plan
+	legacyPreview.AllAccounts = false
+	legacyRow, err := s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(legacyPreview)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input["preview_id"] = legacyRow.ID
+	call("PUT", "", input, 409, nil)
 	// 升级前预览的优先级由旧公式计算，不能确认成新版档位。
 	plan.Decisions[0].Priority = 33
 	old, err := s.storePreview(ctx, site, adminPreviewRecord{adminPreviewData: adminPreviewData{Kind: schedulerKind, Before: jsonData(nil), After: jsonData(plan)}})
@@ -1145,18 +1172,35 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatalf("排除账户应继续显示并进入周期检查 %+v", blockedState)
 	}
 	denied := s.applyScoreTarget(ctx, panelForExclusion, p, &scheduleTarget{ID: "7"}, nil, time.Now())
-	if denied.Reason != "已排除自动调度" || writes.Load() != 0 {
+	if denied.Reason != "已排除自动调度" || !denied.CycleEligible || writes.Load() != 0 {
 		t.Fatal("排除账户仍可执行调度")
 	}
 	exclude(false)
 	call("PUT", "", input, 200, &state)
-	if !state.Enabled || writes.Load() != 0 {
+	if !state.Enabled || !state.AllAccounts || writes.Load() != 0 {
 		t.Fatal("开关或执行时机错误")
 	}
 	schedulerRecord, savedState, err := s.scoreState(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 在真实持久化路径上加载旧规则，新增账户有样本也不能进入该规则。
+	savedState.AllAccounts = false
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	multi.Store(true)
+	paused.Store(true)
+	s.runScoreScheduler(ctx)
+	schedulerRecord, savedState, err = s.scoreState(ctx)
+	if err != nil || len(savedState.Targets) != 1 || savedState.Targets[0].ID != "7" ||
+		len(savedState.Decisions) != 1 || savedState.Decisions[0].ID != "7" || writes.Load() != 0 {
+		t.Fatalf("升级后旧规则不得扩展到未确认的账户 %+v, err=%v", savedState, err)
+	}
+	multi.Store(false)
+	paused.Store(false)
+	savedState.Checked = nil
 	savedState.SiteStamp = "stale-site-signature"
 	schedulerRecord.Data = jsonData(savedState)
 	if _, err = store.Update(ctx, schedulerRecord); err != nil {
@@ -1255,7 +1299,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	target := schedulerTarget(fixtureAccount)
 	exclude(true)
 	target.ScoreExcluded = true
-	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != scoreExcluded {
+	if result := s.applyScoreTarget(ctx, panel, p, &target, rows, time.Now()); result.Reason != scoreExcluded || !result.CycleEligible || writes.Load() != 1 {
 		t.Fatalf("排除联动后未阻止自动写入 %+v", result)
 	}
 	exclude(false)
@@ -1452,5 +1496,56 @@ func TestScorePageCompleteness(t *testing.T) {
 				t.Fatalf("记录数 %d，截断 %t，错误 %v", len(got.Items), got.Truncated, err)
 			}
 		})
+	}
+}
+
+func TestVerifiedDefaultLoadSurvivesManualEdit(t *testing.T) {
+	capacity, explicit := 100, 80
+	a := managedAccount{ID: 8, Status: "active", Schedulable: true, CanReadLoad: true, Concurrency: &capacity, Priority: 50}
+	for _, byCapacity := range []bool{false, true} {
+		p := scorePolicy{Model: "m", Metric: "first_token_ms", Speed: 50, Target: 2, Price: 0.1, AdjustLoad: true, UseConcurrencyBase: byCapacity}
+		target := p.newTarget(a)
+		target.DetailChecked = true
+		changed := a
+		changed.LoadFactor = &explicit
+		target.applyVerifiedAccountDetail(changed, p)
+		ms, price := int64(500), 0.05
+		d := p.decide(target, changed, []scoreSample{{FirstTokenMS: &ms, UpstreamRatio: &price}}, time.Now())
+		if target.Load != nil || loadValue(target.BaseLoad) != capacity || d.Reason != "已手动调整，请重新预览" {
+			t.Fatalf("核验详情覆盖了原来为空的负载快照 %+v %+v", target, d)
+		}
+	}
+}
+
+func TestSchedulerDetailBudgetRotatesAcrossCycles(t *testing.T) {
+	priority := 50
+	var accounts []nativeAccount
+	for i := int64(1); i <= 4; i++ {
+		accounts = append(accounts, nativeAccount{ID: i, Status: "active", Schedulable: true, Priority: &priority, GroupIDs: []int64{i}})
+	}
+	state := scheduleState{AllAccounts: true}
+	for i := 1; i <= len(accounts); i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls []string
+		state.refreshTargets(ctx, accounts, func(id string) (nativeAccount, error) {
+			calls = append(calls, id)
+			cancel()
+			return nativeAccount{}, context.DeadlineExceeded
+		})
+		cancel()
+		if len(calls) != 1 || calls[0] != strconv.Itoa(i) || len(state.Targets) != len(accounts) ||
+			state.DetailNext != strconv.Itoa(i%len(accounts)+1) {
+			t.Fatalf("详情超时后应保留全部账户并从下个目标继续 calls=%v state=%+v", calls, state)
+		}
+		for _, target := range state.Targets {
+			if !target.DetailPending || target.BaseLoad != nil {
+				t.Fatalf("超时不能猜测写入基准 %+v", target)
+			}
+		}
+		var reloaded scheduleState
+		if err := json.Unmarshal(jsonData(state), &reloaded); err != nil {
+			t.Fatal(err)
+		}
+		state = reloaded
 	}
 }
