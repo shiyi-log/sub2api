@@ -179,6 +179,7 @@ func TestBindingWorkflow(t *testing.T) {
 	var mu sync.Mutex
 	upstream := map[string]any{}
 	var creates int
+	var mismatchedDetail bool
 	const apiKey = "sk-binding-test"
 	const admin = "admin-binding-test"
 	const accountPath = subAccountsPath + "/81"
@@ -219,6 +220,13 @@ func TestBindingWorkflow(t *testing.T) {
 			}
 			success(map[string]any{"items": items, "total": len(items)})
 		case "GET " + accountPath:
+			if mismatchedDetail {
+				original := upstream["platform"]
+				upstream["platform"] = "grok"
+				success(upstream)
+				upstream["platform"] = original
+				return
+			}
 			success(upstream)
 		case "PUT " + accountPath:
 			var patch map[string]any
@@ -297,6 +305,14 @@ func TestBindingWorkflow(t *testing.T) {
 	call("POST", "/api/v1/bindings/apply", apply, 409)
 	sourceSite.Owned = true
 	call("PUT", "/api/v1/sites/"+sourceRow.ID, sourceSite, 200)
+	// 创建响应丢失后，详情平台即使兼容协议，也必须与列表中找到的平台一致。
+	mu.Lock()
+	mismatchedDetail = true
+	mu.Unlock()
+	call("POST", "/api/v1/bindings/apply", apply, 409)
+	mu.Lock()
+	mismatchedDetail = false
+	mu.Unlock()
 	result = call("POST", "/api/v1/bindings/apply", apply, 200)
 	if result["status"] != "bound" || result["account_id"] != "81" {
 		t.Fatal("failed to recover the account from the original operation")

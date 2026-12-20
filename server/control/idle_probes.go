@@ -7,7 +7,7 @@ import (
 
 // 目录刷新、编辑和普通巡检不算模型请求。上次失败也占用间隔，避免故障时重复扣费。
 func idleDueAt(key GatewayKey, created time.Time) *time.Time {
-	if key.ProbeSchedule == nil || !key.ProbeSchedule.IdleOnly {
+	if key.ProbeSchedule == nil || !key.ProbeSchedule.IdleOnly || key.ProbeCooling {
 		return nil
 	}
 	latest := created
@@ -66,6 +66,9 @@ func (s *Server) listIdleProbes(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		item := idleProbeResult{ID: k.ID, Name: k.Name, Site: "独立网关", Group: k.GroupID, Model: p.Model, Interval: p.IntervalMinutes, Status: k.IdleStatus, Next: idleDueAt(k, row.CreatedAt)}
+		if k.ProbeCooling {
+			item.Status = "cooldown"
+		}
 		if k.ProbeSource == "idle" && k.ProbedModel == p.Model && k.ProbedProtocol == p.Protocol && k.ProbedAt != nil {
 			item.At, item.Result, item.probeReceipt = k.ProbedAt, k.ProbeStatus, k.probeReceipt
 			if k.ProbeStatus == "ok" && k.ProbeBillID != "" && item.Next != nil && now.Before(k.ProbedAt.Add(time.Duration(p.IntervalMinutes)*time.Minute)) {

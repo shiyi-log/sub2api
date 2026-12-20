@@ -44,6 +44,13 @@ func TestProbeRouteCooling(t *testing.T) {
 	if cooling, resumed := probeCoolingDecision(true, &coolingAt, &recent, nil, now); cooling || !resumed {
 		t.Fatalf("冷却期间出现主动调用应恢复，cooling=%v resumed=%v", cooling, resumed)
 	}
+	earlierCooling := now.Add(-5 * time.Hour)
+	for _, age := range []time.Duration{3 * time.Hour, 4*time.Hour + 30*time.Minute} {
+		expired := now.Add(-age)
+		if cooling, resumed := probeCoolingDecision(true, &earlierCooling, &expired, nil, now); !cooling || resumed {
+			t.Fatalf("恢复检查时业务已过期，不能重新补测 age=%v cooling=%v resumed=%v", age, cooling, resumed)
+		}
+	}
 	if cooling, resumed := probeCoolingDecision(true, &coolingAt, &old, nil, now); !cooling || resumed {
 		t.Fatalf("没有新的主动调用不得恢复，cooling=%v resumed=%v", cooling, resumed)
 	}

@@ -53,7 +53,8 @@ func (k *GatewayKey) recordIdleProbe(lastUsed *time.Time, now time.Time) {
 
 func probeCoolingDecision(cooling bool, coolingAt, lastUsed, idleSince *time.Time, now time.Time) (nextCooling, resumed bool) {
 	if cooling {
-		if coolingAt != nil && lastUsed != nil && lastUsed.After(*coolingAt) {
+		// 服务停机或目录过期期间可能错过整段活跃期，恢复时仍需检查三小时边界。
+		if coolingAt != nil && lastUsed != nil && lastUsed.After(*coolingAt) && now.Sub(*lastUsed) < probeRouteCoolingAfter {
 			return false, true
 		}
 		return true, false

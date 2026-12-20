@@ -191,15 +191,14 @@ func checkBindingCycle(sites []Site, target Site, next bindingDTO, existing []bi
 }
 
 type bindingStage struct {
-	before         json.RawMessage
-	after          bindingDTO
-	stamp          string
-	platform       string
-	targetPlatform string
-	groupIDs       []int64
-	secret         string
-	current        Record
-	native         *nativeAccount
+	before   json.RawMessage
+	after    bindingDTO
+	stamp    string
+	platform string
+	groupIDs []int64
+	secret   string
+	current  Record
+	native   *nativeAccount
 }
 
 func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Client, auth remote.Auth, input bindingInput) (bindingStage, error) {
@@ -261,7 +260,8 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if err := sourceClient.ValidateGateway(ctx); err != nil {
 		return stage, err
 	}
-	stage.targetPlatform = platform
+	// 新建使用协议对应的平台，更新时保留现有账户的真实平台，回读统一严格核对。
+	stage.platform = platform
 	var beforeManaged any
 	effectiveAccountID := effectiveBindingAccountID(input, prior)
 	if effectiveAccountID != "" {
@@ -274,7 +274,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 		}
 		account := native.public()
 		stage.native = &native
-		stage.targetPlatform = account.Platform
+		stage.platform = account.Platform
 		if account.Type != "apikey" || !bindingPlatformCompatible(account.Platform, input.Protocol) {
 			return stage, issue(400, "incompatible_account", "只能绑定与协议兼容的 API Key 类型账户")
 		}
@@ -305,7 +305,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 			return stage, err
 		}
 		group, ok := groupByID[v]
-		compatibleGroup := bindingGroupCompatible(stage.targetPlatform, input.Protocol, group.Platform)
+		compatibleGroup := bindingGroupCompatible(stage.platform, input.Protocol, group.Platform)
 		if !ok || !compatibleGroup {
 			return stage, issue(400, "incompatible_group", "目标分组与上游协议不兼容，或凭证无权读取该分组")
 		}
@@ -354,7 +354,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 		return stage, err
 	}
 	stage.before = jsonData(beforeManaged)
-	stage.after, stage.secret, stage.platform = next, key, platform
+	stage.after, stage.secret = next, key
 	stampDetails := nativeStamp(stage.native)
 	stage.stamp = adminSignature([]any{next, stage.before, chosen, adminSignature(key), stage.current.Version, stampDetails})
 	return stage, nil
@@ -455,7 +455,7 @@ func verifyBinding(ctx context.Context, c *remote.Client, auth remote.Auth, stag
 			return errAdminReadback()
 		}
 	}
-	if strconv.FormatInt(account.ID, 10) != accountID || account.Name != stage.after.Name || stage.targetPlatform != "" && account.Platform != stage.targetPlatform ||
+	if strconv.FormatInt(account.ID, 10) != accountID || account.Name != stage.after.Name || stage.platform == "" || account.Platform != stage.platform ||
 		account.Type != "apikey" || (input.Priority != nil && *input.Priority != account.Priority) ||
 		(input.LoadFactor != nil && (!account.CanReadLoad || loadValue(input.LoadFactor) != loadValue(account.LoadFactor))) {
 		return errAdminReadback()
@@ -504,7 +504,7 @@ func (s *Server) reconcileBinding(ctx context.Context, client *remote.Client, au
 		return bindingDTO{}, errAdminReadback()
 	}
 	accountID := strconv.FormatInt(matches[0].ID, 10)
-	stage := bindingStage{after: entry, platform: platformForBinding(entry.Protocol)}
+	stage := bindingStage{after: entry, platform: matches[0].Platform}
 	if err := verifyBinding(ctx, client, auth, stage, target, accountID); err != nil {
 		return bindingDTO{}, errAdminReadback()
 	}
