@@ -458,7 +458,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	mode.Store(billedError)
 	s.runScheduledProbes(ctx)
 	got = read()
-	if got.ProbeStatus == "ok" || got.ProbeBillID == "" {
+	if got.ProbeStatus == "ok" || got.ProbeBillID == "" || got.ProbeSchedule != nil {
 		t.Fatal("失败响应的真实账单应保留，但不能显示为成功")
 	}
 	bills, e := s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))
