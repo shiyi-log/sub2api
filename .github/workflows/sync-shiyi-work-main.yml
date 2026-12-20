@@ -2,70 +2,61 @@ name: Sync shiyi-work main
 
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
-
-concurrency:
-  group: sync-shiyi-work-main
-  cancel-in-progress: false
+  pull_request:
+    paths:
+      - '.github/workflows/sync-shiyi-work-main.yml'
+      - '.github/scripts/sync_main.py'
+      - '.github/scripts/test_sync_main.py'
+  check_run:
+    types: [completed]
+  workflow_run:
+    workflows: [CI, Manager CI, Security Scan]
+    types: [completed]
+    branches: [main]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
-  sync:
+  verify:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Checkout shiyi-log main
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          ref: main
-          fetch-depth: 0
+          persist-credentials: false
+      - name: 验证同步逻辑
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_sync_main.py' -v
 
-      - name: Fast-forward from shiyi-work or open a sync PR
+  sync:
+    concurrency:
+      group: sync-shiyi-work-main
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.repository == 'shiyi-log/sub2api' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'check_run' ||
+       (github.event.check_run.app.id == 6141786 && github.event.check_run.name == 'PR Agent - Review')) &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == 'shiyi-work/sub2api'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # 始终运行个人主分支上的脚本，不检出待审代码或使用上游构建产物。
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: 检查组织主分支，发起审查或执行快进
         env:
           GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          git remote add shiyi-work https://github.com/shiyi-work/sub2api.git
-          git fetch --no-tags shiyi-work main
-
-          current_sha=$(git rev-parse HEAD)
-          upstream_sha=$(git rev-parse shiyi-work/main)
-          echo "shiyi-log/main=$current_sha"
-          echo "shiyi-work/main=$upstream_sha"
-
-          if [[ "$current_sha" == "$upstream_sha" ]]; then
-            echo 'Already synchronized.'
-            exit 0
-          fi
-
-          if git merge-base --is-ancestor "$current_sha" "$upstream_sha"; then
-            git push origin "$upstream_sha:refs/heads/main"
-            echo 'Fast-forwarded shiyi-log/main.'
-            exit 0
-          fi
-
-          if git merge-base --is-ancestor "$upstream_sha" "$current_sha"; then
-            echo 'shiyi-log/main contains commits that shiyi-work/main does not have. No update is needed.'
-            exit 0
-          fi
-
-          existing_pr=$(gh pr list --repo "$REPOSITORY" --state open --json number,headRefName \
-            --jq '.[] | select(.headRefName | startswith("sync/shiyi-work-main-")) | .number' | head -n 1)
-          if [[ -n "$existing_pr" ]]; then
-            echo "A sync PR is already open: #$existing_pr"
-            exit 0
-          fi
-
-          branch="sync/shiyi-work-main-$(date -u +%Y%m%d%H%M%S)"
-          git switch --create "$branch" "$upstream_sha"
-          git push origin "HEAD:refs/heads/$branch"
-          pr_url=$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" \
-            --title '同步 shiyi-work/main 到 shiyi-log/main' \
-            --body 'shiyi-log/main 与 shiyi-work/main 出现分叉。此 PR 保留 shiyi-log/main 的个人提交，并把 shiyi-work/main 的最新提交带入个人主分支。')
-          echo "Created sync PR $pr_url"
-          gh pr merge "$pr_url" --auto --merge || echo 'Auto-merge could not be queued. The sync PR remains open for review.'
+        run: python3 -B .github/scripts/sync_main.py
