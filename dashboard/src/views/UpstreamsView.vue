@@ -90,12 +90,14 @@ const draft = reactive({
   originalSchedulable: false,
 });
 const targetPlatform = computed(() => platformOf(draft.protocol));
+const selectedAccountPlatform = computed(() => upstreams.value.find(({ id }) => id === draft.accountId)?.platform || targetPlatform.value);
 const eligibleAccounts = computed(() => upstreams.value.filter(
-  (account) => account.type === 'apikey' && account.platform === targetPlatform.value
+  (account) => account.type === 'apikey' && (account.platform === targetPlatform.value
+    || targetPlatform.value === 'openai' && ['deepseek', 'grok'].includes(account.platform ?? ''))
     && !siteBindings.value.some((binding) => binding.account_id === account.id),
 ));
 const eligibleGroups = computed(() => groups.value.filter(
-  (group) => group.platform === targetPlatform.value || group.platform === 'composite',
+  (group) => group.platform === selectedAccountPlatform.value || group.platform === 'composite',
 ));
 const keyOptions = computed(() => {
   const options = availableKeys.value.map((key) => ({

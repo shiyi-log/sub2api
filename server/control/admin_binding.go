@@ -286,9 +286,11 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 			return stage, err
 		}
 		group, ok := groupByID[v]
-		compatibleGroup := group.Platform == platform || group.Platform == "composite"
-		if stage.targetPlatform != "" && group.Platform == stage.targetPlatform && bindingPlatformCompatible(stage.targetPlatform, input.Protocol) {
-			compatibleGroup = true
+		compatibleGroup := group.Platform == "composite"
+		if stage.targetPlatform != "" {
+			compatibleGroup = compatibleGroup || group.Platform == stage.targetPlatform
+		} else {
+			compatibleGroup = compatibleGroup || group.Platform == platform
 		}
 		if !ok || !compatibleGroup {
 			return stage, issue(400, "incompatible_group", "目标分组与上游协议不兼容，或凭证无权读取该分组")
