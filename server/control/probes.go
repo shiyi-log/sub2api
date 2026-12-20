@@ -379,9 +379,18 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		current.ProbeStatus, current.ProbedModel, current.ProbedAt = status, model, &finished
 		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = &elapsed, config.Protocol, source
 		current.probeReceipt = receipt
+		// 请求失败时跳过该补测计划，保留尝试和账单核验结果，避免失败路由在后续周期重复扣费。
+		if callErr != nil || status != "ok" && status != "billing_pending" {
+			current.ProbeSchedule = nil
+			current.IdleNextAt, current.IdleStatus = nil, "paused"
+		}
 		if config.IdleOnly {
-			current.IdleStatus = status
-			current.IdleNextAt = idleDueAt(*current, currentRow.CreatedAt)
+			if current.ProbeSchedule != nil {
+				current.IdleStatus = status
+				current.IdleNextAt = idleDueAt(*current, currentRow.CreatedAt)
+			} else {
+				current.IdleStatus, current.IdleNextAt = "paused", nil
+			}
 		}
 		return nil
 	})
