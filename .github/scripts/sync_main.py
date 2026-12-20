@@ -23,21 +23,29 @@ def api(path: str, *args: str) -> Any:
 
 def sync_request(target: str) -> dict[str, Any] | None:
     """只复用来自组织 main 的请求。人工关闭同一提交后不自动重开。"""
-    pulls = api("pulls?base=main&head=shiyi-work:main&state=all&per_page=100")
-    for pr in pulls:
-        head = pr["head"]
-        if (head.get("repo") or {}).get("full_name") != UPSTREAM or head["ref"] != "main":
-            continue
-        if pr["state"] == "open" or head["sha"] == target:
-            return pr
-    return None
+    pages = api("pulls?base=main&head=shiyi-work:main&state=all&per_page=100", "--paginate", "--slurp")
+    closed = None
+    for page in pages:
+        for pr in page:
+            head = pr["head"]
+            if (head.get("repo") or {}).get("full_name") != UPSTREAM or head["ref"] != "main":
+                continue
+            if pr["state"] == "open":
+                return pr
+            if head["sha"] == target:
+                closed = pr
+    return closed
 
 
 def reviewed(target: str) -> bool:
     """要求目标提交上存在指定 App 的完整检查，不能用其他来源的同名结果替代。"""
-    data = api(f"commits/{target}/check-runs?filter=latest&per_page=100")
-    checks = data["check_runs"]
-    if len(checks) != data["total_count"]:
+    pages = api(f"commits/{target}/check-runs?filter=latest&per_page=100", "--paginate", "--slurp")
+    checks = [check for page in pages for check in page["check_runs"]]
+    # 分页期间检查可能重跑或新增。缺页和重复记录均需下一轮重读。
+    if any(page["total_count"] != len(checks) for page in pages) or len({c["id"] for c in checks}) != len(
+        checks
+    ):
+        print("分页检查结果发生变化，暂不更新。")
         return False
     found = False
     for check in checks:

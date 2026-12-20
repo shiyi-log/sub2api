@@ -48,6 +48,7 @@ class MainSyncTests(unittest.TestCase):
             "base": {"sha": self.current, "ref": "main"},
         }
         self.review = {
+            "id": 500,
             "name": sync.REVIEW_NAME,
             "app": {"id": sync.REVIEW_APP},
             "head_sha": self.target,
@@ -66,7 +67,8 @@ class MainSyncTests(unittest.TestCase):
 
     def github(self, path, *args):
         if path.startswith("pulls?"):
-            return self.pulls
+            self.assertEqual(args, ("--paginate", "--slurp"))
+            return [self.pulls[:100], self.pulls[100:]]
         if path == "pulls":
             self.assertEqual(args[:2], ("--method", "POST"))
             self.assertIn("head=shiyi-work:main", args)
@@ -74,9 +76,13 @@ class MainSyncTests(unittest.TestCase):
             self.created += 1
             self.pulls.append(self.pr)
             return self.pr
-        self.assertFalse(args)
         if path.startswith(f"commits/{self.target}/check-runs?"):
-            return {"total_count": len(self.checks), "check_runs": self.checks}
+            self.assertEqual(args, ("--paginate", "--slurp"))
+            return [
+                {"total_count": len(self.checks), "check_runs": self.checks[i : i + 100]}
+                for i in range(0, len(self.checks) or 1, 100)
+            ]
+        self.assertFalse(args)
         if path == "pulls/42":
             return self.pr
         self.fail(f"意外的 GitHub 操作 {path}")
@@ -103,6 +109,21 @@ class MainSyncTests(unittest.TestCase):
                 sync.sync()
                 self.assertEqual(sync.remote_tip("origin"), self.current)
         self.checks = [self.review | {"conclusion": "neutral"}]
+        sync.sync()
+        self.assertEqual(sync.remote_tip("origin"), self.target)
+        self.assertEqual(self.created, 0)
+
+    def test_later_pages_and_duplicate_checks(self) -> None:
+        closed = self.pr | {"state": "closed", "head": self.pr["head"] | {"sha": "old"}}
+        self.pulls = [closed] * 100 + [self.pr | {"state": "closed"}]
+        sync.sync()
+        self.assertEqual(self.created, 0)
+        self.pulls.append(self.pr)
+        self.checks = [self.review | {"id": i, "name": f"test-{i}"} for i in range(100)] + [self.review]
+        self.checks.append(self.checks[0])
+        sync.sync()
+        self.assertEqual(sync.remote_tip("origin"), self.current)
+        self.checks.pop()
         sync.sync()
         self.assertEqual(sync.remote_tip("origin"), self.target)
         self.assertEqual(self.created, 0)
@@ -139,7 +160,7 @@ class MainSyncTests(unittest.TestCase):
                 self.assertEqual(sync.remote_tip("origin"), self.current)
         self.assertEqual(self.created, 0)
         self.pulls = [self.pr]
-        self.checks.append(self.review | {"name": "test", "conclusion": "failure"})
+        self.checks.append(self.review | {"id": 501, "name": "test", "conclusion": "failure"})
         sync.sync()
         self.assertEqual(sync.remote_tip("origin"), self.current)
 
