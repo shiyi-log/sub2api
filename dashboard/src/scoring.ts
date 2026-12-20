@@ -42,6 +42,39 @@ export const sampleLimit = 20;
 export const halfLife = 1;
 export const windowMs = 3_600_000;
 
+function sampleAccountKey(row: LiveSample) {
+  return row.account_id || (row.account_name ? `name:${row.account_name}` : '');
+}
+
+function scoringTime(row: LiveSample, metric: Metric) {
+  return metric === 'first_token_ms' && row.duration_fallback ? row.duration_ms : row[metric];
+}
+
+function compareLatestSample(a: LiveSample, b: LiveSample) {
+  const timeOrder = Date.parse(b.created_at) - Date.parse(a.created_at);
+  if (timeOrder !== 0) return timeOrder;
+  if (a.id.length !== b.id.length) return b.id.length - a.id.length;
+  return a.id === b.id ? 0 : a.id > b.id ? -1 : 1;
+}
+
+// 与后台调度一致，每个账户选择最近一笔同时具备耗时和价格的具体模型。
+export function samplesForAccountModels(items: LiveSample[], metric: Metric) {
+  const latest = new Map<string, LiveSample>();
+  for (const row of items) {
+    const key = sampleAccountKey(row);
+    const timing = scoringTime(row, metric);
+    if (!key || !row.model || timing === null || !Number.isFinite(timing) || timing <= 0 ||
+      row.upstream_ratio === null || !Number.isFinite(row.upstream_ratio) || row.upstream_ratio < 0) continue;
+    const previous = latest.get(key);
+    if (!previous || compareLatestSample(row, previous) < 0) latest.set(key, row);
+  }
+  const models = new Map([...latest].map(([key, row]) => [key, row.model]));
+  return items.filter(row => {
+    const model = models.get(sampleAccountKey(row));
+    return model !== undefined && row.model === model;
+  });
+}
+
 export function recentSamples(items: LiveSample[], now: number) {
   const seen = new Map<string, Set<string>>();
   return items.filter(row => {

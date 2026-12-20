@@ -33,6 +33,11 @@ func TestIdleProbeWindow(t *testing.T) {
 		t.Fatal("两小时间隔错误")
 	}
 	k.ProbedAt = nil
+	k.ProbeCooling = true
+	if idleDueAt(k, old) != nil || !probeDue(k, now) {
+		t.Fatal("冷却期间仅需检查是否恢复业务，不应显示下次补测时间")
+	}
+	k.ProbeCooling = false
 	count, after := 1.0, 2.0
 	k.UsedQuota = &count
 	putRemoteKey(&k, remote.Key{Status: "active", Enabled: true, UsedQuota: &after})
@@ -458,7 +463,7 @@ func TestIdleProbeWorkflow(t *testing.T) {
 	mode.Store(billedError)
 	s.runScheduledProbes(ctx)
 	got = read()
-	if got.ProbeStatus == "ok" || got.ProbeBillID == "" {
+	if got.ProbeStatus == "ok" || got.ProbeBillID == "" || got.ProbeSchedule != nil {
 		t.Fatal("失败响应的真实账单应保留，但不能显示为成功")
 	}
 	bills, e := s.readLocalBill(httptest.NewRequest("GET", "/api/v1/local/billing", nil))

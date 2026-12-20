@@ -2004,6 +2004,10 @@ type openAIWSUsageHandlerAccountRepoStub struct {
 	account service.Account
 }
 
+func (s *openAIWSUsageHandlerAccountRepoStub) ListAllWithFilters(ctx context.Context, platform, _, _, _ string, _ int64, _ string) ([]service.Account, error) {
+	return s.ListSchedulableByPlatform(ctx, platform)
+}
+
 func (s *openAIWSUsageHandlerAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {
 	if s.account.Platform != platform {
 		return nil, nil
@@ -2115,6 +2119,17 @@ func (u *openAIHTTPPassthroughSSERateLimitUpstream) calls() []int64 {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return append([]int64(nil), u.accountIDs...)
+}
+
+func (s *openAIWSFailoverHandlerAccountRepoStub) ListAllWithFilters(_ context.Context, platform, _, _, _ string, _ int64, _ string) ([]service.Account, error) {
+	// 目录包含已经限流的账户，不能用仅含可调度账户的列表代替。
+	var out []service.Account
+	for _, a := range s.accounts {
+		if a.Platform == platform {
+			out = append(out, a)
+		}
+	}
+	return out, nil
 }
 
 func (s *openAIWSFailoverHandlerAccountRepoStub) ListSchedulableByPlatform(ctx context.Context, platform string) ([]service.Account, error) {

@@ -76,7 +76,7 @@ type usagePage struct {
 }
 
 func (c *Client) Billing(ctx context.Context, auth Auth, q BillingQuery) (BillingPage, error) {
-	data, err := c.usagePage(ctx, auth, q, 0)
+	data, err := c.usagePage(ctx, auth, q, 0, 0)
 	if err != nil {
 		return BillingPage{}, err
 	}
@@ -103,7 +103,7 @@ func (c *Client) ProbeBills(ctx context.Context, auth Auth, q BillingQuery, keyI
 	wantKey := strconv.FormatInt(keyID, 10)
 	total := 0
 	for q.Page = 1; q.Page <= maxProbeBillPages; q.Page++ {
-		data, err := c.usagePage(ctx, auth, q, keyID)
+		data, err := c.usagePage(ctx, auth, q, keyID, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -134,7 +134,56 @@ func (c *Client) ProbeBills(ctx context.Context, auth Auth, q BillingQuery, keyI
 	return nil, &Error{Kind: "page_limit"}
 }
 
-func (c *Client) usagePage(ctx context.Context, auth Auth, q BillingQuery, keyID int64) (usagePage, error) {
+// 补测与业务并发时，按账户读取账单，不能只查补测专属密钥。
+// 原站按整日返回记录。只有找到原补测、核对完窗口且没有业务账单时才能忽略最后使用时间。
+func (c *Client) AccountBusinessUse(ctx context.Context, auth Auth, accountID int64, probeBillID string, start, now time.Time) (*time.Time, error) {
+	if accountID <= 0 || probeBillID == "" || !start.Before(now) {
+		return nil, &Error{Kind: "invalid_input"}
+	}
+	q := BillingQuery{Start: start, End: now.Add(time.Nanosecond), Page: 1, PageSize: 100}
+	want := strconv.FormatInt(accountID, 10)
+	seen := make(map[string]bool)
+	total := 0
+	for ; q.Page <= maxProbeBillPages; q.Page++ {
+		data, err := c.usagePage(ctx, auth, q, 0, accountID)
+		if err != nil {
+			return nil, err
+		}
+		if q.Page == 1 {
+			total, q.PageSize = *data.Total, data.PageSize
+		}
+		if *data.Total != total || data.PageSize != q.PageSize || len(data.Items) != min(q.PageSize, total-len(seen)) {
+			return nil, &Error{Kind: "malformed"}
+		}
+		var latest *time.Time
+		for _, raw := range data.Items {
+			row, err := subBill(raw)
+			if err != nil || row.AccountID != want || seen[row.ID] {
+				return nil, &Error{Kind: "malformed"}
+			}
+			seen[row.ID] = true
+			if row.ID == probeBillID || row.ProbeMarker != "" || row.CreatedAt.Before(start) || row.CreatedAt.After(now) {
+				continue
+			}
+			if latest == nil || row.CreatedAt.After(*latest) {
+				latest = &row.CreatedAt
+			}
+		}
+		// 账单按时间倒序。找到真实调用即可确认业务活动，无需读取更早的页面。
+		if latest != nil {
+			return latest, nil
+		}
+		if len(seen) == total {
+			if !seen[probeBillID] {
+				return nil, &Error{Kind: "malformed"}
+			}
+			return nil, nil
+		}
+	}
+	return nil, &Error{Kind: "page_limit"}
+}
+
+func (c *Client) usagePage(ctx context.Context, auth Auth, q BillingQuery, keyID, accountID int64) (usagePage, error) {
 	if !auth.AdminKey || auth.Token == "" || c.kind != KindSub2API || !c.network.localOnly {
 		return usagePage{}, &Error{Kind: "unsupported"}
 	}
@@ -151,6 +200,9 @@ func (c *Client) usagePage(ctx context.Context, auth Auth, q BillingQuery, keyID
 	}
 	if keyID > 0 {
 		query.Set("api_key_id", strconv.FormatInt(keyID, 10))
+	}
+	if accountID > 0 {
+		query.Set("account_id", strconv.FormatInt(accountID, 10))
 	}
 	query.Set("page_size", strconv.Itoa(q.PageSize))
 	raw, err := c.Call(ctx, auth, http.MethodGet, path+"?"+query.Encode(), nil)

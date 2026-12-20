@@ -184,6 +184,9 @@ type probeAccount struct {
 	LimitedUntil     *time.Time `json:"rate_limit_reset_at"`
 	OverloadUntil    *time.Time `json:"overload_until"`
 	UnavailableUntil *time.Time `json:"temp_unschedulable_until"`
+	Extra            struct {
+		ResponsesMode string `json:"openai_responses_mode"`
+	} `json:"extra"`
 }
 
 func (a probeAccount) paused(now time.Time) bool {
@@ -204,7 +207,8 @@ func (p probeRoute) check(ctx context.Context, panel localPanel, protocol, token
 	if err != nil {
 		return a, routeUnavailable()
 	}
-	if a.ID != p.AccountID || a.Type != "apikey" || a.Platform != platformForBinding(protocol) || !slices.Contains(a.GroupIDs, p.GroupID) {
+	if a.ID != p.AccountID || a.Type != "apikey" || !bindingPlatformCompatible(a.Platform, protocol) ||
+		!bindingModeCompatible(a.Platform, protocol, a.Extra.ResponsesMode) || !slices.Contains(a.GroupIDs, p.GroupID) {
 		return a, routeUnavailable()
 	}
 	path := subGroupsPath + "/" + strconv.FormatInt(p.GroupID, 10)

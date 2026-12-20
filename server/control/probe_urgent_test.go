@@ -29,9 +29,9 @@ func TestUnscoredProbeEligibility(t *testing.T) {
 		k.ProbeSchedule.IntervalMinutes = minutes
 		k.ProbeStartedAt = &now
 		k.IdleNextAt = idleDueAt(k, now)
-		if u.eligible(k, now.Add(time.Hour-time.Nanosecond)) || !u.eligible(k, now.Add(time.Hour)) ||
+		if u.eligible(k, now.Add(2*time.Hour-time.Nanosecond)) || !u.eligible(k, now.Add(2*time.Hour)) ||
 			probeDue(k, now.Add(time.Hour)) || !probeDue(k, now.Add(time.Duration(minutes)*time.Minute)) {
-			t.Errorf("主动补测应间隔至少一小时，普通计划仍按 %d 分钟执行", minutes)
+			t.Errorf("主动补测应间隔至少两小时，普通计划仍按 %d 分钟执行", minutes)
 		}
 	}
 	for name, change := range map[string]func(*GatewayKey){
@@ -77,6 +77,8 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 	}
 	const (
 		normal = iota
+		incompatibleMode
+		wrongPlatform
 		paused
 		limited
 		shared
@@ -126,6 +128,9 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 		case "/api/v1/admin/accounts/7":
 			row := map[string]any{"id": 7, "status": "active", "type": "apikey", "platform": "openai", "schedulable": mode != paused,
 				"last_used_at": time.Now(), "group_ids": []int{41}}
+			if mode == incompatibleMode {
+				row["extra"] = map[string]any{"openai_responses_mode": "force_responses"}
+			}
 			if mode == limited {
 				row["rate_limit_reset_at"] = time.Now().Add(time.Hour)
 			}
@@ -135,7 +140,11 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 			if mode == shared {
 				count++
 			}
-			data(map[string]any{"id": 41, "status": "active", "platform": "openai", "is_exclusive": true, "account_count": count,
+			platform := "openai"
+			if mode == wrongPlatform {
+				platform = "deepseek"
+			}
+			data(map[string]any{"id": 41, "status": "active", "platform": platform, "is_exclusive": true, "account_count": count,
 				"rate_multiplier": 1, "subscription_type": "standard"})
 		case "/api/v1/admin/groups/41/api-keys":
 			limit, secret := 0.05, token
@@ -233,7 +242,7 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, m := range []int32{paused, limited, shared, overBudget, rotated, cannotRead} {
+	for _, m := range []int32{incompatibleMode, wrongPlatform, paused, limited, shared, overBudget, rotated, cannotRead} {
 		state.Store(m)
 		skip("本机路由检查未通过", model, 7)
 	}
@@ -277,7 +286,7 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 
 	advance := func() {
 		t.Helper()
-		if _, err := db.Exec(`UPDATE manager_records SET data=jsonb_set(data,'{probe_started_at}',to_jsonb(now()-interval '61 minutes')) WHERE id=$1`, keyID); err != nil {
+		if _, err := db.Exec(`UPDATE manager_records SET data=jsonb_set(data,'{probe_started_at}',to_jsonb(now()-interval '2 hours 1 minute')) WHERE id=$1`, keyID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -298,5 +307,80 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 				t.Fatal("账单延迟时只应继续核账")
 			}
 		}
+	}
+}
+
+func TestBusinessUseDuringIdleProbe(t *testing.T) {
+	start := time.Date(2026, 12, 20, 15, 59, 55, 0, time.UTC)
+	business, finish := start.Add(7*time.Second), start.Add(18*time.Second)
+	previous, now := start.Add(-2*time.Hour), start.Add(2*time.Hour)
+	key := GatewayKey{ProbeSource: "idle", ProbeStartedAt: &start, ProbedAt: &finish, ProbeIdleSince: &previous}
+	key.ProbeBillAt, key.ProbeBillID = &finish, "101"
+	after := finish.Add(10 * time.Millisecond)
+	if key.overlapsIdleProbe(&after) {
+		t.Fatal("同一秒内晚于补测结束的精确时间不能误判为重合")
+	}
+	account := probeAccount{ID: 7, LastUsedAt: &finish}
+	for _, mode := range []string{"overlap", "only-probes", "incomplete", "other-account", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			var pages atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				q := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/admin/usage" || q.Get("api_key_id") != "" ||
+					q.Get("account_id") != "7" || q.Get("start_date") != "2026-12-20" || q.Get("end_date") != "2026-12-21" {
+					t.Error("仅允许按原账户跨日只读核对业务账单")
+					w.WriteHeader(400)
+					return
+				}
+				if mode == "unavailable" {
+					w.WriteHeader(503)
+					return
+				}
+				// 首页只有已知补测，下一页可能存在另一把密钥发出的真实调用。
+				page := q.Get("page")
+				item := map[string]any{"id": 101, "account_id": 7, "api_key_id": 90, "created_at": finish, "actual_cost": 0.01}
+				total := 2
+				if page == "2" {
+					item["id"], item["created_at"], item["api_key_id"] = 102, business, 91
+					switch mode {
+					case "only-probes":
+						item["user_agent"] = "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
+					case "incomplete":
+						total = 3
+					case "other-account":
+						item["account_id"] = 8
+					}
+				}
+				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": []any{item}, "page_size": 1, "total": total}})
+			}))
+			defer upstream.Close()
+			client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: upstream.URL, LocalOnly: true, AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			panel := localPanel{client: client, auth: remote.Auth{Token: "test-admin", AdminKey: true}}
+			active, err := key.businessUse(context.Background(), panel, account, now)
+			switch mode {
+			case "overlap":
+				if err != nil || active == nil || !active.Equal(business) || pages.Load() != 2 {
+					t.Fatalf("并发业务被误判为补测 active=%v err=%v", active, err)
+				}
+				if cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now); cooling {
+					t.Fatal("最近三小时有业务时不应冷却")
+				}
+			case "only-probes":
+				if err != nil || active != nil {
+					t.Fatalf("补测账单不能延长空闲窗口 active=%v err=%v", active, err)
+				}
+				if cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now); !cooling {
+					t.Fatal("没有业务时必须冷却")
+				}
+			default:
+				if err == nil {
+					t.Fatal("账单不可核实时应停止本次派发")
+				}
+			}
+		})
 	}
 }

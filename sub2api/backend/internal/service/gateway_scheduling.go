@@ -2140,6 +2140,10 @@ func namedAccountQuotaLimited(ctx context.Context, account *Account) bool {
 	if account == nil {
 		return false
 	}
+	// 特殊账号已停用或不可调度时，不能继续把普通候选挡在闸门外。
+	if account.Status != StatusActive || !account.Schedulable {
+		return true
+	}
 	if account.IsQuotaExceeded() || openAICodexQuotaLimited(account) {
 		return true
 	}

@@ -35,6 +35,10 @@ func (r compatibleImagesAccounts) GetByID(_ context.Context, id int64) (*service
 	return nil, service.ErrNoAvailableAccounts
 }
 
+func (r compatibleImagesAccounts) ListAllWithFilters(ctx context.Context, platform, _, _, _ string, _ int64, _ string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
 func (r compatibleImagesAccounts) ListSchedulableByPlatform(context.Context, string) ([]service.Account, error) {
 	return r.accounts, nil
 }

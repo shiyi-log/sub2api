@@ -54,7 +54,8 @@ func TestResponsesSolToolsSwitchAccount(t *testing.T) {
 			require.Contains(t, rec.Body.String(), "function_call")
 			require.NotContains(t, rec.Body.String(), "response.failed")
 			require.NotContains(t, rec.Body.String(), "only supports Chat Completions")
-			require.Equal(t, 2, repo.selectorCalls())
+			// 每次选中候选后，命名额度规则会再读一次可调度列表。真实上游调用次数由上方断言单独检查。
+			require.Equal(t, 2+2, repo.selectorCalls())
 			require.Empty(t, repo.errorIDs())
 			require.Empty(t, repo.rateLimitedAccountIDs())
 			after, err := json.Marshal(accounts)
@@ -72,11 +73,12 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 		started        bool
 		maxSwitches    int
 		wantSelections int
+		wantRechecks   int
 	}{
-		{"json", false, false, 10, 3},
-		{"stream_not_started", true, false, 10, 3},
-		{"stream_keepalive", true, true, 10, 3},
-		{"bounded", false, false, 0, 1},
+		{"json", false, false, 10, 3, 2},
+		{"stream_not_started", true, false, 10, 3, 2},
+		{"stream_keepalive", true, true, 10, 3, 2},
+		{"bounded", false, false, 0, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := newAstraProCapturedUpstream()
@@ -107,7 +109,8 @@ func TestResponsesSolToolsFailoverExhausted(t *testing.T) {
 			require.Contains(t, rec.Body.String(), "gpt-6.1-sol")
 			_, hasUpstreamError := c.Get(service.OpsUpstreamStatusCodeKey)
 			require.False(t, hasUpstreamError, "local incompatibility must not be recorded as an upstream HTTP failure")
-			require.Equal(t, tc.wantSelections, repo.selectorCalls())
+			// 无可用候选的最后一次查询没有选中账户，因此不会触发二次核对。
+			require.Equal(t, tc.wantSelections+tc.wantRechecks, repo.selectorCalls())
 			require.Empty(t, repo.errorIDs())
 			require.Empty(t, repo.rateLimitedAccountIDs())
 			after, err := json.Marshal(accounts)
@@ -132,7 +135,7 @@ func TestResponsesSolPlainTextStillUsesChatAccount(t *testing.T) {
 	require.Equal(t, []string{"https://upstream.example/v1/chat/completions"}, urls)
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, "ok", gjson.GetBytes(rec.Body.Bytes(), "output.0.content.0.text").String())
-	require.Equal(t, 1, repo.selectorCalls())
+	require.Equal(t, 1+1, repo.selectorCalls(), "一次选路与一次额度核对")
 }
 
 func solToolsTestRequest(stream bool) string {

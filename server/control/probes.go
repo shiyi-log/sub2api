@@ -78,6 +78,7 @@ func (s *Server) setProbeSchedule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key.IdleCheckedAt, key.IdleNextAt, key.IdleStatus = nil, nil, ""
+	key.ProbeCooling, key.ProbeCoolingAt, key.ProbeIdleSince = false, nil, nil
 	if *input.Enabled {
 		input.Model = strings.TrimSpace(input.Model)
 		if !protocolAllowed(input.Protocol) {
@@ -179,11 +180,34 @@ func (s *Server) runScheduledProbes(ctx context.Context) {
 	}
 }
 
+func (s *Server) syncProbeCooling(ctx context.Context, row *Record, key *GatewayKey, account probeAccount, now time.Time) (bool, error) {
+	nextCooling, resumed := probeCoolingDecision(key.ProbeCooling, key.ProbeCoolingAt, account.LastUsedAt, key.idleBaseline(), now)
+	if nextCooling == key.ProbeCooling && !resumed {
+		return nextCooling, nil
+	}
+	if nextCooling {
+		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus, key.IdleNextAt = true, &now, "cooldown", nil
+	} else {
+		key.ProbeIdleSince = account.LastUsedAt
+		key.ProbeCooling, key.ProbeCoolingAt, key.IdleStatus = false, nil, "waiting"
+		key.IdleNextAt = idleDueAt(*key, row.CreatedAt)
+	}
+	row.Data, row.Secret = jsonData(*key), nil
+	updated, err := s.store.Update(ctx, *row)
+	if err == nil {
+		*row = updated
+	}
+	return nextCooling, err
+}
+
 func probeDue(key GatewayKey, now time.Time) bool {
 	if key.ProbeSchedule == nil || !activeGatewayKey(key, now) {
 		return false
 	}
 	if key.ProbeSchedule.IdleOnly {
+		if key.ProbeCooling {
+			return true
+		}
 		due := idleDueAt(key, time.Time{})
 		return due == nil || !now.Before(*due)
 	}
@@ -268,6 +292,19 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	if account.paused(now) {
 		return postpone("paused", retry)
 	}
+	if config.IdleOnly {
+		account.LastUsedAt, err = key.businessUse(ctx, panel, account, now)
+		if err != nil {
+			return postpone("billing_unavailable", retry)
+		}
+		cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
+		if err != nil {
+			return false, err
+		}
+		if cooled {
+			return false, nil
+		}
+	}
 	if urgent == nil && config.IdleOnly && account.LastUsedAt != nil {
 		due := account.LastUsedAt.Add(time.Duration(config.IntervalMinutes) * time.Minute)
 		if now.Before(due) {
@@ -279,11 +316,24 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		return postpone("billing_unavailable", retry)
 	}
 	now = time.Now().UTC()
+	dispatchCtx := ctx
+	releaseDispatch := func() {}
+	if urgent != nil && urgent.revision != "" {
+		var allowed bool
+		dispatchCtx, releaseDispatch, allowed, err = s.beginScoreProbeDispatch(ctx, urgent.siteID, urgent.revision, urgent.accountID)
+		if err != nil || !allowed {
+			return false, err
+		}
+		defer releaseDispatch()
+	}
 	attempt, err := s.startProbe(ctx, panel, route, key, siteName, source, now)
 	if err != nil {
 		return false, err
 	}
 	// 先按版本占用本轮并保存核账标识，重启后只查询正在等待的账单。
+	if config.IdleOnly {
+		key.recordIdleProbe(account.LastUsedAt, now)
+	}
 	key.ProbeStartedAt, key.ProbeAttemptID, key.ProbeStatus = &now, attempt.ID, "billing_pending"
 	key.probeReceipt, key.ProbeLatencyMS = probeReceipt{}, nil
 	key.IdleNextAt = nil
@@ -304,11 +354,12 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 	}
 	status := "billing_pending"
 	defer func() { s.audit(ctx, action, key.SiteID, key.ID, status) }()
-	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	probeCtx, cancel := context.WithTimeout(dispatchCtx, 20*time.Second)
 	start := time.Now()
 	callErr := panel.client.ProbeLocal(probeCtx, secret, config.Protocol, model, attempt.Key)
 	elapsed := time.Since(start).Milliseconds()
 	cancel()
+	releaseDispatch()
 	finished := time.Now().UTC()
 	// 先保存响应完整性，再核对账单。写入失败时仍保留实际账单，但排除动态评分。
 	if callErr == nil {
@@ -337,9 +388,18 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		current.ProbeStatus, current.ProbedModel, current.ProbedAt = status, model, &finished
 		current.ProbeLatencyMS, current.ProbedProtocol, current.ProbeSource = &elapsed, config.Protocol, source
 		current.probeReceipt = receipt
+		// 请求失败时跳过该补测计划，保留尝试和账单核验结果，避免失败路由在后续周期重复扣费。
+		if callErr != nil || status != "ok" && status != "billing_pending" {
+			current.ProbeSchedule = nil
+			current.IdleNextAt, current.IdleStatus = nil, "paused"
+		}
 		if config.IdleOnly {
-			current.IdleStatus = status
-			current.IdleNextAt = idleDueAt(*current, currentRow.CreatedAt)
+			if current.ProbeSchedule != nil {
+				current.IdleStatus = status
+				current.IdleNextAt = idleDueAt(*current, currentRow.CreatedAt)
+			} else {
+				current.IdleStatus, current.IdleNextAt = "paused", nil
+			}
 		}
 		return nil
 	})
