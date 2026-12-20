@@ -80,6 +80,35 @@ func platformForBinding(protocol string) string {
 	}
 }
 
+// OpenAI 兼容协议可以承载 DeepSeek 和 Grok 原生账号。补测绑定仍要求本机分组平台与目标账号平台一致，避免把跨平台账号写入错误的分组。
+func bindingPlatformCompatible(accountPlatform, protocol string) bool {
+	sourcePlatform := platformForBinding(protocol)
+	if sourcePlatform == "" {
+		return false
+	}
+	if accountPlatform == sourcePlatform {
+		return true
+	}
+	return sourcePlatform == "openai" && (accountPlatform == "deepseek" || accountPlatform == "grok")
+}
+
+func effectiveBindingAccountID(input bindingInput, prior bindingDTO) string {
+	if input.AccountID != "" {
+		return input.AccountID
+	}
+	return prior.AccountID
+}
+
+func bindingGroupCompatible(targetPlatform, protocol, groupPlatform string) bool {
+	if groupPlatform == "composite" {
+		return true
+	}
+	if targetPlatform != "" {
+		return groupPlatform == targetPlatform
+	}
+	return groupPlatform == platformForBinding(protocol)
+}
+
 func nativeBindingURL(raw, protocol string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery ||
@@ -162,14 +191,15 @@ func checkBindingCycle(sites []Site, target Site, next bindingDTO, existing []bi
 }
 
 type bindingStage struct {
-	before   json.RawMessage
-	after    bindingDTO
-	stamp    string
-	platform string
-	groupIDs []int64
-	secret   string
-	current  Record
-	native   *nativeAccount
+	before         json.RawMessage
+	after          bindingDTO
+	stamp          string
+	platform       string
+	targetPlatform string
+	groupIDs       []int64
+	secret         string
+	current        Record
+	native         *nativeAccount
 }
 
 func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Client, auth remote.Auth, input bindingInput) (bindingStage, error) {
@@ -231,6 +261,34 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if err := sourceClient.ValidateGateway(ctx); err != nil {
 		return stage, err
 	}
+	var beforeManaged any
+	effectiveAccountID := effectiveBindingAccountID(input, prior)
+	if effectiveAccountID != "" {
+		if _, err := numericID(effectiveAccountID); err != nil {
+			return stage, err
+		}
+		native, err := adminRead[nativeAccount](ctx, client, auth, subAccountsPath+"/"+effectiveAccountID)
+		if err != nil {
+			return stage, err
+		}
+		account := native.public()
+		stage.native = &native
+		stage.targetPlatform = account.Platform
+		if account.Type != "apikey" || !bindingPlatformCompatible(account.Platform, input.Protocol) {
+			return stage, issue(400, "incompatible_account", "只能绑定与协议兼容的 API Key 类型账户")
+		}
+		if account.Platform == "openai" && ((native.Extra.ResponsesMode == "force_chat_completions" && input.Protocol == "openai_responses") ||
+			(native.Extra.ResponsesMode == "force_responses" && input.Protocol == "openai_chat")) {
+			return stage, issue(400, "incompatible_account", "目标账户的固定上游协议与所选协议不一致")
+		}
+		if input.Name == "" && prior.ID == "" {
+			input.Name = account.Name
+		}
+		if input.LoadFactor != nil && !account.CanReadLoad {
+			return stage, issue(412, "load_factor_unavailable", "该站点未返回可核对的负载因子，请升级自有站或检查管理凭证范围")
+		}
+		beforeManaged = account
+	}
 	selected, err := adminRead[[]nativeGroup](ctx, client, auth, subGroupsPath+"/all")
 	if err != nil {
 		return stage, err
@@ -246,7 +304,8 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 			return stage, err
 		}
 		group, ok := groupByID[v]
-		if !ok || (group.Platform != platform && group.Platform != "composite") {
+		compatibleGroup := bindingGroupCompatible(stage.targetPlatform, input.Protocol, group.Platform)
+		if !ok || !compatibleGroup {
 			return stage, issue(400, "incompatible_group", "目标分组与上游协议不兼容，或凭证无权读取该分组")
 		}
 		chosen = append(chosen, group)
@@ -293,34 +352,13 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 	if err := checkBindingCycle(sites, site, next, bindings); err != nil {
 		return stage, err
 	}
-	var beforeManaged any
 	if next.AccountID != "" {
-		if _, err := numericID(next.AccountID); err != nil {
-			return stage, err
-		}
-		native, err := adminRead[nativeAccount](ctx, client, auth, subAccountsPath+"/"+next.AccountID)
-		if err != nil {
-			return stage, err
-		}
-		account := native.public()
-		stage.native = &native
-		if account.Type != "apikey" || account.Platform != platform {
-			return stage, issue(400, "incompatible_account", "只能绑定与协议兼容的 API Key 类型账户")
-		}
-		if native.Extra.ResponsesMode == "force_chat_completions" && input.Protocol == "openai_responses" ||
-			native.Extra.ResponsesMode == "force_responses" && input.Protocol == "openai_chat" {
-			return stage, issue(400, "incompatible_account", "目标账户的固定上游协议与所选协议不一致")
-		}
-		if input.Name == "" && next.ID == "" {
-			next.Name = account.Name
-		}
-		if input.LoadFactor != nil && !account.CanReadLoad {
-			return stage, issue(412, "load_factor_unavailable", "该站点未返回可核对的负载因子，请升级自有站或检查管理凭证范围")
-		}
-		beforeManaged = account
 	}
 	stage.before = jsonData(beforeManaged)
 	stage.after, stage.secret, stage.platform = next, key, platform
+	if stage.targetPlatform == "" {
+		stage.targetPlatform = platform
+	}
 	stampDetails := nativeStamp(stage.native)
 	stage.stamp = adminSignature([]any{next, stage.before, chosen, adminSignature(key), stage.current.Version, stampDetails})
 	return stage, nil
@@ -421,7 +459,7 @@ func verifyBinding(ctx context.Context, c *remote.Client, auth remote.Auth, stag
 			return errAdminReadback()
 		}
 	}
-	if strconv.FormatInt(account.ID, 10) != accountID || account.Name != stage.after.Name || account.Platform != stage.platform ||
+	if strconv.FormatInt(account.ID, 10) != accountID || account.Name != stage.after.Name || stage.targetPlatform != "" && account.Platform != stage.targetPlatform ||
 		account.Type != "apikey" || (input.Priority != nil && *input.Priority != account.Priority) ||
 		(input.LoadFactor != nil && (!account.CanReadLoad || loadValue(input.LoadFactor) != loadValue(account.LoadFactor))) {
 		return errAdminReadback()

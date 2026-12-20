@@ -358,7 +358,7 @@ func knownKeyProtocol(account Account, group string) string {
 			continue
 		}
 		switch candidate.Platform {
-		case "openai", "openai_compatible", "grok":
+		case "openai", "openai_compatible", "grok", "deepseek":
 			return "openai_chat"
 		case "claude", "anthropic", "antigravity":
 			return "anthropic"
