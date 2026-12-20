@@ -1,4 +1,4 @@
-export const BILLING_MODE_REDACTED_TELEGRAM_BOT_TOKEN
+export const BILLING_MODE_TOKEN = 'token'
 export const BILLING_MODE_PER_REQUEST = 'per_request'
 export const BILLING_MODE_IMAGE = 'image'
 export const BILLING_MODE_VIDEO = 'video'

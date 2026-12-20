@@ -102,4 +102,16 @@ func TestApplyNamedQuotaGateUsesFullDirectoryWhenSchedulableProjectionOmitsSpeci
 	}
 }
 
+func TestApplyNamedQuotaGateReleasesOrdinaryAccountsWhenSpecialAccountsUnavailable(t *testing.T) {
+	overnight := specialGateAccount(1, "过夜车", 0)
+	overnight.Status = StatusError
+	overnight.Schedulable = false
+	longTerm := specialGateAccount(3, "长效车", 1)
+	ordinary := specialGateAccount(7, "普通渠道", 0)
+	got := applyNamedQuotaGate(context.Background(), quotaInt64Ptr(2), PlatformOpenAI, []Account{overnight, longTerm, ordinary})
+	if len(got) != 3 {
+		t.Fatalf("特殊账号均不可用时应恢复普通候选: %+v", got)
+	}
+}
+
 func quotaInt64Ptr(value int64) *int64 { return &value }

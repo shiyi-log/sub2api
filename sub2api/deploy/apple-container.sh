@@ -29,7 +29,7 @@ ACCESS_HOST=""
 POSTGRES_USER=""
 POSTGRES_PASSWORD=""
 POSTGRES_DB=""
-REDACTED_REDIS_PASSWORD
+REDIS_PASSWORD=""
 TZ_VALUE=""
 NETWORK_SUBNET=""
 POSTGRES_ADDRESS=""
@@ -422,7 +422,7 @@ prepare_environment() {
     POSTGRES_USER="$(read_env_value POSTGRES_USER sub2api)"
     POSTGRES_PASSWORD="$(read_env_value POSTGRES_PASSWORD)"
     POSTGRES_DB="$(read_env_value POSTGRES_DB sub2api)"
-    REDACTED_REDIS_PASSWORD
+    REDIS_PASSWORD="$(read_env_value REDIS_PASSWORD)"
     TZ_VALUE="$(read_env_value TZ Asia/Shanghai)"
     NETWORK_SUBNET="$(read_env_value APPLE_CONTAINER_NETWORK_SUBNET)"
 

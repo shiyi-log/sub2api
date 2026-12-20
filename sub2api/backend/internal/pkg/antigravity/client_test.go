@@ -469,7 +469,7 @@ func TestShouldFallbackToNextURL_无错误且200(t *testing.T) {
 
 func TestClient_ExchangeCode_成功(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -579,7 +579,7 @@ func TestClient_ExchangeCode_无ClientSecret(t *testing.T) {
 
 func TestClient_ExchangeCode_服务器返回错误(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -606,7 +606,7 @@ func TestClient_ExchangeCode_服务器返回错误(t *testing.T) {
 
 func TestClient_RefreshToken_MockServer(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -869,7 +869,7 @@ func newTestClientWithRedirect(redirects map[string]string) *Client {
 
 func TestClient_ExchangeCode_Success_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -940,7 +940,7 @@ func TestClient_ExchangeCode_Success_RealCall(t *testing.T) {
 
 func TestClient_ExchangeCode_ServerError_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -967,7 +967,7 @@ func TestClient_ExchangeCode_ServerError_RealCall(t *testing.T) {
 
 func TestClient_ExchangeCode_InvalidJSON_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -992,7 +992,7 @@ func TestClient_ExchangeCode_InvalidJSON_RealCall(t *testing.T) {
 
 func TestClient_ExchangeCode_ContextCanceled_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1020,7 +1020,7 @@ func TestClient_ExchangeCode_ContextCanceled_RealCall(t *testing.T) {
 
 func TestClient_RefreshToken_Success_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1071,7 +1071,7 @@ func TestClient_RefreshToken_Success_RealCall(t *testing.T) {
 
 func TestClient_RefreshToken_ServerError_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1095,7 +1095,7 @@ func TestClient_RefreshToken_ServerError_RealCall(t *testing.T) {
 
 func TestClient_RefreshToken_InvalidJSON_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1120,7 +1120,7 @@ func TestClient_RefreshToken_InvalidJSON_RealCall(t *testing.T) {
 
 func TestClient_RefreshToken_ContextCanceled_RealCall(t *testing.T) {
 	old := defaultClientSecret
-	defaultClientSecret = "REDACTED_GOOGLE_OAUTH_SECRET"
+	defaultClientSecret = "test-secret"
 	t.Cleanup(func() { defaultClientSecret = old })
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

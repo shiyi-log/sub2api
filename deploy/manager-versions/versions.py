@@ -20,6 +20,7 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
@@ -238,6 +239,9 @@ def extract(archive, prefix, output):
     program = output / 'manager'
     index = output / 'dashboard/dist/index.html'
     require(program.is_file() and index.is_file(), '发布包缺少程序或网页')
+    dist = index.parent
+    for directory in (dist, *(path for path in dist.rglob('*') if path.is_dir())):
+        directory.chmod(0o755)
     with program.open('rb') as f:
         elf = f.read(20)
     require(elf[:6] == b'\x7fELF\x02\x01' and elf[18:20] == b'\x3e\x00', '发布包不是 Linux amd64 程序')
@@ -269,9 +273,46 @@ def get_manager(path, cookie=None):
         headers = {'Cookie': 'manager_session=' + cookie} if cookie else {}
         conn.request('GET', path, headers=headers)
         r = conn.getresponse()
-        return r.status, r.read(128 * 1024)
+        content_type = r.getheader('Content-Type', '').split(';', 1)[0].strip().lower()
+        return r.status, r.read(128 * 1024), content_type
     finally:
         conn.close()
+
+
+class DashboardAssetParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.assets = []
+
+    def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        if tag == 'script' and attributes.get('src'):
+            self.assets.append((attributes['src'], 'javascript'))
+        elif tag == 'link' and attributes.get('href'):
+            relation = set(attributes.get('rel', '').lower().split())
+            if 'stylesheet' in relation:
+                self.assets.append((attributes['href'], 'css'))
+            elif 'modulepreload' in relation:
+                self.assets.append((attributes['href'], 'javascript'))
+
+
+def check_dashboard_assets():
+    status, body, content_type = get_manager('/')
+    require(status == 200 and body and content_type == 'text/html', '管理台首页不可用')
+    parser = DashboardAssetParser()
+    parser.feed(body.decode('utf-8'))
+    references = set(parser.assets)
+    require(any(kind == 'javascript' for _, kind in references) and
+            any(kind == 'css' for _, kind in references), '管理台首页缺少脚本或样式资源')
+    for reference, expected_type in references:
+        parsed = urlsplit(reference)
+        require(not parsed.scheme and not parsed.netloc and parsed.path.startswith('/assets/'),
+                '管理台静态资源路径不符合预期')
+        status, body, content_type = get_manager(parsed.path)
+        accepted_types = ({'application/javascript', 'text/javascript'} if expected_type == 'javascript'
+                          else {'text/css'})
+        require(status == 200 and body and content_type in accepted_types,
+                '管理台静态资源验收失败')
 
 
 def ready(name, digest, migrations):
@@ -283,9 +324,10 @@ def ready(name, digest, migrations):
             started = False
         try:
             if started:
-                status, body = get_manager('/healthz')
+                status, body, _ = get_manager('/healthz')
                 if (status == 200 and json.loads(body).get('status') == 'ok' and
-                        get_manager('/')[0] == 200 and get_manager('/api/v1/auth/session')[0] == 401):
+                        get_manager('/api/v1/auth/session')[0] == 401):
+                    check_dashboard_assets()
                     require(migrate_versions() == migrations, '数据库迁移状态与预期不符')
                     return
         except (OSError, http.client.HTTPException, ValueError):
@@ -479,7 +521,7 @@ class VersionHandler(BaseHTTPRequestHandler):
             self.answer(401, {'message': '请先登录 Sub2API 管理台。'})
             return False
         try:
-            status, body = get_manager('/api/v1/auth/session', value)
+            status, body, _ = get_manager('/api/v1/auth/session', value)
             if status == 401:
                 self.answer(401, {'message': '登录已过期，请重新登录管理台。'})
                 return False
