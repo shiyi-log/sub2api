@@ -157,7 +157,11 @@ func (s *Server) reconcileProbe(ctx context.Context, row Record, k GatewayKey) e
 			k.ProbedAt = receipt.ProbeBillAt
 		}
 	}
-	if k.ProbeSchedule != nil && k.ProbeSchedule.IdleOnly {
+	if status != "ok" && status != "billing_pending" {
+		// 只读核账确认请求失败或账单错配后，停止该计划，避免重启恢复后重复扣费。
+		k.ProbeSchedule = nil
+		k.IdleStatus, k.IdleNextAt = "paused", nil
+	} else if k.ProbeSchedule != nil && k.ProbeSchedule.IdleOnly {
 		k.IdleStatus = status
 		k.IdleNextAt = idleDueAt(k, row.CreatedAt)
 	}
