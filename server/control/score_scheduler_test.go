@@ -1259,7 +1259,7 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		t.Fatalf("排除联动后未阻止自动写入 %+v", result)
 	}
 	exclude(false)
-	if result := s.applyScoreTarget(ctx, panel, p, &target, nil, time.Now()); result.Reason != "最近一小时没有匹配账单" || target.ScoreExcluded {
+	if result := s.applyScoreTarget(ctx, panel, p, &target, nil, time.Now()); result.Reason != "最近一小时没有匹配账单" || !result.CycleEligible || target.ScoreExcluded {
 		t.Fatalf("解除排除后旧状态不应继续阻止联动 %+v target=%+v", result, target)
 	}
 	paused.Store(true)
