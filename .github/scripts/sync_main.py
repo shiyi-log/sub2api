@@ -1,8 +1,9 @@
-"""从组织主分支同步到个人仓库。只建立审查 PR，满足检查后只做普通快进。"""
+"""从组织主分支同步到个人仓库。定时发出审查信号，满足检查后只做普通快进。"""
 
 import json
 import os
 import subprocess
+from pathlib import Path
 from typing import Any
 
 PERSONAL = "shiyi-log/sub2api"
@@ -11,10 +12,21 @@ SOURCE = f"https://github.com/{UPSTREAM}.git"
 BRANCH = "refs/heads/main"
 REVIEW_APP = 6141786
 REVIEW_NAME = "PR Agent - Review"
+ACTIONS_APP = 15368
+# 两个不带路径筛选的工作流每次 PR 都必须执行，等待批准时可能还没有任何检查记录。
+REQUIRED_CI = {
+    "shell",
+    "frontend",
+    "golangci-lint",
+    "test",
+    "release-helpers",
+    "frontend-security",
+    "backend-security",
+}
 
 
 def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True).strip()
+    return subprocess.check_output(args, text=True, timeout=90).strip()
 
 
 def api(path: str, *args: str) -> Any:
@@ -48,6 +60,7 @@ def reviewed(target: str) -> bool:
         print("分页检查结果发生变化，暂不更新。")
         return False
     found = False
+    passed = set()
     for check in checks:
         if check["head_sha"] != target or check["status"] != "completed":
             return False
@@ -56,9 +69,13 @@ def reviewed(target: str) -> bool:
             if check["conclusion"] not in ("success", "neutral"):
                 return False
             found = True
+        elif check["app"]["id"] == ACTIONS_APP and check["name"] in REQUIRED_CI:
+            if check["conclusion"] != "success":
+                return False
+            passed.add(check["name"])
         elif check["conclusion"] not in ("success", "neutral", "skipped"):
             return False
-    return found
+    return found and passed == REQUIRED_CI
 
 
 def remote_tip(remote: str) -> str:
@@ -80,27 +97,21 @@ def sync() -> None:
 
     pr = sync_request(target)
     if pr is None:
-        # 直接使用组织主分支，同一条 PR 可跟随后续组织提交，避免额外的同步分支。
-        body = (
-            "请审查组织主分支的最新提交。可快进时，检查完成后由工作流更新个人主分支。"
-            "如有分叉，请人工处理。工作流不会批准或合并 PR。"
-        )
-        result = api(
-            "pulls",
-            "--method",
-            "POST",
-            "-f",
-            "base=main",
-            "-f",
-            "head=shiyi-work:main",
-            "-f",
-            "title=同步 shiyi-work/main 到个人主分支",
-            "-f",
-            f"body={body}",
-            "-F",
-            "maintainer_can_modify=false",
-        )
-        print(f"已创建审查 PR #{result['number']}，本轮不更新主分支。")
+        if os.environ.get("GITHUB_EVENT_NAME") != "schedule" or os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
+            print("暂无审查 PR，等待下一次自然定时运行。")
+            return
+        if (
+            os.environ.get("GITHUB_SHA") != current
+            or remote_tip("origin") != current
+            or remote_tip(SOURCE) != target
+        ):
+            print("定时运行期间分支发生变化，等待下一次核对。")
+            return
+        signal = Path(os.environ["RUNNER_TEMP"]) / "sync-review.txt"
+        signal.write_text(f"{current}\n{target}\n", encoding="ascii")
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+            print(f"target={target}", file=output)
+        print("已记录定时审查信号，等待本机建 PR。")
         return
 
     print(f"同步审查 PR #{pr['number']}")

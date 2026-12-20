@@ -55,9 +55,26 @@ class MainSyncTests(unittest.TestCase):
             "status": "completed",
             "conclusion": "success",
         }
-        self.checks = [self.review]
+        self.ci = [
+            self.review | {"id": i + 1000, "name": name, "app": {"id": sync.ACTIONS_APP}}
+            for i, name in enumerate(sorted(sync.REQUIRED_CI))
+        ]
+        self.checks = [self.review, *self.ci]
         self.pulls = [self.pr]
-        self.created = 0
+        self.output = root / "output"
+        self.signal = root / "sync-review.txt"
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "GITHUB_EVENT_NAME": "schedule",
+                    "GITHUB_RUN_ATTEMPT": "1",
+                    "GITHUB_SHA": self.current,
+                    "RUNNER_TEMP": str(root),
+                    "GITHUB_OUTPUT": str(self.output),
+                },
+            )
+        )
 
     @staticmethod
     def commit(message: str, remote: str) -> str:
@@ -69,13 +86,6 @@ class MainSyncTests(unittest.TestCase):
         if path.startswith("pulls?"):
             self.assertEqual(args, ("--paginate", "--slurp"))
             return [self.pulls[:100], self.pulls[100:]]
-        if path == "pulls":
-            self.assertEqual(args[:2], ("--method", "POST"))
-            self.assertIn("head=shiyi-work:main", args)
-            self.assertIn("base=main", args)
-            self.created += 1
-            self.pulls.append(self.pr)
-            return self.pr
         if path.startswith(f"commits/{self.target}/check-runs?"):
             self.assertEqual(args, ("--paginate", "--slurp"))
             return [
@@ -87,13 +97,36 @@ class MainSyncTests(unittest.TestCase):
             return self.pr
         self.fail(f"意外的 GitHub 操作 {path}")
 
-    def test_create_once_then_wait_for_agent(self) -> None:
+    def test_only_original_schedule_emits_signal(self) -> None:
         self.pulls.clear()
-        self.checks.clear()
+        for change in (
+            {"GITHUB_EVENT_NAME": "workflow_dispatch"},
+            {"GITHUB_EVENT_NAME": "check_run"},
+            {"GITHUB_EVENT_NAME": "workflow_run"},
+            {"GITHUB_RUN_ATTEMPT": "2"},
+            {"GITHUB_SHA": self.target},
+        ):
+            with self.subTest(change=change), patch.dict(os.environ, change):
+                sync.sync()
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.signal.exists())
         sync.sync()
-        sync.sync()
-        self.assertEqual(self.created, 1)
+        self.assertEqual(self.output.read_text().strip(), f"target={self.target}")
+        self.assertEqual(self.signal.read_text().splitlines(), [self.current, self.target])
         self.assertEqual(sync.remote_tip("origin"), self.current)
+
+    def test_missing_or_skipped_ci_must_wait(self) -> None:
+        for checks in (
+            [],
+            [self.review],
+            [self.review, *self.ci[1:]],
+            [self.review, *self.ci[1:], self.ci[0] | {"conclusion": "skipped"}],
+            [self.review, *self.ci[1:], self.ci[0] | {"app": {"id": 1}}],
+        ):
+            self.checks = checks
+            sync.sync()
+            self.assertFalse(self.signal.exists())
+            self.assertEqual(sync.remote_tip("origin"), self.current)
 
     def test_only_reviewed_head_fast_forwards(self) -> None:
         for change in (
@@ -105,28 +138,31 @@ class MainSyncTests(unittest.TestCase):
             {"head_sha": self.current},
         ):
             with self.subTest(change=change):
-                self.checks = [self.review | change]
+                self.checks = [self.review | change, *self.ci]
                 sync.sync()
                 self.assertEqual(sync.remote_tip("origin"), self.current)
-        self.checks = [self.review | {"conclusion": "neutral"}]
+        self.checks = [self.review | {"conclusion": "neutral"}, *self.ci]
         sync.sync()
         self.assertEqual(sync.remote_tip("origin"), self.target)
-        self.assertEqual(self.created, 0)
+        self.assertFalse(self.signal.exists())
 
     def test_later_pages_and_duplicate_checks(self) -> None:
         closed = self.pr | {"state": "closed", "head": self.pr["head"] | {"sha": "old"}}
         self.pulls = [closed] * 100 + [self.pr | {"state": "closed"}]
         sync.sync()
-        self.assertEqual(self.created, 0)
+        self.assertFalse(self.signal.exists())
         self.pulls.append(self.pr)
-        self.checks = [self.review | {"id": i, "name": f"test-{i}"} for i in range(100)] + [self.review]
+        self.checks = [self.review | {"id": i, "name": f"test-{i}"} for i in range(100)] + [
+            self.review,
+            *self.ci,
+        ]
         self.checks.append(self.checks[0])
         sync.sync()
         self.assertEqual(sync.remote_tip("origin"), self.current)
         self.checks.pop()
         sync.sync()
         self.assertEqual(sync.remote_tip("origin"), self.target)
-        self.assertEqual(self.created, 0)
+        self.assertFalse(self.signal.exists())
 
     def test_noop_when_personal_contains_organization(self) -> None:
         sync.run("git", "switch", "-q", "--detach", self.target)
@@ -138,12 +174,14 @@ class MainSyncTests(unittest.TestCase):
         self.api.assert_not_called()
         self.assertEqual(sync.remote_tip("origin"), ahead)
 
-    def test_divergence_creates_pr_without_merge(self) -> None:
+    def test_divergence_requests_review_without_merge(self) -> None:
         self.pulls.clear()
         ahead = self.commit("diverged", "origin")
+        with patch.dict(os.environ, {"GITHUB_SHA": ahead}):
+            sync.sync()
+        self.assertEqual(self.signal.read_text().splitlines(), [ahead, self.target])
+        self.pulls.append(self.pr)
         sync.sync()
-        sync.sync()
-        self.assertEqual(self.created, 1)
         self.assertEqual(sync.remote_tip("origin"), ahead)
 
     def test_review_and_ci_boundaries(self) -> None:
@@ -158,7 +196,7 @@ class MainSyncTests(unittest.TestCase):
                 with patch.object(self, "pr", self.pulls[0]):
                     sync.sync()
                 self.assertEqual(sync.remote_tip("origin"), self.current)
-        self.assertEqual(self.created, 0)
+        self.assertFalse(self.signal.exists())
         self.pulls = [self.pr]
         self.checks.append(self.review | {"id": 501, "name": "test", "conclusion": "failure"})
         sync.sync()
