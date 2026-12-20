@@ -72,7 +72,11 @@ func TestIdleProbesDoNotRefreshCoolingBaseline(t *testing.T) {
 		var lastUsed *time.Time
 		for hour := 0; hour <= 4; hour += 2 {
 			now := start.Add(time.Duration(hour) * time.Hour)
-			active := key.businessUse(lastUsed)
+			if key.overlapsIdleProbe(lastUsed) != (reportProbe && hour > 0) {
+				t.Fatal("未正确识别需要核对的补测窗口")
+			}
+			// 此场景核实后只有补测账单。
+			var active *time.Time
 			cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now)
 			if cooling != (hour >= 3) {
 				t.Fatalf("已空闲 %d 小时，补测不应推迟冷却，cooling=%t", hour, cooling)
@@ -88,7 +92,7 @@ func TestIdleProbesDoNotRefreshCoolingBaseline(t *testing.T) {
 			}
 		}
 		business := start.Add(4*time.Hour + time.Minute)
-		if key.businessUse(&business) == nil || !key.ProbeIdleSince.Equal(start) {
+		if key.overlapsIdleProbe(&business) || !key.ProbeIdleSince.Equal(start) {
 			t.Fatal("应识别新业务调用并保留首次补测时间")
 		}
 		key.recordIdleProbe(&business, business)

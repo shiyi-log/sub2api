@@ -17,19 +17,28 @@ type unscoredProbe struct {
 const unscoredProbeInterval = 2 * time.Hour
 const probeRouteCoolingAfter = 3 * time.Hour
 
-// 补测自身也会更新上游最后使用时间。与已核账补测重合的时间不能延长空闲期。
-func (k GatewayKey) businessUse(lastUsed *time.Time) *time.Time {
+// 上游的最后使用时间可能只精确到秒。重合仅触发账单核实，不能据此判定没有业务。
+func (k GatewayKey) overlapsIdleProbe(lastUsed *time.Time) bool {
 	if lastUsed == nil || k.ProbeSource != "idle" || k.ProbeStartedAt == nil || k.ProbeBillAt == nil {
-		return lastUsed
+		return false
 	}
 	end := *k.ProbeBillAt
 	if k.ProbedAt != nil && k.ProbedAt.After(end) {
 		end = *k.ProbedAt
 	}
-	if !lastUsed.Before(k.ProbeStartedAt.Truncate(time.Second)) && lastUsed.Unix() <= end.Unix() {
-		return nil
+	if lastUsed.Nanosecond() == 0 {
+		return lastUsed.Unix() >= k.ProbeStartedAt.Unix() && lastUsed.Unix() <= end.Unix()
 	}
-	return lastUsed
+	return !lastUsed.Before(*k.ProbeStartedAt) && !lastUsed.After(end)
+}
+
+func (k GatewayKey) businessUse(ctx context.Context, panel localPanel, account probeAccount, now time.Time) (*time.Time, error) {
+	if account.LastUsedAt == nil || !k.overlapsIdleProbe(account.LastUsedAt) || now.Sub(*account.LastUsedAt) >= probeRouteCoolingAfter {
+		return account.LastUsedAt, nil
+	}
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return panel.client.AccountBusinessUse(check, panel.auth, account.ID, k.ProbeBillID, now.Add(-probeRouteCoolingAfter), now)
 }
 
 // 旧记录只保存最近一次尝试。首次迁移后固定基准，后续补测只更新限频时间。

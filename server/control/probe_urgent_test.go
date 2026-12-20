@@ -300,3 +300,78 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 		}
 	}
 }
+
+func TestBusinessUseDuringIdleProbe(t *testing.T) {
+	start := time.Date(2026, 12, 20, 15, 59, 55, 0, time.UTC)
+	business, finish := start.Add(7*time.Second), start.Add(18*time.Second)
+	previous, now := start.Add(-2*time.Hour), start.Add(2*time.Hour)
+	key := GatewayKey{ProbeSource: "idle", ProbeStartedAt: &start, ProbedAt: &finish, ProbeIdleSince: &previous}
+	key.ProbeBillAt, key.ProbeBillID = &finish, "101"
+	after := finish.Add(10 * time.Millisecond)
+	if key.overlapsIdleProbe(&after) {
+		t.Fatal("同一秒内晚于补测结束的精确时间不能误判为重合")
+	}
+	account := probeAccount{ID: 7, LastUsedAt: &finish}
+	for _, mode := range []string{"overlap", "only-probes", "incomplete", "other-account", "unavailable"} {
+		t.Run(mode, func(t *testing.T) {
+			var pages atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				pages.Add(1)
+				q := r.URL.Query()
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/admin/usage" || q.Get("api_key_id") != "" ||
+					q.Get("account_id") != "7" || q.Get("start_date") != "2026-12-20" || q.Get("end_date") != "2026-12-21" {
+					t.Error("仅允许按原账户跨日只读核对业务账单")
+					w.WriteHeader(400)
+					return
+				}
+				if mode == "unavailable" {
+					w.WriteHeader(503)
+					return
+				}
+				// 首页只有已知补测，下一页可能存在另一把密钥发出的真实调用。
+				page := q.Get("page")
+				item := map[string]any{"id": 101, "account_id": 7, "api_key_id": 90, "created_at": finish, "actual_cost": 0.01}
+				total := 2
+				if page == "2" {
+					item["id"], item["created_at"], item["api_key_id"] = 102, business, 91
+					switch mode {
+					case "only-probes":
+						item["user_agent"] = "sub2api-manager-probe/0123456789abcdef0123456789abcdef"
+					case "incomplete":
+						total = 3
+					case "other-account":
+						item["account_id"] = 8
+					}
+				}
+				reply(w, 200, map[string]any{"code": 0, "data": map[string]any{"items": []any{item}, "page_size": 1, "total": total}})
+			}))
+			defer upstream.Close()
+			client, err := remote.New(remote.Config{Kind: remote.KindSub2API, BaseURL: upstream.URL, LocalOnly: true, AllowPrivate: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			panel := localPanel{client: client, auth: remote.Auth{Token: "test-admin", AdminKey: true}}
+			active, err := key.businessUse(context.Background(), panel, account, now)
+			switch mode {
+			case "overlap":
+				if err != nil || active == nil || !active.Equal(business) || pages.Load() != 2 {
+					t.Fatalf("并发业务被误判为补测 active=%v err=%v", active, err)
+				}
+				if cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now); cooling {
+					t.Fatal("最近三小时有业务时不应冷却")
+				}
+			case "only-probes":
+				if err != nil || active != nil {
+					t.Fatalf("补测账单不能延长空闲窗口 active=%v err=%v", active, err)
+				}
+				if cooling, _ := probeCoolingDecision(false, nil, active, key.idleBaseline(), now); !cooling {
+					t.Fatal("没有业务时必须冷却")
+				}
+			default:
+				if err == nil {
+					t.Fatal("账单不可核实时应停止本次派发")
+				}
+			}
+		})
+	}
+}

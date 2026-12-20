@@ -293,7 +293,10 @@ func (s *Server) runProbe(ctx context.Context, id string, urgent *unscoredProbe)
 		return postpone("paused", retry)
 	}
 	if config.IdleOnly {
-		account.LastUsedAt = key.businessUse(account.LastUsedAt)
+		account.LastUsedAt, err = key.businessUse(ctx, panel, account, now)
+		if err != nil {
+			return postpone("billing_unavailable", retry)
+		}
 		cooled, err := s.syncProbeCooling(ctx, &row, &key, account, now)
 		if err != nil {
 			return false, err
