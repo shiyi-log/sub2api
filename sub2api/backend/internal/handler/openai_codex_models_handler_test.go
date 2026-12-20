@@ -37,6 +37,10 @@ func (r codexModelsFailoverAccountRepo) GetByID(_ context.Context, id int64) (*s
 	return nil, service.ErrNoAvailableAccounts
 }
 
+func (r codexModelsFailoverAccountRepo) ListAllWithFilters(ctx context.Context, platform, _, _, _ string, _ int64, _ string) ([]service.Account, error) {
+	return r.ListSchedulableByPlatform(ctx, platform)
+}
+
 func (r codexModelsFailoverAccountRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
 	accounts := make([]service.Account, 0, len(r.accounts))
 	for _, account := range r.accounts {

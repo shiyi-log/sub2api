@@ -39,6 +39,19 @@ type grokCredentialHandlerRepo struct {
 	missingOnGet   map[int64]bool
 }
 
+func (r *grokCredentialHandlerRepo) ListAllWithFilters(_ context.Context, platform, _, _, _ string, _ int64, _ string) ([]service.Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// 目录核对不属于新一轮选路，也要包括不可调度的账户。
+	var out []service.Account
+	for _, account := range r.accounts {
+		if account.Platform == platform {
+			out = append(out, account)
+		}
+	}
+	return out, nil
+}
+
 func (r *grokCredentialHandlerRepo) ListSchedulableByPlatform(_ context.Context, platform string) ([]service.Account, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
