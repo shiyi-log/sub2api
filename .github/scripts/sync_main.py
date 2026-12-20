@@ -14,15 +14,11 @@ REVIEW_APP = 6141786
 REVIEW_NAME = "PR Agent - Review"
 ACTIONS_APP = 15368
 # 两个不带路径筛选的工作流每次 PR 都必须执行，等待批准时可能还没有任何检查记录。
-REQUIRED_CI = {
-    "shell",
-    "frontend",
-    "golangci-lint",
-    "test",
-    "release-helpers",
-    "frontend-security",
-    "backend-security",
+CI_JOBS = {
+    ".github/workflows/backend-ci.yml": {"shell", "frontend", "golangci-lint", "test", "release-helpers"},
+    ".github/workflows/security-scan.yml": {"frontend-security", "backend-security"},
 }
+REQUIRED_CI = set().union(*CI_JOBS.values())
 
 
 def run(*args: str) -> str:
@@ -49,8 +45,45 @@ def sync_request(target: str) -> dict[str, Any] | None:
     return closed
 
 
-def reviewed(target: str) -> bool:
+def ci_suites(target: str, pr: dict) -> dict[str, int]:
+    """将必需的作业绑定到本次跨仓 PR 的最新工作流运行。"""
+    pages = api(f"actions/runs?event=pull_request&head_sha={target}&per_page=100", "--paginate", "--slurp")
+    runs = [item for page in pages for item in page["workflow_runs"]]
+    if any(page["total_count"] != len(runs) for page in pages) or len({r["id"] for r in runs}) != len(runs):
+        return {}
+    latest = {}
+    for item in runs:
+        path = item["path"]
+        if (
+            path not in CI_JOBS
+            or item["event"] != "pull_request"
+            or item["repository"]["full_name"] != PERSONAL
+            or (item.get("head_repository") or {}).get("full_name") != UPSTREAM
+            or item["head_branch"] != "main"
+            or item["head_sha"] != target
+            or item["created_at"] < pr["created_at"]
+        ):
+            continue
+        # 跨仓运行的 pull_requests 可能为空，此时按来源、创建时间和请求标题共同核对。
+        if item["pull_requests"]:
+            if not any(p["number"] == pr["number"] for p in item["pull_requests"]):
+                continue
+        elif item["display_title"] != pr["title"]:
+            continue
+        if path not in latest or item["id"] > latest[path]["id"]:
+            latest[path] = item
+    if latest.keys() != CI_JOBS.keys() or any(
+        r["status"] != "completed" or r["conclusion"] != "success" for r in latest.values()
+    ):
+        return {}
+    return {job: latest[path]["check_suite_id"] for path, jobs in CI_JOBS.items() for job in jobs}
+
+
+def reviewed(target: str, pr: dict) -> bool:
     """要求目标提交上存在指定 App 的完整检查，不能用其他来源的同名结果替代。"""
+    suites = ci_suites(target, pr)
+    if not suites:
+        return False
     pages = api(f"commits/{target}/check-runs?filter=latest&per_page=100", "--paginate", "--slurp")
     checks = [check for page in pages for check in page["check_runs"]]
     # 分页期间检查可能重跑或新增。缺页和重复记录均需下一轮重读。
@@ -72,7 +105,8 @@ def reviewed(target: str) -> bool:
         elif check["app"]["id"] == ACTIONS_APP and check["name"] in REQUIRED_CI:
             if check["conclusion"] != "success":
                 return False
-            passed.add(check["name"])
+            if check["check_suite"]["id"] == suites[check["name"]]:
+                passed.add(check["name"])
         elif check["conclusion"] not in ("success", "neutral", "skipped"):
             return False
     return found and passed == REQUIRED_CI
@@ -118,7 +152,7 @@ def sync() -> None:
     if common != current:
         print("主分支已分叉，保留双方提交，等待人工处理。")
         return
-    if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != target or not reviewed(target):
+    if pr["state"] != "open" or pr["draft"] or pr["head"]["sha"] != target or not reviewed(target, pr):
         print("等待当前提交的审查及检查完成，已关闭的 PR 不会自动重开。")
         return
 

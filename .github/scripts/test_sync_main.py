@@ -41,6 +41,8 @@ class MainSyncTests(unittest.TestCase):
         sync.run("git", "switch", "-q", "--detach", self.current)
         self.pr = {
             "number": 42,
+            "title": "审查任务 42",
+            "created_at": "2026-12-01T10:00:00Z",
             "state": "open",
             "draft": False,
             "mergeable_state": "clean",
@@ -55,10 +57,36 @@ class MainSyncTests(unittest.TestCase):
             "status": "completed",
             "conclusion": "success",
         }
-        self.ci = [
-            self.review | {"id": i + 1000, "name": name, "app": {"id": sync.ACTIONS_APP}}
-            for i, name in enumerate(sorted(sync.REQUIRED_CI))
+        self.runs = [
+            {
+                "event": "pull_request",
+                "repository": {"full_name": sync.PERSONAL},
+                "head_repository": {"full_name": sync.UPSTREAM},
+                "head_branch": "main",
+                "head_sha": self.target,
+                "path": path,
+                "created_at": self.pr["created_at"],
+                "display_title": self.pr["title"],
+                "pull_requests": [],
+                "id": i + 1,
+                "check_suite_id": 100 + i,
+                "status": "completed",
+                "conclusion": "success",
+            }
+            for i, path in enumerate(sync.CI_JOBS)
         ]
+        self.ci = []
+        for item in self.runs:
+            for name in sorted(sync.CI_JOBS[item["path"]]):
+                self.ci.append(
+                    self.review
+                    | {
+                        "id": len(self.ci) + 1000,
+                        "name": name,
+                        "app": {"id": sync.ACTIONS_APP},
+                        "check_suite": {"id": item["check_suite_id"]},
+                    }
+                )
         self.checks = [self.review, *self.ci]
         self.pulls = [self.pr]
         self.output = root / "output"
@@ -86,6 +114,9 @@ class MainSyncTests(unittest.TestCase):
         if path.startswith("pulls?"):
             self.assertEqual(args, ("--paginate", "--slurp"))
             return [self.pulls[:100], self.pulls[100:]]
+        if path.startswith(f"actions/runs?event=pull_request&head_sha={self.target}&"):
+            self.assertEqual(args, ("--paginate", "--slurp"))
+            return [{"total_count": len(self.runs), "workflow_runs": self.runs}]
         if path.startswith(f"commits/{self.target}/check-runs?"):
             self.assertEqual(args, ("--paginate", "--slurp"))
             return [
@@ -127,6 +158,27 @@ class MainSyncTests(unittest.TestCase):
             sync.sync()
             self.assertFalse(self.signal.exists())
             self.assertEqual(sync.remote_tip("origin"), self.current)
+
+    def test_ci_identity_and_latest_run(self) -> None:
+        for change in (
+            {"pull_requests": [{"number": 99}]},
+            {"event": "push"},
+            {"display_title": "other"},
+            {"created_at": "2025-01-01T00:00:00Z"},
+            {"check_suite_id": 999},
+            {"head_repository": {"full_name": "unexpected/repo"}},
+            {"head_branch": "other"},
+            {"head_sha": self.current},
+            {"status": "in_progress"},
+            {"conclusion": "action_required"},
+        ):
+            with self.subTest(change=change), patch.dict(self.runs[0], change):
+                self.assertFalse(sync.reviewed(self.target, self.pr))
+        self.runs.append(self.runs[0] | {"id": 9000, "conclusion": "action_required"})
+        self.assertFalse(sync.reviewed(self.target, self.pr))
+        self.runs.pop()
+        self.runs[0].update(pull_requests=[{"number": 42}], display_title="renamed")
+        self.assertTrue(sync.reviewed(self.target, self.pr))
 
     def test_only_reviewed_head_fast_forwards(self) -> None:
         for change in (

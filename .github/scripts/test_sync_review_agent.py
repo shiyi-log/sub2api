@@ -26,6 +26,7 @@ class ReviewAgentTests(unittest.TestCase):
         }
         self.artifact = {"name": f"sync-review-{self.current}-{self.target}", "expired": False}
         self.requests = []
+        self.response = {"number": 76, "head": {"sha": self.target}, "base": {"sha": self.current}}
         self.enterContext(patch.object(agent, "api", side_effect=self.api))
         self.existing = self.enterContext(patch.object(agent, "sync_request", return_value=None))
         self.user = self.enterContext(patch.object(agent, "run", return_value="shiyi-log"))
@@ -39,7 +40,7 @@ class ReviewAgentTests(unittest.TestCase):
             return {"total_count": 1, "artifacts": [self.artifact]}
         if path == "pulls":
             self.requests.append(args)
-            return {"number": 76}
+            return self.response
         self.fail(f"不允许的操作 {path}")
 
     def test_only_after_matching_signal(self) -> None:
@@ -84,6 +85,11 @@ class ReviewAgentTests(unittest.TestCase):
             with patch.dict(self.refs, {key: "4" * 40}):
                 agent.tick()
         self.assertFalse(self.requests)
+
+    def test_post_race(self) -> None:
+        self.response["head"]["sha"] = "3" * 40
+        with self.assertRaisesRegex(SystemExit, "分支已变化"):
+            agent.tick()
 
     def test_wrong_user(self) -> None:
         self.user.return_value = "another"
