@@ -1,0 +1,71 @@
+name: Sync shiyi-work main
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-shiyi-work-main
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout shiyi-log main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fast-forward from shiyi-work or open a sync PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add shiyi-work https://github.com/shiyi-work/sub2api.git
+          git fetch --no-tags shiyi-work main
+
+          current_sha=$(git rev-parse HEAD)
+          upstream_sha=$(git rev-parse shiyi-work/main)
+          echo "shiyi-log/main=$current_sha"
+          echo "shiyi-work/main=$upstream_sha"
+
+          if [[ "$current_sha" == "$upstream_sha" ]]; then
+            echo 'Already synchronized.'
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$current_sha" "$upstream_sha"; then
+            git push origin "$upstream_sha:refs/heads/main"
+            echo 'Fast-forwarded shiyi-log/main.'
+            exit 0
+          fi
+
+          if git merge-base --is-ancestor "$upstream_sha" "$current_sha"; then
+            echo 'shiyi-log/main contains commits that shiyi-work/main does not have. No update is needed.'
+            exit 0
+          fi
+
+          existing_pr=$(gh pr list --repo "$REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("sync/shiyi-work-main-")) | .number' | head -n 1)
+          if [[ -n "$existing_pr" ]]; then
+            echo "A sync PR is already open: #$existing_pr"
+            exit 0
+          fi
+
+          branch="sync/shiyi-work-main-$(date -u +%Y%m%d%H%M%S)"
+          git switch --create "$branch" "$upstream_sha"
+          git push origin "HEAD:refs/heads/$branch"
+          pr_url=$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" \
+            --title '同步 shiyi-work/main 到 shiyi-log/main' \
+            --body 'shiyi-log/main 与 shiyi-work/main 出现分叉。此 PR 保留 shiyi-log/main 的个人提交，并把 shiyi-work/main 的最新提交带入个人主分支。')
+          echo "Created sync PR $pr_url"
+          gh pr merge "$pr_url" --auto --merge || echo 'Auto-merge could not be queued. The sync PR remains open for review.'
