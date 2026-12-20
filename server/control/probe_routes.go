@@ -204,7 +204,7 @@ func (p probeRoute) check(ctx context.Context, panel localPanel, protocol, token
 	if err != nil {
 		return a, routeUnavailable()
 	}
-	if a.ID != p.AccountID || a.Type != "apikey" || a.Platform != platformForBinding(protocol) || !slices.Contains(a.GroupIDs, p.GroupID) {
+	if a.ID != p.AccountID || a.Type != "apikey" || !bindingPlatformCompatible(a.Platform, protocol) || !slices.Contains(a.GroupIDs, p.GroupID) {
 		return a, routeUnavailable()
 	}
 	path := subGroupsPath + "/" + strconv.FormatInt(p.GroupID, 10)
