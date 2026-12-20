@@ -92,6 +92,21 @@ func bindingPlatformCompatible(accountPlatform, protocol string) bool {
 	return sourcePlatform == "openai" && (accountPlatform == "deepseek" || accountPlatform == "grok")
 }
 
+// 建立绑定、写入回读和每次派发补测时使用相同的协议约束。
+func bindingModeCompatible(platform, protocol, mode string) bool {
+	if platform != "openai" {
+		return true
+	}
+	switch mode {
+	case "force_chat_completions":
+		return protocol == "openai_chat"
+	case "force_responses":
+		return protocol == "openai_responses"
+	default:
+		return true
+	}
+}
+
 func effectiveBindingAccountID(input bindingInput, prior bindingDTO) string {
 	if input.AccountID != "" {
 		return input.AccountID
@@ -100,13 +115,10 @@ func effectiveBindingAccountID(input bindingInput, prior bindingDTO) string {
 }
 
 func bindingGroupCompatible(targetPlatform, protocol, groupPlatform string) bool {
-	if groupPlatform == "composite" {
-		return true
+	if targetPlatform == "" {
+		targetPlatform = platformForBinding(protocol)
 	}
-	if targetPlatform != "" {
-		return groupPlatform == targetPlatform
-	}
-	return groupPlatform == platformForBinding(protocol)
+	return bindingPlatformCompatible(targetPlatform, protocol) && (groupPlatform == "composite" || groupPlatform == targetPlatform)
 }
 
 func nativeBindingURL(raw, protocol string) (string, error) {
@@ -278,8 +290,7 @@ func (s *Server) stageBinding(ctx context.Context, site Site, client *remote.Cli
 		if account.Type != "apikey" || !bindingPlatformCompatible(account.Platform, input.Protocol) {
 			return stage, issue(400, "incompatible_account", "只能绑定与协议兼容的 API Key 类型账户")
 		}
-		if account.Platform == "openai" && ((native.Extra.ResponsesMode == "force_chat_completions" && input.Protocol == "openai_responses") ||
-			(native.Extra.ResponsesMode == "force_responses" && input.Protocol == "openai_chat")) {
+		if !bindingModeCompatible(account.Platform, input.Protocol, native.Extra.ResponsesMode) {
 			return stage, issue(400, "incompatible_account", "目标账户的固定上游协议与所选协议不一致")
 		}
 		if input.Name == "" && prior.ID == "" {
@@ -442,6 +453,9 @@ func (s *Server) writeBinding(ctx context.Context, c *remote.Client, auth remote
 }
 
 func verifyBinding(ctx context.Context, c *remote.Client, auth remote.Auth, stage bindingStage, input bindingInput, accountID string) error {
+	if _, err := numericID(accountID); err != nil {
+		return errAdminReadback()
+	}
 	native, err := adminRead[nativeAccount](ctx, c, auth, subAccountsPath+"/"+accountID)
 	if err != nil {
 		return err
@@ -456,6 +470,7 @@ func verifyBinding(ctx context.Context, c *remote.Client, auth remote.Auth, stag
 		}
 	}
 	if strconv.FormatInt(account.ID, 10) != accountID || account.Name != stage.after.Name || stage.platform == "" || account.Platform != stage.platform ||
+		!bindingModeCompatible(account.Platform, input.Protocol, native.Extra.ResponsesMode) ||
 		account.Type != "apikey" || (input.Priority != nil && *input.Priority != account.Priority) ||
 		(input.LoadFactor != nil && (!account.CanReadLoad || loadValue(input.LoadFactor) != loadValue(account.LoadFactor))) {
 		return errAdminReadback()

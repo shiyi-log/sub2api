@@ -77,6 +77,8 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 	}
 	const (
 		normal = iota
+		incompatibleMode
+		wrongPlatform
 		paused
 		limited
 		shared
@@ -126,6 +128,9 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 		case "/api/v1/admin/accounts/7":
 			row := map[string]any{"id": 7, "status": "active", "type": "apikey", "platform": "openai", "schedulable": mode != paused,
 				"last_used_at": time.Now(), "group_ids": []int{41}}
+			if mode == incompatibleMode {
+				row["extra"] = map[string]any{"openai_responses_mode": "force_responses"}
+			}
 			if mode == limited {
 				row["rate_limit_reset_at"] = time.Now().Add(time.Hour)
 			}
@@ -135,7 +140,11 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 			if mode == shared {
 				count++
 			}
-			data(map[string]any{"id": 41, "status": "active", "platform": "openai", "is_exclusive": true, "account_count": count,
+			platform := "openai"
+			if mode == wrongPlatform {
+				platform = "deepseek"
+			}
+			data(map[string]any{"id": 41, "status": "active", "platform": platform, "is_exclusive": true, "account_count": count,
 				"rate_multiplier": 1, "subscription_type": "standard"})
 		case "/api/v1/admin/groups/41/api-keys":
 			limit, secret := 0.05, token
@@ -233,7 +242,7 @@ func TestUnscoredProbeWorkflow(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, m := range []int32{paused, limited, shared, overBudget, rotated, cannotRead} {
+	for _, m := range []int32{incompatibleMode, wrongPlatform, paused, limited, shared, overBudget, rotated, cannotRead} {
 		state.Store(m)
 		skip("本机路由检查未通过", model, 7)
 	}

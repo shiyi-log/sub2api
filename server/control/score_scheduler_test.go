@@ -1201,6 +1201,20 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 	multi.Store(false)
 	paused.Store(false)
 	savedState.Checked = nil
+	// 限时不足时必须落库，保留下一账户且不写上游。
+	schedulerRecord.Data = jsonData(savedState)
+	if _, err = store.Update(ctx, schedulerRecord); err != nil {
+		t.Fatal(err)
+	}
+	shortCtx, stopShort := context.WithTimeout(ctx, 10*time.Second)
+	s.runScoreScheduler(shortCtx)
+	stopShort()
+	schedulerRecord, savedState, err = s.scoreState(ctx)
+	if err != nil || savedState.Checked == nil || savedState.Status != "本轮时间不足，未完成，下轮从未检查账户继续" ||
+		savedState.Next != 0 || writes.Load() != 0 {
+		t.Fatalf("超时后调度状态没有正确保存 %+v, err=%v", savedState, err)
+	}
+	savedState.Checked = nil
 	savedState.SiteStamp = "stale-site-signature"
 	schedulerRecord.Data = jsonData(savedState)
 	if _, err = store.Update(ctx, schedulerRecord); err != nil {
@@ -1417,6 +1431,9 @@ func TestScoreSchedulerSwitch(t *testing.T) {
 		beforeWrites := writes.Load()
 		s.runScoreScheduler(ctx)
 		_, saved, err = s.scoreState(ctx)
+		if i == 1 && (err != nil || saved.Status != "账户目录为空，本轮未完成，仅检查了已保存目标") {
+			t.Fatalf("空目录不能被报告为完整周期 status=%s err=%v", saved.Status, err)
+		}
 		if err != nil || len(saved.Targets) != 1 || saved.Targets[0].PriorityStep != 25 || saved.Targets[0].FixedPriority != nil ||
 			writes.Load() != beforeWrites+1 || priority.Load() != int32(fixed+150) || load.Load() != 118 {
 			t.Fatalf("%s 未按详情升级并成对写入，错误 %v，调度状态 %+v", name, err, saved)
@@ -1547,5 +1564,25 @@ func TestSchedulerDetailBudgetRotatesAcrossCycles(t *testing.T) {
 			t.Fatal(err)
 		}
 		state = reloaded
+	}
+}
+
+func TestLatestScoreModelStableAcrossInputOrder(t *testing.T) {
+	now := time.Now().Truncate(time.Millisecond)
+	ms, price := int64(55), 0.01
+	a := scoreSample{ID: "99", AccountID: "7", Model: "a", CreatedAt: now, FirstTokenMS: &ms, UpstreamRatio: &price}
+	b := a
+	b.ID, b.Model = "100", "b"
+	c := a
+	c.ID, c.AccountID, c.Model = "10", "8", "c"
+	for i := range 2 {
+		items := []scoreSample{a, b, c}
+		if i%2 == 1 {
+			items[0], items[1] = items[1], items[0]
+		}
+		result := latestScoreModels(recentScorePage{ReadAt: now, Items: items}, scorePolicy{Metric: "first_token_ms"})
+		if result["7"] != "b" || result["8"] != "c" {
+			t.Fatal("相同时间的账单结果不稳定")
+		}
 	}
 }

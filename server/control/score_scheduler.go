@@ -528,6 +528,10 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 			directoryCancel()
 			if accountsErr != nil {
 				directoryErr, directoryFailure = accountsErr, "读取完整账户目录失败，本轮未完成"
+			} else if len(accounts) == 0 {
+				// 已开启的规则至少有一个已确认目标。空目录不应触发新补测或被报告为完整周期。
+				directoryFailure = "账户目录为空，本轮未完成"
+				directoryErr = issue(409, "empty_directory", directoryFailure)
 			} else {
 				details, cancelDetails := context.WithTimeout(ctx, scoreDetailBudget)
 				initial.refreshTargets(details, accounts, func(id string) (nativeAccount, error) {
@@ -582,12 +586,18 @@ func (s *Server) runScoreScheduler(parent context.Context) time.Time {
 	}
 	if directoryErr != nil {
 		slog.Warn("评分调度账户目录不可用", "code", asIssue(directoryErr).Code)
-		if !directoryCanUseSavedTargets || len(initial.Targets) == 0 {
-			if err := s.pauseScoreCycle(ctx, initial.Revision, started, interval, directoryFailure); err != nil && parent.Err() == nil {
-				slog.Warn("评分调度无法记录账户目录失败状态", "code", asIssue(err).Code)
+	}
+	if !directoryCanUseSavedTargets || len(initial.Targets) == 0 {
+		if directoryFailure == "" {
+			directoryFailure = "无可用调度目标，本轮未完成"
+			if readErr != nil {
+				directoryFailure = asIssue(readErr).Message
 			}
-			return started.Add(interval)
 		}
+		if err := s.pauseScoreCycle(ctx, initial.Revision, started, interval, directoryFailure); err != nil && parent.Err() == nil {
+			slog.Warn("评分调度无法记录账户目录失败状态", "code", asIssue(err).Code)
+		}
+		return started.Add(interval)
 	}
 	// 每次只锁一个账户，逐项保存结果。关停成功后，正在排队的旧任务不能再写入。
 	for offset := range initial.Targets {
