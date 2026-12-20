@@ -937,6 +937,8 @@ func (s *Server) applyScoreTarget(ctx context.Context, panel localPanel, p score
 		return d
 	}
 	if len(rows) == 0 {
+		// 没有样本时仍然完成本周期检查。保留周期资格标记，覆盖页才能区分“已检查但暂无样本”和“未纳入周期”。
+		d.CycleEligible = true
 		if p.Model == scoreAllModels && t.Model == "" {
 			d.Reason = "未配置可用评分模型"
 			return d
