@@ -29,6 +29,10 @@ assert_missing() {
 
 export FAKE_CONTAINER_STATE="${STATE_DIR}"
 export PATH="${TEST_DIR}/fixtures/bin:${PATH}"
+# Linux 运行器补齐 BSD stat 和 plutil 的参数语义，Mac 直接验证原生工具。
+if [[ "$(uname -s)" == Linux ]]; then
+    export PATH="${TEST_DIR}/fixtures/linux:${PATH}"
+fi
 export SUB2API_ENV_FILE="${ENV_FILE}"
 
 mkdir -p "${STATE_DIR}"
