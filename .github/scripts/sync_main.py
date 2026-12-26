@@ -59,15 +59,25 @@ def synchronize(*, bootstrap=False):
                 "个人 main 不是组织主线上的快进起点")
         for sha in commits:
             check_merge(sha)
-    if bootstrap:
-        # 首次安装只更新工作流所在的 main，后续标签和发布由云端任务自动同步。
-        missing = []
-    # 标签必须指向已同步主线的提交，禁止复制未合入的临时分支。
-    for ref in missing:
+    releases = [r for r in api(SOURCE, "releases?per_page=100", pages=True) if not r["draft"]]
+    published = {TAG + release["tag_name"] for release in releases}
+    tags = sorted(ref for ref in source if ref.startswith(TAG))
+    require(published <= set(tags), "已发布版本没有对应标签")
+    if tags:
+        # 仅取得对象，不改动本地标签。包含两仓已共享的标签，以防事后补发越界版本。
+        git("fetch", "--no-tags", url(SOURCE), *tags)
+    for ref in tags:
         git("check-ref-format", ref)
-        git("fetch", "--no-tags", url(SOURCE), ref)
-        require(git("rev-parse", "FETCH_HEAD") == source[ref], "组织标签在核验期间变化")
-        ancestor(git("rev-parse", source[ref] + "^{commit}"), target)
+        commit = git("rev-parse", "--verify", source[ref] + "^{commit}")
+        try:
+            ancestor(commit, target)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 1 or ref in missing or ref in published:
+                raise RuntimeError(f"标签不在已合入主线上，拒绝同步 {ref}") from exc
+            # 历史上双方已有、组织未发布的孤立标签只记录，不推送或发布。
+            print(f"保留原有非主线标签 {ref}，不参与镜像")
+    if bootstrap:
+        missing = []
     if missing or dest[MAIN] != target:
         require(refs(SOURCE) == source and refs(DEST) == dest, "推送前远端已变化")
         changes = ([MAIN] if dest[MAIN] != target else []) + missing
@@ -80,13 +90,21 @@ def synchronize(*, bootstrap=False):
     print(f"main {target}，本轮新增标签 {len(missing)}")
     if bootstrap:
         return
-    releases = api(SOURCE, "releases?per_page=100", pages=True)
-    for release in sorted((r for r in releases if not r["draft"]), key=lambda r: r["published_at"]):
-        ref = TAG + release["tag_name"]
-        require(ref in source, "已发布版本没有对应标签")
-        require(refs(SOURCE).get(MAIN) == target == refs(DEST).get(MAIN), "发布前主分支发生变化")
-        mirror_release(release)
-        print(f"已核对 Release {release['tag_name']}")
+    pending = []
+    for release in sorted(releases, key=lambda r: r["published_at"]):
+        tag = release["tag_name"]
+        ref = TAG + tag
+        org, personal = refs(SOURCE), refs(DEST)
+        require(org.get(MAIN) == target == personal.get(MAIN)
+                and org.get(ref) == source[ref] == personal.get(ref), "发布前主分支或标签发生变化")
+        try:
+            if mirror_release(release):
+                print(f"已核对 Release {tag}")
+                continue
+        except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
+            print(f"未能验证 {tag}，错误类型 {type(error).__name__}")
+        pending.append(tag)
+    require(not pending, f"存在未就绪或冲突的版本 {pending}")
 
 
 if __name__ == "__main__":

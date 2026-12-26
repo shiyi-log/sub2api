@@ -16,16 +16,26 @@ class MirrorReleaseTests(unittest.TestCase):
             "published_at": "2026-12-26T00:00:00Z", "updated_at": "2026-12-26T00:00:00Z",
         }
         self.asset = {
-            "id": 11, "name": "SHA256SUMS", "state": "uploaded", "size": 3,
+            "id": 11, "name": "app.tar.gz", "state": "uploaded", "size": 3,
             "digest": "sha256:" + hashlib.sha256(b"abc").hexdigest(),
         }
-        self.origin = [self.asset]
+        self.text = (self.asset["digest"][7:] + "  app.tar.gz\n").encode()
+        self.marker = {
+            "id": 12, "name": "SHA256SUMS", "state": "uploaded", "size": len(self.text),
+            "digest": "sha256:" + hashlib.sha256(self.text).hexdigest(),
+        }
+        self.origin = [self.asset, self.marker]
         self.target = None
         self.existing = []
         self.actions = []
         self.refs = {mirror.SOURCE: "1" * 40, mirror.DEST: "1" * 40}
         self.latest = False
         self.enterContext(patch.object(mirror, "_api", self.api))
+        self.enterContext(patch.object(mirror, "_gh", self.download))
+
+    def download(self, endpoint, *args, stdout):
+        self.assertEqual(endpoint, "repos/shiyi-work/sub2api/releases/assets/12")
+        stdout.write(self.text)
 
     def api(self, repo, path, method="GET", payload=None, pages=False):
         if path.startswith("git/ref/tags/"):
@@ -57,12 +67,12 @@ class MirrorReleaseTests(unittest.TestCase):
 
     def sync(self):
         with patch.object(mirror, "_copy", self.upload):
-            mirror.mirror_release(self.source)
+            return mirror.mirror_release(self.source)
 
     def test_exact_release_twice(self):
-        self.sync()
-        self.sync()
-        self.assertEqual(self.actions, ["POST", "SHA256SUMS", "PATCH"])
+        self.assertTrue(self.sync())
+        self.assertTrue(self.sync())
+        self.assertEqual(self.actions, ["POST", "SHA256SUMS", "app.tar.gz", "PATCH"])
         self.assertTrue(self.latest)
         self.assertEqual(mirror._metadata(self.source), mirror._metadata(self.target))
 
@@ -73,11 +83,10 @@ class MirrorReleaseTests(unittest.TestCase):
         self.assertFalse(self.latest)
 
     def test_resume_own_draft(self):
-        self.origin.append(dict(self.asset, id=12, name="app.tar.gz"))
         with patch.object(mirror, "_copy", side_effect=[None, RuntimeError()]):
             with self.assertRaises(RuntimeError):
                 mirror.mirror_release(self.source)
-        self.existing.append(dict(self.asset, id=101))
+        self.existing.append(dict(self.marker, id=101))
         self.sync()
         self.assertEqual(self.actions, ["POST", "app.tar.gz", "PATCH"])
 
@@ -100,7 +109,7 @@ class MirrorReleaseTests(unittest.TestCase):
         self.assertEqual(self.actions, [])
 
     def test_invalid_inputs(self):
-        for changes in ({"state": "starter"}, {"digest": None}, {"name": "../file"}, {"size": -1}):
+        for changes in ({"name": "../file"}, {"size": -1}):
             self.origin = [dict(self.asset, **changes)]
             with self.assertRaises(RuntimeError):
                 self.sync()
@@ -112,6 +121,54 @@ class MirrorReleaseTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.sync()
         self.assertEqual(self.actions, [])
+
+    def test_wait_until_manifest_and_files_are_complete(self):
+        for items in (
+            [], [self.asset], [self.marker],
+            [self.asset, dict(self.marker, state="starter")],
+            [self.marker, dict(self.asset, digest=None)],
+            [self.marker, self.asset, dict(self.asset, id=13, name="extra")],
+            [self.marker, self.asset, dict(self.marker, id=13, name="checksums.txt")],
+        ):
+            self.origin = items
+            self.assertIs(self.sync(), False)
+            self.assertEqual(self.actions, [])
+        self.origin = [self.asset, self.marker]
+        self.assertTrue(self.sync())
+        self.assertFalse(self.target["draft"])
+
+    def test_manifest_must_list_exact_names_and_digests(self):
+        original = self.text
+        for payload in (
+            b"", b"corrupt", original * 2, original.replace(b"app.tar.gz", b"../app.tar.gz"),
+            original + b"0" * 64 + b"  missing\n", b"0" * 64 + b"  app.tar.gz\n",
+        ):
+            self.text = payload
+            self.marker.update(size=len(payload), digest="sha256:" + hashlib.sha256(payload).hexdigest())
+            self.assertIs(self.sync(), False)
+            self.assertEqual(self.actions, [])
+        self.text = original.replace(b"  ", b" *").replace(b"\n", b"\r\n")
+        self.marker.update(name="checksums.txt", size=len(self.text),
+                           digest="sha256:" + hashlib.sha256(self.text).hexdigest())
+        self.assertTrue(self.sync())
+
+    def test_checksum_file_itself_must_be_verified(self):
+        self.text = self.text.upper()
+        with self.assertRaises(RuntimeError):
+            self.sync()
+        self.assertEqual(self.actions, [])
+
+    def test_upload_starts_during_mirror(self):
+        def upload(item, rid):
+            self.upload(item, rid)
+            if item["name"] == "app.tar.gz":
+                self.origin.append(dict(self.asset, id=13, name="extra", state="starter"))
+        with patch.object(mirror, "_copy", upload):
+            self.assertIs(mirror.mirror_release(self.source), False)
+        self.assertTrue(self.target["draft"])
+        self.origin.pop()
+        self.assertTrue(self.sync())
+        self.assertFalse(self.target["draft"])
 
     def test_source_moves_during_copy(self):
         def move(item, rid):
@@ -132,7 +189,7 @@ class MirrorReleaseTests(unittest.TestCase):
 
     def test_latest_reconciled_without_reupload(self):
         self.target = dict(self.source, id=9)
-        self.existing = [dict(self.asset, id=101)]
+        self.existing = [dict(self.asset, id=101), dict(self.marker, id=102)]
         self.sync()
         self.assertTrue(self.latest)
         self.assertEqual(self.actions, ["PATCH"])

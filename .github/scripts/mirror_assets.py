@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 SOURCE = "shiyi-work/sub2api"
 DEST = "shiyi-log/sub2api"
+CHECKSUM_NAMES = {"sha256sums", "sha256sums.txt", "checksums.txt", "checksums.sha256"}
 
 
 def _check(ok, reason):
@@ -58,9 +59,48 @@ def _asset(item):
 
 def _assets(repo, rid):
     items = _api(repo, f"releases/{rid}/assets?per_page=100", pages=True)
+    if repo == SOURCE and any(x["state"] != "uploaded" or not x.get("digest") for x in items):
+        # 不过滤上传中的单项，否则其余附件可能恰好满足旧清单。
+        return {}
     results = {_asset(item)[0]: item for item in items}
     _check(len(results) == len(items) == len({_id(item) for item in items}), "附件分页存在重复项")
     return results
+
+
+def _download(item, path):
+    _, size, digest = _asset(item)
+    with path.open("xb") as out:
+        _gh(f"repos/{SOURCE}/releases/assets/{_id(item)}", "-H", "Accept: application/octet-stream", stdout=out)
+    with path.open("rb") as stream:
+        actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+    _check(path.stat().st_size == size and actual == digest, "组织附件下载校验失败")
+
+
+def _complete(assets):
+    """组织发布后仍可能在上传。清单自身的摘要及所有其他附件必须逐项一致。"""
+    markers = [name for name in assets if name.casefold() in CHECKSUM_NAMES]
+    if len(markers) != 1 or len(assets) < 2:
+        return False
+    marker = markers[0]
+    expected = {n: item["digest"] for n, item in assets.items() if n != marker}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "checksums"
+        _download(assets[marker], path)
+        with path.open("rb") as stream:
+            # 原名逐字匹配，清单内容绝不作为本地路径或命令使用。
+            for line in stream:
+                if not line.strip():
+                    continue
+                match = re.fullmatch(rb"([0-9a-fA-F]{64}) [ *](.+)", line.rstrip(b"\r\n"))
+                if not match:
+                    return False
+                try:
+                    name = match[2].decode("utf-8")
+                except UnicodeDecodeError:
+                    return False
+                if expected.pop(name, None) != "sha256:" + match[1].decode("ascii").lower():
+                    return False
+        return not expected
 
 
 def _copy(item, rid):
@@ -68,11 +108,7 @@ def _copy(item, rid):
     # 路径固定，文件名仅作查询参数。禁止采用 Release 返回的动态上传地址。
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "asset"
-        with path.open("xb") as out:
-            _gh(f"repos/{SOURCE}/releases/assets/{_id(item)}", "-H", "Accept: application/octet-stream", stdout=out)
-        with path.open("rb") as stream:
-            actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-        _check(path.stat().st_size == size and actual == digest, "组织附件下载校验失败")
+        _download(item, path)
         url = f"https://uploads.github.com/repos/{DEST}/releases/{rid}/assets?name={quote(name, safe='')}"
         response = _gh(url, "--method", "POST", "--input", str(path),
                        "-H", "Content-Type: application/octet-stream", stdout=subprocess.PIPE)
@@ -98,8 +134,8 @@ def _draft(rid, expected):
            and _metadata(item) == expected, "个人草稿已变化或不属于当前同步")
 
 
-def mirror_release(release: dict) -> None:
-    """仅续传本同步器创建的草稿。已发布内容只核验，不替换同名文件。"""
+def mirror_release(release: dict) -> bool:
+    """未就绪返回 False。仅续传本同步器创建的草稿，不覆盖已发布的内容。"""
     sid = _id(release)
     tag, title, body, prerelease = _metadata(release)
     _check(release["draft"] is False and release["published_at"] and type(prerelease) is bool, "组织版本未发布")
@@ -109,6 +145,8 @@ def mirror_release(release: dict) -> None:
     _check(_id(origin) == sid and not origin["draft"] and origin["published_at"]
            and _metadata(origin) == _metadata(release), "组织版本已变化")
     source = _assets(SOURCE, sid)
+    if not _complete(source):
+        return False
     manifest = {_asset(x) for x in source.values()}
     matches = [x for x in _api(DEST, "releases?per_page=100", pages=True) if x["tag_name"] == tag]
     _check(len(matches) <= 1, "个人仓存在同名版本冲突")
@@ -134,10 +172,11 @@ def mirror_release(release: dict) -> None:
         _check(_metadata(target) == _metadata(origin), "个人已发布版本信息冲突")
     _check({_asset(x) for x in _assets(DEST, rid).values()} == manifest, "两仓附件清单不一致")
     now = _api(SOURCE, f"releases/{sid}")
-    _check(_id(now) == sid and now["updated_at"] == origin["updated_at"] and not now["draft"]
-           and _metadata(now) == _metadata(origin)
-           and {_asset(x) for x in _assets(SOURCE, sid).values()} == manifest
+    _check(_id(now) == sid and not now["draft"] and _metadata(now) == _metadata(origin)
            and _tags(tag) == ref, "组织版本或标签已变化")
+    # 发布前复查清单本身和所有附件的摘要，变化后留待下次完整重新核验。
+    if now["updated_at"] != origin["updated_at"] or {_asset(x) for x in _assets(SOURCE, sid).values()} != manifest:
+        return False
     latest = not prerelease and _id(_api(SOURCE, "releases/latest")) == sid
     if target["draft"]:
         _draft(rid, draft_metadata)
@@ -150,3 +189,4 @@ def mirror_release(release: dict) -> None:
            and {_asset(x) for x in _assets(DEST, rid).values()} == manifest, "发布回读不一致")
     if latest:
         _check(_id(_api(DEST, "releases/latest")) == rid, "个人仓库最新版未对齐")
+    return True

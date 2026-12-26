@@ -23,10 +23,10 @@ class ReviewTests(unittest.TestCase):
                                   display_title="ready", status="completed", conclusion="success",
                                   check_suite_id=suite))
             for name in jobs:
-                self.checks.append(dict(name=name, head_sha="commit", started_at="2026-01-02",
+                self.checks.append(dict(id=len(self.checks) + 1, name=name, head_sha="commit", started_at="2026-01-02",
                                         app={"id": sync.ACTIONS}, check_suite={"id": suite},
                                         conclusion="success", status="completed"))
-        self.checks.append(dict(name="PR Agent - Review", head_sha="commit", started_at="2026-01-02",
+        self.checks.append(dict(id=99, name="PR Agent - Review", head_sha="commit", started_at="2026-01-02",
                                 app={"id": sync.APP}, conclusion="success", status="completed"))
         self.enterContext(patch.object(sync, "api", side_effect=self.api))
 
@@ -34,14 +34,48 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(sync.SOURCE, repo)
         if path == "commits/merged/pulls?per_page=100":
             return [self.pr]
-        if path.startswith("commits/commit/check-runs?"):
-            return {"total_count": len(self.checks), "check_runs": self.checks}
-        if path.startswith("actions/runs?"):
-            return {"total_count": len(self.runs), "workflow_runs": self.runs}
-        self.fail(path)
+        root, _, page = path.partition("&page=")
+        if root == "commits/commit/check-runs?filter=latest&per_page=100":
+            field, items = "check_runs", self.checks
+        elif root == "actions/runs?event=pull_request&head_sha=commit&per_page=100":
+            field, items = "workflow_runs", self.runs
+        else:
+            self.fail(path)
+        start = (int(page or 1) - 1) * 100
+        return {"total_count": len(items), field: items[start:start + 100]}
 
     def test_org_review(self):
         sync.check_merge("merged")
+
+    def test_required_review_and_workflow_on_second_pages(self):
+        # 将指定 App 和最后一个必需工作流分别放在第 101 条。
+        self.checks[-1:-1] = [dict(self.checks[0], id=i, name=f"extra-{i}")
+                               for i in range(100, 201 - len(self.checks))]
+        self.runs[-1:-1] = [dict(self.runs[0], id=i, path=f"other-{i}") for i in range(100, 199)]
+        self.assertEqual((len(self.checks), len(self.runs)), (101, 101))
+        sync.check_merge("merged")
+        for items in (self.checks, self.runs):
+            with self.subTest(items=items[-1]["id"]), patch.dict(items[-1], {"id": items[0]["id"]}):
+                with self.assertRaisesRegex(RuntimeError, "重复"):
+                    sync.check_merge("merged")
+
+    def test_second_page_failure_prevents_sync(self):
+        self.checks.extend(dict(self.checks[0], id=i, name=f"extra-{i}")
+                           for i in range(100, 201 - len(self.checks)))
+        self.checks[100]["conclusion"] = "failure"
+        with self.assertRaisesRegex(RuntimeError, "失败"):
+            sync.check_merge("merged")
+
+    def test_incomplete_or_changed_page_rejected(self):
+        for field in ("workflow_runs", "check_runs"):
+            first = {"total_count": 101, field: [{"id": i} for i in range(1, 101)]}
+            for second in ({"total_count": 101, field: []},
+                           {"total_count": 102, field: [{"id": 101}]},
+                           {"total_count": 101, field: [{}]},
+                           {"message": "unavailable"}):
+                with self.subTest(field=field, page=second), patch.object(sync, "api", side_effect=[first, second]):
+                    with self.assertRaises(RuntimeError):
+                        sync.paged_records("test?head_sha=commit", field)
 
     def test_wrong_head_or_app(self):
         for changed in ({"app": {"id": 99}}, {"head_sha": "other"}, {"conclusion": "failure"}):

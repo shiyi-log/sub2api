@@ -114,6 +114,26 @@ class MirrorTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), self.assertRaises(RuntimeError):
             sync.synchronize(bootstrap=True)
 
+    def test_shared_off_main_tag_never_becomes_a_release(self):
+        self.commit("unmerged")
+        sync.git("tag", "stale")
+        for repo in self.urls.values():
+            sync.git("push", "-q", repo, "refs/tags/stale")
+        sync.git("switch", "-q", "--detach", self.start)
+        sync.synchronize()
+        self.releases = [{"tag_name": "stale", "draft": False, "published_at": "2026-01-02"}]
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.release.assert_not_called()
+
+    def test_pending_version_does_not_block_later_release(self):
+        self.advance()
+        self.releases[1].update(draft=False, published_at="2026-01-03")
+        self.release.side_effect = [False, True]
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.assertEqual(self.release.call_count, 2)
+
     def test_wrong_repo_and_stale_job(self):
         for key in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_EVENT_NAME", "GITHUB_REF"):
             with patch.dict(os.environ, {key: "wrong"}), self.assertRaises(RuntimeError):
