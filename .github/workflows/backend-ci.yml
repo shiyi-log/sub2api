@@ -9,8 +9,8 @@ permissions:
 
 jobs:
   shell:
-    # Apple 容器生命周期由固定测试替身执行。保留 macOS 15 的系统工具链。
-    runs-on: macos-15-intel
+    # 这里只运行部署脚本和容器命令替身，真实 macOS 行为另在 Mac 验证。
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts

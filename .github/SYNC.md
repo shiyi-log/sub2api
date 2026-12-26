@@ -31,7 +31,7 @@ gh workflow run sync-shiyi-work-main.yml --repo shiyi-log/sub2api --ref main
 python3 -B .github/scripts/install_sync_review_agent.py
 ```
 
-云端使用个人仓库内置令牌，无需长期令牌、Mac 登录会话或本机定时建单程序。旧 `cc.shiyi.sub2api-sync-review` LaunchAgent 应在切换后停用。组织 PR 的 `release-helpers` 作业运行镜像离线测试。Mac 上可运行以下命令。
+云端使用个人仓库内置令牌，无需长期令牌、Mac 登录会话或本机定时建单程序。旧 `cc.shiyi.sub2api-sync-review` LaunchAgent 应在切换后停用。组织 PR 的 `release-helpers` 作业运行镜像离线测试。组织 `shell` 作业在 Ubuntu 运行部署脚本验证，Apple 容器用例使用测试替身。发布前在 Mac 同步运行该作业的全部 Bash 和 sh 命令，单独记录结果，不能据此推断已运行真实 Apple 容器。Mac 上可运行以下命令。
 
 ```sh
 python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
