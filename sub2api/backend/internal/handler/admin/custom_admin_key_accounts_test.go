@@ -29,6 +29,11 @@ func TestScopedAdminAccountDTORedactsSecretsAndForeignGroups(t *testing.T) {
 		t.Fatalf("泄漏敏感字段: %s", s)
 	}
 	require.Contains(t, s, `"load_factor":4`)
+	a.LoadFactor = nil
+	withoutLoad, err := json.Marshal(scopedAdminAccountDTO(a, p))
+	require.NoError(t, err)
+	require.Contains(t, string(withoutLoad), `"load_factor":null`)
+	require.NotContains(t, string(withoutLoad), "SECRET")
 	require.Contains(t, s, `"credentials":{"model_mapping":{"alias":"target"}}`)
 	if !strings.Contains(s, `"group_ids":[1]`) {
 		t.Fatalf("泄漏越权组: %s", s)

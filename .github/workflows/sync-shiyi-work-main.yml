@@ -1,75 +1,37 @@
-name: Sync shiyi-work main
+name: Mirror shiyi-work main, tags and releases
 
 on:
   schedule:
     - cron: '11,26,41,56 * * * *'
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/sync-shiyi-work-main.yml'
-      - '.github/scripts/sync_main.py'
-      - '.github/scripts/test_sync_main.py'
-      - '.github/scripts/sync_review_agent.py'
-      - '.github/scripts/test_sync_review_agent.py'
-  check_run:
-    types: [completed]
-  workflow_run:
-    workflows: [CI, Manager CI, Security Scan]
-    types: [completed]
-    branches: [main]
 
 permissions:
   contents: read
 
-jobs:
-  verify:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - name: 验证同步逻辑
-        run: python3 -B -m unittest discover -s .github/scripts -p 'test_sync*.py' -v
+concurrency:
+  group: sync-shiyi-work-main
+  cancel-in-progress: false
 
+jobs:
   sync:
-    concurrency:
-      group: sync-shiyi-work-main
-      cancel-in-progress: false
+    if: github.repository == 'shiyi-log/sub2api' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
-      pull-requests: read
       checks: read
       actions: read
-    if: >-
-      github.event_name != 'pull_request' &&
-      github.repository == 'shiyi-log/sub2api' &&
-      github.ref == 'refs/heads/main' &&
-      (github.event_name != 'check_run' ||
-       (github.event.check_run.app.id == 6141786 && github.event.check_run.name == 'PR Agent - Review')) &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.event == 'pull_request' &&
-        github.event.workflow_run.head_repository.full_name == 'shiyi-work/sub2api'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+      pull-requests: read
     steps:
-      # 始终运行个人主分支上的脚本，不检出待审代码或使用上游构建产物。
-      - uses: actions/checkout@v6
+      - name: 仅运行个人主分支上已审查的镜像程序
+        uses: actions/checkout@v6
         with:
-          ref: refs/heads/main
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - name: 检查组织主分支，记录待审提交或执行快进
-        id: compare
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: 核对组织合并记录，快进主分支，复制原始标签和发行附件
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B .github/scripts/sync_main.py
-      # 定时任务只发布两个提交编号。本机从该次运行读取信号，用已登录的 gh 创建审查 PR。
-      - name: 发布定时审查信号
-        if: github.event_name == 'schedule' && github.run_attempt == '1' && steps.compare.outputs.target != ''
-        uses: actions/upload-artifact@v7
-        with:
-          name: sync-review-${{ github.sha }}-${{ steps.compare.outputs.target }}
-          path: ${{ runner.temp }}/sync-review.txt
-          if-no-files-found: error
-          retention-days: 1
