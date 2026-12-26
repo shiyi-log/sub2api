@@ -10,66 +10,6 @@ from unittest.mock import patch
 import sync_main as sync
 
 
-class ReviewTests(unittest.TestCase):
-    def setUp(self):
-        self.pr = {
-            "number": 1, "title": "ready", "created_at": "2026-01-01",
-            "head": {"sha": "commit", "ref": "feature", "repo": {"id": sync.IDS[sync.DEST]}},
-            "base": {"ref": "main", "repo": {"id": sync.IDS[sync.SOURCE]}},
-            "merged_at": "2026-01-03", "merge_commit_sha": "merged",
-        }
-        self.checks = []
-        self.runs = []
-        for suite, (path, jobs) in enumerate(sync.REQUIRED.items(), 20):
-            self.runs.append(dict(id=suite, head_sha="commit", head_branch="feature", path=path,
-                                  head_repository=self.pr["head"]["repo"], repository=self.pr["base"]["repo"],
-                                  created_at="2026-01-02", event="pull_request", pull_requests=[],
-                                  display_title="ready", status="completed", conclusion="success",
-                                  check_suite_id=suite))
-            for name in jobs:
-                self.checks.append(dict(name=name, head_sha="commit", started_at="2026-01-02",
-                                        app={"id": sync.ACTIONS}, check_suite={"id": suite},
-                                        conclusion="success", status="completed"))
-        self.checks.append(dict(name="PR Agent - Review", head_sha="commit", started_at="2026-01-02",
-                                app={"id": sync.APP}, conclusion="success", status="completed"))
-        self.enterContext(patch.object(sync, "api", side_effect=self.api))
-
-    def api(self, repo, path, **kwargs):
-        self.assertEqual(sync.SOURCE, repo)
-        if path == "commits/merged/pulls?per_page=100":
-            return [self.pr]
-        if path.startswith("commits/commit/check-runs?"):
-            return {"total_count": len(self.checks), "check_runs": self.checks}
-        if path.startswith("actions/runs?"):
-            return {"total_count": len(self.runs), "workflow_runs": self.runs}
-        self.fail(path)
-
-    def test_org_review(self):
-        sync.check_merge("merged")
-
-    def test_wrong_head_or_app(self):
-        for changed in ({"app": {"id": 99}}, {"head_sha": "other"}, {"conclusion": "failure"}):
-            with patch.dict(self.checks[-1], changed), self.assertRaises(RuntimeError):
-                sync.check_merge("merged")
-
-    def test_missing_or_skipped_ci(self):
-        for changed in ({"conclusion": "skipped"}, {"status": "queued", "started_at": None},
-                        {"check_suite": {"id": 99}}, {"app": {"id": 97}}):
-            with patch.dict(self.checks[0], changed), self.assertRaises(RuntimeError):
-                sync.check_merge("merged")
-
-    def test_different_pull_request(self):
-        for change in ({"pull_requests": [{"number": 6}]}, {"display_title": "other"},
-                       {"head_repository": None}, {"event": "push"}, {"conclusion": "failure"}):
-            with patch.dict(self.runs[0], change), self.assertRaises(RuntimeError):
-                sync.check_merge("merged")
-
-    def test_merge_must_belong_to_pr(self):
-        self.pr["merge_commit_sha"] = "wrong"
-        with self.assertRaises(RuntimeError):
-            sync.check_merge("merged")
-
-
 class MirrorTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

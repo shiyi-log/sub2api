@@ -25,12 +25,10 @@
 gh workflow run sync-shiyi-work-main.yml --repo shiyi-log/sub2api --ref main
 ```
 
-首次启用时，旧个人 main 还没有新版工作流。先在包含组织已审合并提交的干净本地 main 上使用已登录的仓库所有者身份安装。日后如果 GitHub 内置令牌拒绝更新工作流文件，也使用此入口核对并快进。安装命令仅快进个人 main。标签和发布由云端镜像任务同步。
+首次启用时，旧个人 main 还没有新版工作流。先在包含组织已审合并提交的干净本地 main 上使用已登录的仓库所有者身份安装。日后如果 GitHub 内置令牌拒绝更新工作流文件，也使用此入口核对并快进。原安装入口现核对个人仓库所有者与工作流状态，快进个人 main，只启用并触发镜像工作流。标签和发布由云端镜像任务同步。
 
 ```sh
-python3 -B .github/scripts/sync_main.py --bootstrap
-gh workflow enable sync-shiyi-work-main.yml --repo shiyi-log/sub2api
-gh workflow run sync-shiyi-work-main.yml --repo shiyi-log/sub2api --ref main
+python3 -B .github/scripts/install_sync_review_agent.py
 ```
 
 云端使用个人仓库内置令牌，无需长期令牌、Mac 登录会话或本机定时建单程序。旧 `cc.shiyi.sub2api-sync-review` LaunchAgent 应在切换后停用。组织 PR 的 `release-helpers` 作业运行镜像离线测试。Mac 上可运行以下命令。
