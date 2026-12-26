@@ -1,273 +1,140 @@
-"""以临时 Git 仓库验证分支历史，GitHub API 只使用本地模拟数据。"""
+"""以独立本地仓库演练镜像，不接触 GitHub 或开发者工作树。"""
 
-import io
 import os
 import tempfile
 import unittest
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
 import sync_main as sync
 
 
-class MainSyncTests(unittest.TestCase):
-    def setUp(self) -> None:
+class MirrorTests(unittest.TestCase):
+    def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(chdir(root))
-        self.enterContext(redirect_stdout(io.StringIO()))
-        self.enterContext(
-            patch.dict(
-                os.environ,
-                {
-                    "GITHUB_REPOSITORY": sync.PERSONAL,
-                    "GITHUB_REF": sync.BRANCH,
-                    "GIT_AUTHOR_NAME": "test",
-                    "GIT_AUTHOR_EMAIL": "test@example.invalid",
-                    "GIT_COMMITTER_NAME": "test",
-                    "GIT_COMMITTER_EMAIL": "test@example.invalid",
-                },
-            )
-        )
-        self.enterContext(patch.object(sync, "SOURCE", str(root / "org.git")))
-        self.api = self.enterContext(patch.object(sync, "api", side_effect=self.github))
-        for name in ("personal.git", "org.git"):
-            sync.run("git", "init", "--bare", "-q", "-b", "main", name)
-        sync.run("git", "init", "-q", "-b", "main", "work")
-        self.enterContext(chdir(root / "work"))
-        sync.run("git", "remote", "add", "origin", str(root / "personal.git"))
-        self.current = self.commit("base", "origin")
-        self.target = self.commit("upstream", sync.SOURCE)
-        sync.run("git", "switch", "-q", "--detach", self.current)
-        self.pr = {
-            "number": 42,
-            "title": "审查任务 42",
-            "created_at": "2026-12-01T10:00:00Z",
-            "state": "open",
-            "draft": False,
-            "mergeable_state": "clean",
-            "head": {"repo": {"full_name": sync.UPSTREAM}, "sha": self.target, "ref": "main"},
-            "base": {"sha": self.current, "ref": "main"},
-        }
-        self.review = {
-            "id": 500,
-            "name": sync.REVIEW_NAME,
-            "app": {"id": sync.REVIEW_APP},
-            "head_sha": self.target,
-            "status": "completed",
-            "conclusion": "success",
-        }
-        self.runs = [
-            {
-                "event": "pull_request",
-                "repository": {"full_name": sync.PERSONAL},
-                "head_repository": {"full_name": sync.UPSTREAM},
-                "head_branch": "main",
-                "head_sha": self.target,
-                "path": path,
-                "created_at": self.pr["created_at"],
-                "display_title": self.pr["title"],
-                "pull_requests": [],
-                "id": i + 1,
-                "check_suite_id": 100 + i,
-                "status": "completed",
-                "conclusion": "success",
-            }
-            for i, path in enumerate(sync.CI_JOBS)
-        ]
-        self.ci = []
-        for item in self.runs:
-            for name in sorted(sync.CI_JOBS[item["path"]]):
-                self.ci.append(
-                    self.review
-                    | {
-                        "id": len(self.ci) + 1000,
-                        "name": name,
-                        "app": {"id": sync.ACTIONS_APP},
-                        "check_suite": {"id": item["check_suite_id"]},
-                    }
-                )
-        self.checks = [self.review, *self.ci]
-        self.pulls = [self.pr]
-        self.output = root / "output"
-        self.signal = root / "sync-review.txt"
-        self.enterContext(
-            patch.dict(
-                os.environ,
-                {
-                    "GITHUB_EVENT_NAME": "schedule",
-                    "GITHUB_RUN_ATTEMPT": "1",
-                    "GITHUB_SHA": self.current,
-                    "RUNNER_TEMP": str(root),
-                    "GITHUB_OUTPUT": str(self.output),
-                },
-            )
-        )
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": sync.DEST, "GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": sync.MAIN,
+            "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        }))
+        self.urls = {repo: str(root / repo.split("/")[0]) for repo in sync.IDS}
+        self.enterContext(patch.object(sync, "url", side_effect=self.urls.__getitem__))
+        self.enterContext(patch.object(sync, "api", side_effect=self.api))
+        self.check = self.enterContext(patch.object(sync, "check_merge"))
+        self.release = self.enterContext(patch.object(sync, "mirror_release"))
+        for path in self.urls.values():
+            sync.git("init", "--bare", "-q", "-b", "main", path)
+        sync.git("init", "-q", "-b", "main", "work")
+        self.enterContext(chdir("work"))
+        self.start = self.commit("first")
+        for path in self.urls.values():
+            sync.git("push", "-q", path, "main")
+        os.environ["GITHUB_SHA"] = self.start
+        self.releases = []
 
-    @staticmethod
-    def commit(message: str, remote: str) -> str:
-        sync.run("git", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", message)
-        sync.run("git", "push", "-q", remote, f"HEAD:{sync.BRANCH}")
-        return sync.run("git", "rev-parse", "HEAD")
+    def commit(self, msg):
+        sync.git("commit", "-q", "--allow-empty", "-m", msg)
+        return sync.git("rev-parse", "HEAD")
 
-    def github(self, path, *args):
-        if path.startswith("pulls?"):
-            self.assertEqual(args, ("--paginate", "--slurp"))
-            return [self.pulls[:100], self.pulls[100:]]
-        if path.startswith(f"actions/runs?event=pull_request&head_sha={self.target}&"):
-            self.assertEqual(args, ("--paginate", "--slurp"))
-            return [{"total_count": len(self.runs), "workflow_runs": self.runs}]
-        if path.startswith(f"commits/{self.target}/check-runs?"):
-            self.assertEqual(args, ("--paginate", "--slurp"))
-            return [
-                {"total_count": len(self.checks), "check_runs": self.checks[i : i + 100]}
-                for i in range(0, len(self.checks) or 1, 100)
-            ]
-        self.assertFalse(args)
-        if path == "pulls/42":
-            return self.pr
-        self.fail(f"意外的 GitHub 操作 {path}")
+    def api(self, repo, path, **kwargs):
+        if not path:
+            return {"id": sync.IDS[repo], "full_name": repo, "default_branch": "main"}
+        self.assertEqual(repo, sync.SOURCE)
+        self.assertEqual(path, "releases?per_page=100")
+        return self.releases
 
-    def test_only_original_schedule_emits_signal(self) -> None:
-        self.pulls.clear()
-        for change in (
-            {"GITHUB_EVENT_NAME": "workflow_dispatch"},
-            {"GITHUB_EVENT_NAME": "check_run"},
-            {"GITHUB_EVENT_NAME": "workflow_run"},
-            {"GITHUB_RUN_ATTEMPT": "2"},
-            {"GITHUB_SHA": self.target},
-        ):
-            with self.subTest(change=change), patch.dict(os.environ, change):
-                sync.sync()
-                self.assertFalse(self.output.exists())
-                self.assertFalse(self.signal.exists())
-        sync.sync()
-        self.assertEqual(self.output.read_text().strip(), f"target={self.target}")
-        self.assertEqual(self.signal.read_text().splitlines(), [self.current, self.target])
-        self.assertEqual(sync.remote_tip("origin"), self.current)
+    def advance(self):
+        target = self.commit("release")
+        sync.git("tag", "-a", "gateway-v1", "-m", "annotated")
+        sync.git("tag", "simple")
+        sync.git("push", "-q", self.urls[sync.SOURCE], "main", "--tags")
+        sync.git("switch", "-q", "--detach", self.start)
+        self.releases = [{"tag_name": "gateway-v1", "draft": False, "published_at": "2026-01-02"},
+                         {"tag_name": "simple", "draft": True, "published_at": None}]
+        return target
 
-    def test_missing_or_skipped_ci_must_wait(self) -> None:
-        for checks in (
-            [],
-            [self.review],
-            [self.review, *self.ci[1:]],
-            [self.review, *self.ci[1:], self.ci[0] | {"conclusion": "skipped"}],
-            [self.review, *self.ci[1:], self.ci[0] | {"app": {"id": 1}}],
-        ):
-            self.checks = checks
-            sync.sync()
-            self.assertFalse(self.signal.exists())
-            self.assertEqual(sync.remote_tip("origin"), self.current)
+    def test_preserves_tag_object_releases_and_worktree(self):
+        target = self.advance()
+        sync.synchronize()
+        self.check.assert_called_once_with(target)
+        self.release.assert_called_once_with(self.releases[0])
+        self.assertEqual(sync.refs(sync.SOURCE), sync.refs(sync.DEST))
+        self.assertEqual(sync.git("rev-parse", "HEAD"), self.start)
+        self.assertNotEqual(sync.refs(sync.DEST)["refs/tags/gateway-v1"], target)
 
-    def test_ci_identity_and_latest_run(self) -> None:
-        for change in (
-            {"pull_requests": [{"number": 99}]},
-            {"event": "push"},
-            {"display_title": "other"},
-            {"created_at": "2025-01-01T00:00:00Z"},
-            {"check_suite_id": 999},
-            {"head_repository": {"full_name": "unexpected/repo"}},
-            {"head_branch": "other"},
-            {"head_sha": self.current},
-            {"status": "in_progress"},
-            {"conclusion": "action_required"},
-        ):
-            with self.subTest(change=change), patch.dict(self.runs[0], change):
-                self.assertFalse(sync.reviewed(self.target, self.pr))
-        self.runs.append(self.runs[0] | {"id": 9000, "conclusion": "action_required"})
-        self.assertFalse(sync.reviewed(self.target, self.pr))
-        self.runs.pop()
-        self.runs[0].update(pull_requests=[{"number": 42}], display_title="renamed")
-        self.assertTrue(sync.reviewed(self.target, self.pr))
+    def test_divergence_is_not_overwritten(self):
+        self.advance()
+        other = self.commit("personal")
+        os.environ["GITHUB_SHA"] = other
+        sync.git("push", "-q", self.urls[sync.DEST], "HEAD:main")
+        with self.assertRaises(sync.subprocess.CalledProcessError):
+            sync.synchronize()
+        self.assertEqual(sync.refs(sync.DEST), {sync.MAIN: other})
+        self.release.assert_not_called()
 
-    def test_only_reviewed_head_fast_forwards(self) -> None:
-        for change in (
-            {"status": "in_progress"},
-            {"conclusion": "failure"},
-            {"conclusion": "skipped"},
-            {"app": {"id": 1}},
-            {"name": "other"},
-            {"head_sha": self.current},
-        ):
-            with self.subTest(change=change):
-                self.checks = [self.review | change, *self.ci]
-                sync.sync()
-                self.assertEqual(sync.remote_tip("origin"), self.current)
-        self.checks = [self.review | {"conclusion": "neutral"}, *self.ci]
-        sync.sync()
-        self.assertEqual(sync.remote_tip("origin"), self.target)
-        self.assertFalse(self.signal.exists())
+    def test_conflict_stops_before_main(self):
+        self.advance()
+        sync.git("push", "-q", self.urls[sync.DEST], "HEAD:refs/tags/gateway-v1")
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.assertEqual(sync.refs(sync.DEST)[sync.MAIN], self.start)
+        self.release.assert_not_called()
 
-    def test_later_pages_and_duplicate_checks(self) -> None:
-        closed = self.pr | {"state": "closed", "head": self.pr["head"] | {"sha": "old"}}
-        self.pulls = [closed] * 100 + [self.pr | {"state": "closed"}]
-        sync.sync()
-        self.assertFalse(self.signal.exists())
-        self.pulls.append(self.pr)
-        self.checks = [self.review | {"id": i, "name": f"test-{i}"} for i in range(100)] + [
-            self.review,
-            *self.ci,
-        ]
-        self.checks.append(self.checks[0])
-        sync.sync()
-        self.assertEqual(sync.remote_tip("origin"), self.current)
-        self.checks.pop()
-        sync.sync()
-        self.assertEqual(sync.remote_tip("origin"), self.target)
-        self.assertFalse(self.signal.exists())
+    def test_release_after_main_already_matches(self):
+        self.advance()
+        sync.synchronize()
+        self.release.reset_mock()
+        sync.git("switch", "-q", "main")
+        os.environ["GITHUB_SHA"] = sync.git("rev-parse", "HEAD")
+        sync.synchronize()
+        self.release.assert_called_once_with(self.releases[0])
 
-    def test_noop_when_personal_contains_organization(self) -> None:
-        sync.run("git", "switch", "-q", "--detach", self.target)
-        self.commit("equal", "origin")
-        sync.run("git", "push", "-q", sync.SOURCE, f"HEAD:{sync.BRANCH}")
-        sync.sync()
-        ahead = self.commit("ahead", "origin")
-        sync.sync()
-        self.api.assert_not_called()
-        self.assertEqual(sync.remote_tip("origin"), ahead)
+    def test_catch_up_checks_intermediate_merges(self):
+        middle = self.commit("intermediate")
+        self.advance()
+        self.check.side_effect = RuntimeError("intermediate CI failed")
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.check.assert_called_once_with(middle)
+        self.assertEqual(sync.refs(sync.DEST), {sync.MAIN: self.start})
+        self.release.assert_not_called()
 
-    def test_divergence_requests_review_without_merge(self) -> None:
-        self.pulls.clear()
-        ahead = self.commit("diverged", "origin")
-        with patch.dict(os.environ, {"GITHUB_SHA": ahead}):
-            sync.sync()
-        self.assertEqual(self.signal.read_text().splitlines(), [ahead, self.target])
-        self.pulls.append(self.pr)
-        sync.sync()
-        self.assertEqual(sync.remote_tip("origin"), ahead)
+    def test_bootstrap_leaves_tags_and_releases_for_workflow(self):
+        target = self.advance()
+        sync.git("switch", "-q", "main")
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": ""}):
+            sync.synchronize(bootstrap=True)
+        self.assertEqual(sync.refs(sync.DEST), {sync.MAIN: target})
+        self.release.assert_not_called()
 
-    def test_review_and_ci_boundaries(self) -> None:
-        for change in (
-            {"draft": True},
-            {"state": "closed"},
-            {"mergeable_state": "blocked"},
-            {"base": {"ref": "main", "sha": "changed"}},
-        ):
-            with self.subTest(change=change):
-                self.pulls = [self.pr | change]
-                with patch.object(self, "pr", self.pulls[0]):
-                    sync.sync()
-                self.assertEqual(sync.remote_tip("origin"), self.current)
-        self.assertFalse(self.signal.exists())
-        self.pulls = [self.pr]
-        self.checks.append(self.review | {"id": 501, "name": "test", "conclusion": "failure"})
-        sync.sync()
-        self.assertEqual(sync.remote_tip("origin"), self.current)
+    def test_bootstrap_cannot_run_in_actions(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), self.assertRaises(RuntimeError):
+            sync.synchronize(bootstrap=True)
 
-    def test_branch_moved_while_checking(self) -> None:
-        for remote in ("origin", sync.SOURCE):
-            with (
-                self.subTest(remote=remote),
-                patch.object(
-                    sync,
-                    "remote_tip",
-                    side_effect=lambda name, moved=remote: "changed" if name == moved else self.target,
-                ),
-            ):
-                sync.sync()
-            self.assertEqual(sync.remote_tip("origin"), self.current)
+    def test_shared_off_main_tag_never_becomes_a_release(self):
+        self.commit("unmerged")
+        sync.git("tag", "stale")
+        for repo in self.urls.values():
+            sync.git("push", "-q", repo, "refs/tags/stale")
+        sync.git("switch", "-q", "--detach", self.start)
+        sync.synchronize()
+        self.releases = [{"tag_name": "stale", "draft": False, "published_at": "2026-01-02"}]
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.release.assert_not_called()
 
-    def test_other_repositories_are_not_modified(self) -> None:
-        with patch.dict(os.environ, {"GITHUB_REPOSITORY": sync.UPSTREAM}), self.assertRaises(SystemExit):
-            sync.sync()
-        self.api.assert_not_called()
+    def test_pending_version_does_not_block_later_release(self):
+        self.advance()
+        self.releases[1].update(draft=False, published_at="2026-01-03")
+        self.release.side_effect = [False, True]
+        with self.assertRaises(RuntimeError):
+            sync.synchronize()
+        self.assertEqual(self.release.call_count, 2)
+
+    def test_wrong_repo_and_stale_job(self):
+        for key in ("GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_EVENT_NAME", "GITHUB_REF"):
+            with patch.dict(os.environ, {key: "wrong"}), self.assertRaises(RuntimeError):
+                sync.synchronize()

@@ -1,71 +1,40 @@
-"""在 macOS 用户会话安装本机定时服务，不设置登录即运行，也不复制凭据。"""
+"""从已合并的组织 main 首次安装个人镜像，保留旧版 Mac 安装入口。"""
 
 import os
-import plistlib
-import shutil
 import subprocess
-import sys
-from pathlib import Path
 
-LABEL = "cc.shiyi.sub2api-sync-review"
+from mirror_assets import DEST
+from sync_main import MAIN, refs, synchronize
+from sync_review_agent import api, git, require
+
+WORKFLOW = "sync-shiyi-work-main.yml"
 
 
-def install() -> None:
-    if sys.platform != "darwin" or os.getuid() == 0 or sys.version_info < (3, 11):
-        raise SystemExit("请以普通 macOS 用户使用 Python 3.11 或更新版本安装")
-    gh = shutil.which("gh")
-    if not gh:
-        raise SystemExit("请先安装并登录 GitHub CLI")
-    home = Path.home()
-    dest = home / "Library" / "Application Support" / LABEL
-    plist = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-    domain = f"gui/{os.getuid()}"
-    env = {
-        "HOME": str(home),
-        "PATH": f"{Path(gh).parent}:/usr/bin:/bin:/usr/sbin:/sbin",
-        "GH_HOST": "github.com",
-        "GH_PROMPT_DISABLED": "1",
-        "GH_NO_UPDATE_NOTIFIER": "1",
-    }
-    login = subprocess.check_output([gh, "api", "user", "--jq", ".login"], env=env, text=True, timeout=30)
-    if login.strip() != "shiyi-log":
-        raise SystemExit("请先确认当前用户登录了正确的 GitHub 账号")
-
-    dest.mkdir(parents=True, mode=0o700, exist_ok=True)
-    plist.parent.mkdir(parents=True, exist_ok=True)
-    if plist.exists():
-        loaded = subprocess.run(
-            ["launchctl", "print", f"{domain}/{LABEL}"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if loaded.returncode == 0:
-            subprocess.run(["launchctl", "bootout", f"{domain}/{LABEL}"], check=True)
-    for filename in ("sync_main.py", "sync_review_agent.py"):
-        shutil.copyfile(Path(__file__).with_name(filename), dest / filename)
-    # 固定运行安装时的已审源码，避免在切换工作树时执行其他分支上的文件。
-    config = {
-        "Label": LABEL,
-        "ProgramArguments": [
-            "/usr/bin/env",
-            "-i",
-            *(f"{k}={v}" for k, v in env.items()),
-            sys.executable,
-            "-E",
-            "-s",
-            "-B",
-            str(dest / "sync_review_agent.py"),
-        ],
-        "WorkingDirectory": str(dest),
-        "StartInterval": 60,
-        "RunAtLoad": False,
-        "StandardOutPath": str(dest / "review.log"),
-        "StandardErrorPath": str(dest / "error.log"),
-    }
-    plist.write_bytes(plistlib.dumps(config))
-    subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
-    print(f"已安装 {LABEL}，等待定时检查。")
+def install():
+    require(not os.environ.get("GITHUB_ACTIONS"), "只能从已获授权的本机安装")
+    login = subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", "user", "--jq", ".login"], text=True, timeout=30
+    ).strip()
+    require(login == DEST.split("/")[0] and git("symbolic-ref", "HEAD") == MAIN,
+            "请核对个人仓库所有者和当前本地 main")
+    # 保护人工停用的个人 CI，防止镜像标签再次构建或发布。
+    workflows = api(DEST, "actions/workflows?per_page=100")
+    require(workflows["total_count"] == len(workflows["workflows"]), "工作流列表不完整")
+    states = {w["path"]: w["state"] for w in workflows["workflows"]}
+    for name in ("backend-ci", "security-scan", "manager-ci", "release", "cla"):
+        require(states.get(f".github/workflows/{name}.yml") == "disabled_manually",
+                f"个人工作流 {name} 尚未确认停用")
+    synchronize(bootstrap=True)
+    require(refs(DEST)[MAIN] == git("rev-parse", "HEAD"), "安装后个人 main 已变化")
+    path = f"actions/workflows/{WORKFLOW}"
+    workflow = api(DEST, path)
+    require(workflow["path"] == f".github/workflows/{WORKFLOW}", "同步工作流路径不符")
+    if workflow["state"] != "active":
+        subprocess.run(["gh", "workflow", "enable", WORKFLOW, "--repo", DEST], check=True, timeout=60)
+    require(api(DEST, path)["state"] == "active", "镜像工作流未启用")
+    subprocess.run(["gh", "workflow", "run", WORKFLOW, "--repo", DEST, "--ref", "main"],
+                   check=True, timeout=60)
+    print("云端镜像已触发，请核对运行结果及两端标签和发布附件。")
 
 
 if __name__ == "__main__":

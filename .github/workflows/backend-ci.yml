@@ -9,7 +9,8 @@ permissions:
 
 jobs:
   shell:
-    runs-on: macos-15
+    # 这里只运行部署脚本和容器命令替身，真实 macOS 行为另在 Mac 验证。
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - name: Check deployment scripts
@@ -23,6 +24,18 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
+    services:
+      scoped-postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_DB: scoped_test
+          POSTGRES_USER: scoped_test
+          POSTGRES_PASSWORD: isolated-test
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U scoped_test -d scoped_test"
+          --health-interval 5s --health-timeout 3s --health-retries 10
     steps:
       - uses: actions/checkout@v6
       - name: Check Docker Compose simple mode environment
@@ -39,6 +52,15 @@ jobs:
       - name: Unit tests
         working-directory: sub2api/backend
         run: make test-unit
+      - name: Verify scoped load factors against PostgreSQL
+        working-directory: sub2api/backend
+        env:
+          SCOPED_ADMIN_TEST_DSN: >-
+            host=127.0.0.1 port=${{ job.services.scoped-postgres.ports['5432'] }}
+            user=scoped_test password=isolated-test dbname=scoped_test sslmode=disable
+        run: |
+          go test -mod=readonly -count=1 -tags=unit -v ./internal/repository ./internal/handler/admin \
+            -run 'TestScopedAdmin(AccountList|AccountDTO|PermissionsPostgres|PermissionsWeekly)'
       - name: Integration tests
         working-directory: sub2api/backend
         run: make test-integration
@@ -91,5 +113,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r sub2api/.github/release-tools/requirements-release.txt
+      - name: Verify main, tag and release mirroring offline
+        run: python -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
       - run: python -m unittest discover -s sub2api/.github/release-tools -p 'test_release_matrix.py'
       - run: bash -n sub2api/.github/release-tools/release-images.sh

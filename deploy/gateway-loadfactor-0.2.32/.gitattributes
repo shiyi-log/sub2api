@@ -1,0 +1,2 @@
+# 统一差异格式的上下文行以空格开头，后面保留 Go 源文件的制表符。
+load-factor-0.2.32.patch -text whitespace=-space-before-tab
