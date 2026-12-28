@@ -17,11 +17,13 @@ class MirrorReleaseTests(unittest.TestCase):
         }
         self.asset = {
             "id": 11, "name": "app.tar.gz", "state": "uploaded", "size": 3,
+            "content_type": "application/x-gtar",
             "digest": "sha256:" + hashlib.sha256(b"abc").hexdigest(),
         }
         self.text = (self.asset["digest"][7:] + "  app.tar.gz\n").encode()
         self.marker = {
             "id": 12, "name": "SHA256SUMS", "state": "uploaded", "size": len(self.text),
+            "content_type": "application/octet-stream",
             "digest": "sha256:" + hashlib.sha256(self.text).hexdigest(),
         }
         self.origin = [self.asset, self.marker]
@@ -76,6 +78,81 @@ class MirrorReleaseTests(unittest.TestCase):
         self.assertTrue(self.latest)
         self.assertEqual(mirror._metadata(self.source), mirror._metadata(self.target))
 
+    def test_upload_preserves_mime_per_asset_including_parameters(self):
+        self.marker["content_type"] = 'text/plain; charset=UTF-8; name="file list"'
+        payloads = {11: b"abc", 12: self.text}
+
+        def gh(endpoint, *args, stdout):
+            header = args[args.index("-H") + 1]
+            if "--input" not in args:
+                self.assertEqual(header, "Accept: application/octet-stream")
+                stdout.write(payloads[int(endpoint.rsplit("/", 1)[1])])
+                return
+            name = endpoint.split("?name=")[1]
+            item = next(x for x in self.origin if x["name"] == name)
+            self.assertEqual(header, "Content-Type: " + item["content_type"])
+            self.assertEqual(Path(args[args.index("--input") + 1]).read_bytes(), payloads[item["id"]])
+            self.upload(item, 9)
+            return json.dumps(self.existing[-1]).encode()
+
+        with patch.object(mirror, "_gh", gh):
+            self.assertTrue(mirror.mirror_release(self.source))
+            self.assertTrue(mirror.mirror_release(self.source))
+        self.assertEqual(self.actions, ["POST", "SHA256SUMS", "app.tar.gz", "PATCH"])
+
+    def test_invalid_mime_never_reaches_download_or_draft(self):
+        for value in (None, 1, "", "  ", "text", "text/*", "text/plain\r\nX-Test: 1",
+                      "text/plain\n", "text/plain; charset=", "text/plain; name=\"a\x00b\""):
+            with self.subTest(value=value), patch.dict(self.asset, content_type=value):
+                with patch.object(mirror, "_gh") as gh, self.assertRaisesRegex(RuntimeError, "MIME"):
+                    self.sync()
+                gh.assert_not_called()
+        del self.marker["content_type"]
+        with self.assertRaisesRegex(RuntimeError, "MIME"):
+            self.sync()
+        self.assertEqual(self.actions, [])
+
+    def test_draft_with_different_mime_is_not_resumed(self):
+        self.target = dict(self.source, name="sub2api-mirror-draft-7", id=9, draft=True, published_at=None)
+        self.existing = [dict(self.asset, content_type="application/octet-stream")]
+        with self.assertRaisesRegex(RuntimeError, "草稿附件冲突"):
+            self.sync()
+        self.assertEqual(self.actions, [])
+
+    def test_mime_only_conflict_never_replaces_or_promotes_published_assets(self):
+        self.target = dict(self.source, id=9)
+        self.existing = copy.deepcopy(self.origin)
+        self.existing[0]["content_type"] = "application/octet-stream"
+        with self.assertRaisesRegex(RuntimeError, "附件清单不一致"):
+            self.sync()
+        with self.assertRaisesRegex(RuntimeError, "附件不一致"):
+            mirror.verify_published(self.source, self.target)
+        self.assertEqual(self.actions, [])
+
+    def test_source_mime_changes_during_copy(self):
+        def upload(item, rid):
+            self.upload(item, rid)
+            item["content_type"] = "application/zip"
+
+        with patch.object(mirror, "_copy", upload):
+            self.assertFalse(mirror.mirror_release(self.source))
+        self.assertTrue(self.target["draft"])
+        self.assertNotIn("PATCH", self.actions)
+
+    def test_mime_changes_on_either_side_after_publish(self):
+        def api(repo, path, method="GET", payload=None, pages=False):
+            result = self.api(repo, path, method, payload, pages)
+            if method == "PATCH":
+                changed[0]["content_type"] = "application/zip"
+            return result
+
+        with patch.object(mirror, "_api", api):
+            for side in (mirror.SOURCE, mirror.DEST):
+                self.target, self.existing = None, []
+                changed = self.origin if side == mirror.SOURCE else self.existing
+                with self.subTest(side=side), patch.dict(self.asset), self.assertRaisesRegex(RuntimeError, "发布回读"):
+                    self.sync()
+
     def test_archive_is_read_only_and_pinned(self):
         self.source.update(id=501181938, tag_name=mirror.ARCHIVE_TAG, target_commitish=mirror.ARCHIVE_COMMIT)
         self.target = dict(self.source, id=486864914)
@@ -94,6 +171,8 @@ class MirrorReleaseTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 mirror.verify_published(self.source, None)
             with patch.dict(self.existing[0], size=10), self.assertRaises(RuntimeError):
+                mirror.verify_published(self.source, self.target)
+            with patch.dict(self.existing[1], content_type="text/plain"), self.assertRaises(RuntimeError):
                 mirror.verify_published(self.source, self.target)
             with patch.dict(self.asset, digest="sha256:" + "0" * 64), self.assertRaises(RuntimeError):
                 mirror.verify_published(self.source, self.target)
@@ -241,6 +320,9 @@ class MirrorReleaseTests(unittest.TestCase):
 
         with patch.object(mirror, "_gh", gh):
             mirror._copy(self.asset, 9)
+            with patch.dict(uploaded, content_type="application/octet-stream"), self.assertRaisesRegex(
+                    RuntimeError, "上传结果不一致"):
+                mirror._copy(self.asset, 9)
             uploaded["size"] = 7
             with self.assertRaises(RuntimeError):
                 mirror._copy(self.asset, 9)

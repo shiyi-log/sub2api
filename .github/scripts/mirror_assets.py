@@ -6,6 +6,7 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 SOURCE = "shiyi-work/sub2api"
@@ -14,6 +15,20 @@ CHECKSUM_NAMES = {"sha256sums", "sha256sums.txt", "checksums.txt", "checksums.sh
 ARCHIVE_TAG = "manager-v0.7.1"
 ARCHIVE_COMMIT = "6dc44aed8255fcd85554f47c8ebab52d75a8458a"
 ARCHIVE_SUMS = "sha256:d31bb3079d2e54bd1f08b96e88d9f00c46e6e75f2e0eaab9496b6e9617502a87"
+
+# 类型来自 Release 附件元数据。保留参数和大小写，传入 HTTP 请求头前验证语法。
+_MEDIA_NAME = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*"
+_TOKEN = r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]+"
+_CONTENT_TYPE = re.compile(
+    rf'{_MEDIA_NAME}/{_MEDIA_NAME}(?: *; *{_TOKEN}=(?:{_TOKEN}|"(?:[^"\\]|\\.)*"))*'
+)
+
+
+class _Asset(NamedTuple):
+    name: str
+    size: int
+    digest: str
+    content_type: str
 
 
 def _check(ok, reason):
@@ -51,13 +66,16 @@ def _id(item):
     return value
 
 
-def _asset(item):
+def _asset(item) -> _Asset:
     name, size, digest = item["name"], item["size"], item.get("digest")
     _check(item["state"] == "uploaded" and type(size) is int and size >= 0, "附件尚未上传完成")
     _check(isinstance(name, str) and name and "/" not in name and "\\" not in name
            and name not in (".", "..") and name.isprintable(), "附件名无效")
     _check(re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""), "附件缺少 SHA-256")
-    return name, size, digest
+    content_type = item.get("content_type")
+    _check(isinstance(content_type, str) and content_type.isascii() and content_type.isprintable()
+           and _CONTENT_TYPE.fullmatch(content_type), "附件 MIME 类型缺失或无效")
+    return _Asset(name, size, digest, content_type)
 
 
 def _assets(repo, rid):
@@ -65,18 +83,23 @@ def _assets(repo, rid):
     if repo == SOURCE and any(x["state"] != "uploaded" or not x.get("digest") for x in items):
         # 不过滤上传中的单项，否则其余附件可能恰好满足旧清单。
         return {}
-    results = {_asset(item)[0]: item for item in items}
+    results = {_asset(item).name: item for item in items}
     _check(len(results) == len(items) == len({_id(item) for item in items}), "附件分页存在重复项")
     return results
 
 
+def _manifest(assets):
+    """草稿、发布回读和历史核验均按相同的附件字段比对。"""
+    return {_asset(item) for item in assets.values()}
+
+
 def _download(item, path):
-    _, size, digest = _asset(item)
+    expected = _asset(item)
     with path.open("xb") as out:
         _gh(f"repos/{SOURCE}/releases/assets/{_id(item)}", "-H", "Accept: application/octet-stream", stdout=out)
     with path.open("rb") as stream:
         actual = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-    _check(path.stat().st_size == size and actual == digest, "组织附件下载校验失败")
+    _check(path.stat().st_size == expected.size and actual == expected.digest, "组织附件下载校验失败")
 
 
 def _complete(assets):
@@ -107,15 +130,15 @@ def _complete(assets):
 
 
 def _copy(item, rid):
-    name, size, digest = _asset(item)
+    expected = _asset(item)
     # 路径固定，文件名仅作查询参数。禁止采用 Release 返回的动态上传地址。
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "asset"
         _download(item, path)
-        url = f"https://uploads.github.com/repos/{DEST}/releases/{rid}/assets?name={quote(name, safe='')}"
+        url = f"https://uploads.github.com/repos/{DEST}/releases/{rid}/assets?name={quote(expected.name, safe='')}"
         response = _gh(url, "--method", "POST", "--input", str(path),
-                       "-H", "Content-Type: application/octet-stream", stdout=subprocess.PIPE)
-        _check(_asset(json.loads(response)) == (name, size, digest), "个人仓库上传结果不一致")
+                       "-H", f"Content-Type: {expected.content_type}", stdout=subprocess.PIPE)
+        _check(_asset(json.loads(response)) == expected, "个人仓库上传结果不一致")
 
 
 def _metadata(release):
@@ -136,8 +159,7 @@ def verify_published(origin, target):
                and source.get("SHA256SUMS", {}).get("digest") == ARCHIVE_SUMS,
                "历史归档身份或校验文件已变化")
     _check(_complete(source), "组织版本的附件清单不完整")
-    _check({_asset(x) for x in _assets(DEST, rid).values()} == {_asset(x) for x in source.values()},
-           "两仓已发布附件不一致")
+    _check(_manifest(_assets(DEST, rid)) == _manifest(source), "两仓已发布附件不一致")
     for repo, item in ((SOURCE, origin), (DEST, target)):
         now = _api(repo, f"releases/{_id(item)}")
         _check(_id(now) == _id(item) and _metadata(now) == _metadata(item)
@@ -174,7 +196,7 @@ def mirror_release(release: dict) -> bool:
     source = _assets(SOURCE, sid)
     if not _complete(source):
         return False
-    manifest = {_asset(x) for x in source.values()}
+    manifest = _manifest(source)
     matches = [x for x in _api(DEST, "releases?per_page=100", pages=True) if x["tag_name"] == tag]
     _check(len(matches) <= 1, "个人仓存在同名版本冲突")
     marker = f"sub2api-mirror-draft-{sid}"
@@ -191,29 +213,29 @@ def mirror_release(release: dict) -> bool:
     if target["draft"]:
         _check(_metadata(target) == draft_metadata, "存在不匹配的个人草稿")
         existing = _assets(DEST, rid)
-        _check({_asset(x) for x in existing.values()} <= manifest, "个人草稿附件冲突")
+        _check(_manifest(existing) <= manifest, "个人草稿附件冲突")
         for name in sorted(source.keys() - existing.keys()):
             _draft(rid, draft_metadata)
             _copy(source[name], rid)
     else:
         _check(_metadata(target) == _metadata(origin), "个人已发布版本信息冲突")
-    _check({_asset(x) for x in _assets(DEST, rid).values()} == manifest, "两仓附件清单不一致")
+    _check(_manifest(_assets(DEST, rid)) == manifest, "两仓附件清单不一致")
     now = _api(SOURCE, f"releases/{sid}")
     _check(_id(now) == sid and not now["draft"] and _metadata(now) == _metadata(origin)
            and _tags(tag) == ref, "组织版本或标签已变化")
-    # 发布前复查清单本身和所有附件的摘要，变化后留待下次完整重新核验。
-    if now["updated_at"] != origin["updated_at"] or {_asset(x) for x in _assets(SOURCE, sid).values()} != manifest:
+    # 发布前复查清单本身及所有附件的摘要和 MIME，变化后留待下次完整重新核验。
+    if now["updated_at"] != origin["updated_at"] or _manifest(_assets(SOURCE, sid)) != manifest:
         return False
     latest = not prerelease and _id(_api(SOURCE, "releases/latest")) == sid
     if target["draft"]:
         _draft(rid, draft_metadata)
-        _check({_asset(x) for x in _assets(DEST, rid).values()} == manifest, "发布前草稿附件已变化")
+        _check(_manifest(_assets(DEST, rid)) == manifest, "发布前草稿附件已变化")
         _api(DEST, path, "PATCH", {"draft": False, "name": title, "make_latest": "true" if latest else "false"})
     elif latest and _id(_api(DEST, "releases/latest")) != rid:
         _api(DEST, path, "PATCH", {"make_latest": "true"})
     final = _api(DEST, path)
     _check(_id(final) == rid and not final["draft"] and final["published_at"] and _metadata(final) == _metadata(origin)
-           and {_asset(x) for x in _assets(DEST, rid).values()} == manifest, "发布回读不一致")
+           and _manifest(_assets(DEST, rid)) == manifest == _manifest(_assets(SOURCE, sid)), "发布回读不一致")
     if latest:
         _check(_id(_api(DEST, "releases/latest")) == rid, "个人仓库最新版未对齐")
     return True
