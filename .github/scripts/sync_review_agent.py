@@ -1,7 +1,8 @@
-"""核验组织主分支新增提交对应的 PR、审查应用和工作流。"""
+"""核验组织合并记录和个人主分支快进前的审查。"""
 
 import json
 import subprocess
+import time
 
 from mirror_assets import DEST, SOURCE
 
@@ -23,16 +24,22 @@ def git(*args):
     return subprocess.check_output(["git", "--no-replace-objects", *args], text=True, timeout=600).strip()
 
 
-def api(repo, path, *, pages=False):
+def api(repo, path, *, pages=False, payload=None):
     extra = ["--paginate", "--slurp"] if pages else []
+    body = None
+    if payload is not None:
+        require(repo == DEST and path == "pulls" and not pages, "只允许创建个人审查 PR")
+        extra = ["--method", "POST", "--input", "-"]
+        body = json.dumps(payload).encode()
     raw = subprocess.check_output(
-        ["gh", "api", "--hostname", "github.com", f"repos/{repo}/{path}".rstrip("/"), *extra], timeout=120
+        ["gh", "api", "--hostname", "github.com", f"repos/{repo}/{path}".rstrip("/"), *extra],
+        input=body, timeout=120,
     )
     result = json.loads(raw)
     return [row for page in result for row in page] if pages else result
 
 
-def paged_records(path, field):
+def paged_records(path, field, *, repo=SOURCE):
     """GitHub 检查与工作流接口将分页记录放在带总数的对象中。"""
     limit = 100
     url = f"{path}&per_page={limit}"
@@ -41,7 +48,7 @@ def paged_records(path, field):
     total = None
     page = 1
     while True:
-        response = api(SOURCE, url if page == 1 else f"{url}&page={page}")
+        response = api(repo, url if page == 1 else f"{url}&page={page}")
         require(isinstance(response, dict), f"{field} 分页响应格式错误")
         count = response.get("total_count")
         require(type(count) is int and count >= 0, f"{field} 总数无效")
@@ -106,3 +113,53 @@ def check_merge(sha):
     checks = paged_records(f"commits/{head}/check-runs?filter=latest", "check_runs")
     check_review(pr, checks)
     print(f"组织 PR #{pr['number']} 已通过核验，候选 {head}，合并提交 {sha}")
+
+
+def _check_personal_pr(pr, current, target):
+    require(pr["state"] == "open" and pr["draft"] is False, "个人审查 PR 已关闭或转为草稿")
+    for side, repo, sha in (("base", DEST, current), ("head", SOURCE, target)):
+        ref = pr[side]
+        require((ref.get("repo") or {}).get("id") == IDS[repo] and ref["ref"] == "main"
+                and ref["sha"] == sha, f"个人审查 PR 的 {side} 仓库、分支或提交不符")
+
+
+def ensure_personal_review(current, target):
+    """只创建或复用组织 main 到个人 main 的审查 PR，不批准、不合并。"""
+    head = SOURCE.split("/")[0] + ":main"
+    history = api(DEST, f"pulls?base=main&head={head}&state=all&per_page=100", pages=True)
+    active = [p for p in history if p["state"] == "open"]
+    require(len(active) <= 1, "个人审查 PR 不唯一")
+    if active:
+        pr = active[0]
+    else:
+        require(all(p["head"]["sha"] != target for p in history), "该提交的个人审查 PR 已关闭，不自动重开")
+        pr = api(DEST, "pulls", payload={
+            "base": "main", "head": head, "maintainer_can_modify": False,
+            "title": "同步 shiyi-work/main 到个人主分支",
+            "body": "请审查组织主分支。检查通过后由镜像任务快进个人 main，请勿手动合并。",
+        })
+    _check_personal_pr(pr, current, target)
+    number = pr["number"]
+    require(type(number) is int and number > 0, "个人审查 PR 编号无效")
+    print(f"等待个人审查 PR #{number}，目标提交 {target}", flush=True)
+    for attempt in range(10):
+        if attempt:
+            time.sleep(10)
+        checks = paged_records(f"commits/{target}/check-runs?filter=latest", "check_runs", repo=DEST)
+        latest = api(DEST, f"pulls/{number}")
+        _check_personal_pr(latest, current, target)
+        require(latest["number"] == number, "个人审查 PR 编号不符")
+        # 跨仓 PR 的 check_run.pull_requests 可能为空，须锁定提交和审查时间。
+        reviews = [c for c in checks if c["name"] == "PR Agent - Review" and c["app"]["id"] == APP
+                   and c["head_sha"] == target]
+        require(len(reviews) <= 1, "个人 PR Agent 检查不唯一")
+        if reviews and reviews[0]["status"] == "completed":
+            review = reviews[0]
+            require((review["started_at"] or "") >= latest["created_at"] and
+                    (not review["pull_requests"] or any(p["number"] == number for p in review["pull_requests"])),
+                    "个人 PR Agent 审查与当前 PR 不符")
+            require(review["conclusion"] in ("success", "neutral"), "个人 PR Agent 审查未通过")
+            if latest["mergeable_state"] == "clean":
+                print(f"个人审查 PR #{number} 已通过核验")
+                return
+    raise RuntimeError(f"个人审查 PR #{number} 未就绪，等待下轮核验")

@@ -5,8 +5,8 @@ import os
 import re
 import subprocess
 
-from mirror_assets import DEST, SOURCE, mirror_release
-from sync_review_agent import IDS, api, check_merge, git, require
+from mirror_assets import ARCHIVE_COMMIT, ARCHIVE_TAG, DEST, SOURCE, mirror_release, verify_published
+from sync_review_agent import IDS, api, check_merge, ensure_personal_review, git, require
 
 MAIN = "refs/heads/main"
 TAG = "refs/tags/"
@@ -28,6 +28,13 @@ def refs(repo):
 
 def ancestor(base, tip):
     git("merge-base", "--is-ancestor", base, tip)
+
+
+def release_index(repo):
+    items = api(repo, "releases?per_page=100", pages=True)
+    by_tag = {item["tag_name"]: item for item in items}
+    require(len(items) == len(by_tag), "仓库存在重复版本或分页结果变化")
+    return by_tag
 
 
 def synchronize(*, bootstrap=False):
@@ -59,16 +66,30 @@ def synchronize(*, bootstrap=False):
                 "个人 main 不是组织主线上的快进起点")
         for sha in commits:
             check_merge(sha)
-    releases = [r for r in api(SOURCE, "releases?per_page=100", pages=True) if not r["draft"]]
-    published = {TAG + release["tag_name"] for release in releases}
+    releases = {tag: r for tag, r in release_index(SOURCE).items() if not r["draft"]}
+    published = {TAG + tag for tag in releases}
+    personal = release_index(DEST) if releases else {}
+    latest = (api(SOURCE, "releases/latest")["tag_name"]
+              if any(not r["prerelease"] for r in releases.values()) else None)
+    require(latest is None or latest in releases, "组织最新版本在核验期间变化")
     tags = sorted(ref for ref in source if ref.startswith(TAG))
     require(published <= set(tags), "已发布版本没有对应标签")
+    if TAG + ARCHIVE_TAG in source or TAG + ARCHIVE_TAG in dest:
+        require(source.get(TAG + ARCHIVE_TAG) == dest.get(TAG + ARCHIVE_TAG) == ARCHIVE_COMMIT,
+                "历史标签必须在两端保留原始对象")
+        if ARCHIVE_TAG in releases:
+            require(latest != ARCHIVE_TAG, "非主线历史归档不能成为最新版本")
+            verify_published(releases.pop(ARCHIVE_TAG), personal.get(ARCHIVE_TAG))
+            print(f"已只读核对历史 Release {ARCHIVE_TAG}")
     if tags:
         # 仅取得对象，不改动本地标签。包含两仓已共享的标签，以防事后补发越界版本。
         git("fetch", "--no-tags", url(SOURCE), *tags)
     for ref in tags:
         git("check-ref-format", ref)
         commit = git("rev-parse", "--verify", source[ref] + "^{commit}")
+        if ref == TAG + ARCHIVE_TAG:
+            require(commit == ARCHIVE_COMMIT, "历史标签提交不符")
+            continue
         try:
             ancestor(commit, target)
         except subprocess.CalledProcessError as exc:
@@ -78,6 +99,8 @@ def synchronize(*, bootstrap=False):
             print(f"保留原有非主线标签 {ref}，不参与镜像")
     if bootstrap:
         missing = []
+    if dest[MAIN] != target:
+        ensure_personal_review(dest[MAIN], target)
     if missing or dest[MAIN] != target:
         require(refs(SOURCE) == source and refs(DEST) == dest, "推送前远端已变化")
         changes = ([MAIN] if dest[MAIN] != target else []) + missing
@@ -91,19 +114,27 @@ def synchronize(*, bootstrap=False):
     if bootstrap:
         return
     pending = []
-    for release in sorted(releases, key=lambda r: r["published_at"]):
+    for release in sorted(releases.values(), key=lambda r: r["published_at"]):
         tag = release["tag_name"]
         ref = TAG + tag
-        org, personal = refs(SOURCE), refs(DEST)
-        require(org.get(MAIN) == target == personal.get(MAIN)
-                and org.get(ref) == source[ref] == personal.get(ref), "发布前主分支或标签发生变化")
+        # 普通历史版本只核对内容。新建、续传、最新版本仍逐个复核引用并走完整发布流程。
+        existing = personal.get(tag)
+        readonly = existing and not existing["draft"] and tag != latest
+        if not readonly:
+            org, mirror = refs(SOURCE), refs(DEST)
+            require(org.get(MAIN) == target == mirror.get(MAIN)
+                    and org.get(ref) == source[ref] == mirror.get(ref), "发布前主分支或标签发生变化")
         try:
-            if mirror_release(release):
-                print(f"已核对 Release {tag}")
+            if readonly:
+                verify_published(release, existing)
+            elif not mirror_release(release):
+                pending.append(tag)
                 continue
+            print(f"已核对 Release {tag}")
         except (RuntimeError, ValueError, OSError, KeyError, TypeError) as error:
             print(f"未能验证 {tag}，错误类型 {type(error).__name__}")
-        pending.append(tag)
+            pending.append(tag)
+    require(refs(SOURCE) == source and refs(DEST) == dest, "核验期间主分支或标签已变化")
     require(not pending, f"存在未就绪或冲突的版本 {pending}")
 
 

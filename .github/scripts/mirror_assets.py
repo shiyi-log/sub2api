@@ -11,6 +11,9 @@ from urllib.parse import quote
 SOURCE = "shiyi-work/sub2api"
 DEST = "shiyi-log/sub2api"
 CHECKSUM_NAMES = {"sha256sums", "sha256sums.txt", "checksums.txt", "checksums.sha256"}
+ARCHIVE_TAG = "manager-v0.7.1"
+ARCHIVE_COMMIT = "6dc44aed8255fcd85554f47c8ebab52d75a8458a"
+ARCHIVE_SUMS = "sha256:d31bb3079d2e54bd1f08b96e88d9f00c46e6e75f2e0eaab9496b6e9617502a87"
 
 
 def _check(ok, reason):
@@ -119,6 +122,29 @@ def _metadata(release):
     return release["tag_name"], release["name"] or "", release["body"] or "", release["prerelease"]
 
 
+def verify_published(origin, target):
+    """只读核对已有发布。两端附件均独立分页，不能依赖列表内嵌的附件。"""
+    _check(all(r and r["draft"] is False and r["published_at"] and type(r["prerelease"]) is bool
+               for r in (origin, target)), "缺少已公开的版本")
+    _check(_metadata(origin) == _metadata(target)
+           and origin["target_commitish"] == target["target_commitish"], "已公开的版本信息冲突")
+    sid, rid = _id(origin), _id(target)
+    source = _assets(SOURCE, sid)
+    if origin["tag_name"] == ARCHIVE_TAG:
+        _check((sid, rid) == (501181938, 486864914) and not origin["prerelease"]
+               and origin["target_commitish"] == ARCHIVE_COMMIT
+               and source.get("SHA256SUMS", {}).get("digest") == ARCHIVE_SUMS,
+               "历史归档身份或校验文件已变化")
+    _check(_complete(source), "组织版本的附件清单不完整")
+    _check({_asset(x) for x in _assets(DEST, rid).values()} == {_asset(x) for x in source.values()},
+           "两仓已发布附件不一致")
+    for repo, item in ((SOURCE, origin), (DEST, target)):
+        now = _api(repo, f"releases/{_id(item)}")
+        _check(_id(now) == _id(item) and _metadata(now) == _metadata(item)
+               and all(now[k] == item[k] for k in ("draft", "published_at", "updated_at", "target_commitish")),
+               "核验期间已发布版本发生变化")
+
+
 def _tags(tag):
     refs = [_api(repo, "git/ref/tags/" + quote(tag, safe="/")) for repo in (SOURCE, DEST)]
     _check(all(r["ref"] == "refs/tags/" + tag for r in refs)
@@ -138,6 +164,7 @@ def mirror_release(release: dict) -> bool:
     """未就绪返回 False。仅续传本同步器创建的草稿，不覆盖已发布的内容。"""
     sid = _id(release)
     tag, title, body, prerelease = _metadata(release)
+    _check(tag != ARCHIVE_TAG, "非主线历史归档只能只读核验")
     _check(release["draft"] is False and release["published_at"] and type(prerelease) is bool, "组织版本未发布")
     _check(tag and tag.isprintable() and all(p not in ("", ".", "..") for p in tag.split("/")), "标签无效")
     ref = _tags(tag)

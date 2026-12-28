@@ -100,6 +100,85 @@ class ReviewTests(unittest.TestCase):
             sync.check_merge("merged")
 
 
+class PersonalReviewTests(unittest.TestCase):
+    def setUp(self):
+        self.pr = {
+            "number": 38, "state": "open", "draft": False, "created_at": "2026-01-01",
+            "head": {"sha": "target", "ref": "main", "repo": {"id": sync.IDS[sync.SOURCE]}},
+            "base": {"sha": "current", "ref": "main", "repo": {"id": sync.IDS[sync.DEST]}},
+        }
+        self.history = [self.pr]
+        self.latest = dict(self.pr, mergeable_state="clean")
+        self.posts = []
+        self.review = dict(id=101, name="PR Agent - Review", head_sha="target", app={"id": sync.APP},
+                           started_at="2026-01-02", pull_requests=[], status="completed", conclusion="neutral")
+        self.checks = [self.review]
+        self.enterContext(patch.object(sync, "api", side_effect=self.api))
+        self.sleep = self.enterContext(patch.object(sync.time, "sleep"))
+
+    def api(self, repo, path, *, pages=False, payload=None):
+        self.assertEqual(repo, sync.DEST)
+        if payload is not None:
+            self.assertEqual(path, "pulls")
+            self.posts.append(payload)
+            return self.pr
+        if path == "pulls?base=main&head=shiyi-work:main&state=all&per_page=100":
+            self.assertTrue(pages)
+            return self.history
+        if path == "pulls/38":
+            return self.latest
+        root, _, page = path.partition("&page=")
+        self.assertEqual(root, "commits/target/check-runs?filter=latest&per_page=100")
+        start = (int(page or 1) - 1) * 100
+        return {"total_count": len(self.checks), "check_runs": self.checks[start:start + 100]}
+
+    def test_create_once_and_wait(self):
+        self.history = [dict(self.pr, state="closed", head=dict(self.pr["head"], sha="older"))]
+        self.checks = []
+        self.sleep.side_effect = lambda _: self.checks.append(dict(self.review, conclusion="success"))
+        sync.ensure_personal_review("current", "target")
+        self.sleep.assert_called_once()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0]["head"], "shiyi-work:main")
+        self.assertEqual(self.posts[0]["base"], "main")
+        self.assertFalse(self.posts[0]["maintainer_can_modify"])
+
+    def test_reuse_and_read_second_page(self):
+        self.checks[:0] = [dict(self.review, id=i, name=f"other-{i}") for i in range(1, 101)]
+        sync.ensure_personal_review("current", "target")
+        self.assertFalse(self.posts)
+        self.sleep.assert_not_called()
+        self.checks.append(dict(self.review, id=102, status="queued", started_at=None))
+        with self.assertRaisesRegex(RuntimeError, "不唯一"):
+            sync.ensure_personal_review("current", "target")
+
+    def test_closed_duplicate_or_changed_pr(self):
+        for history in ([dict(self.pr, state="closed")], [self.pr, self.pr]):
+            self.history = history
+            with self.assertRaises(RuntimeError):
+                sync.ensure_personal_review("current", "target")
+        self.history = [self.pr]
+        for change in ({"state": "closed"}, {"draft": True}, {"number": 99}, {"mergeable_state": "blocked"},
+                       *({side: dict(self.pr[side], **edit)} for side in ("head", "base")
+                         for edit in ({"repo": {"id": 1}}, {"ref": "feature"}, {"sha": "other"}))):
+            with self.subTest(change=change), patch.dict(self.latest, change), self.assertRaises(RuntimeError):
+                sync.ensure_personal_review("current", "target")
+        self.assertFalse(self.posts)
+
+    def test_missing_wrong_stale_or_pending_review(self):
+        self.checks = []
+        with self.assertRaisesRegex(RuntimeError, "未就绪"):
+            sync.ensure_personal_review("current", "target")
+        self.assertLessEqual(self.sleep.call_count, 12)
+        self.checks = [self.review]
+        for change in ({"app": {"id": 1}}, {"head_sha": "other"}, {"started_at": "2025-12-31"},
+                       {"pull_requests": [{"number": 34}]}, {"status": "queued", "started_at": None},
+                       {"conclusion": "skipped"}, {"conclusion": "failure"}):
+            with self.subTest(change=change), patch.dict(self.review, change), self.assertRaises(RuntimeError):
+                sync.ensure_personal_review("current", "target")
+        self.assertFalse(self.posts)
+
+
 class InstallationTests(unittest.TestCase):
     def setUp(self):
         import install_sync_review_agent as installer

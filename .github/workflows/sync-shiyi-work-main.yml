@@ -21,7 +21,8 @@ jobs:
       contents: write
       checks: read
       actions: read
-      pull-requests: read
+      # 仅用于为组织 main 在个人仓库发起快进前的审查，不批准或合并 PR。
+      pull-requests: write
     steps:
       - name: 仅运行个人主分支上已审查的镜像程序
         uses: actions/checkout@v6

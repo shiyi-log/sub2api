@@ -76,6 +76,40 @@ class MirrorReleaseTests(unittest.TestCase):
         self.assertTrue(self.latest)
         self.assertEqual(mirror._metadata(self.source), mirror._metadata(self.target))
 
+    def test_archive_is_read_only_and_pinned(self):
+        self.source.update(id=501181938, tag_name=mirror.ARCHIVE_TAG, target_commitish=mirror.ARCHIVE_COMMIT)
+        self.target = dict(self.source, id=486864914)
+        self.existing = [dict(self.asset, id=101), dict(self.marker, id=102)]
+        with self.assertRaisesRegex(RuntimeError, "只能只读"):
+            self.sync()
+        with self.assertRaisesRegex(RuntimeError, "历史归档"):
+            mirror.verify_published(self.source, self.target)
+        with patch.object(mirror, "ARCHIVE_SUMS", self.marker["digest"]):
+            mirror.verify_published(self.source, self.target)
+            for item in (self.source, self.target):
+                for change in ({"draft": True}, {"published_at": None}, {"body": "changed"},
+                               {"id": 42}, {"target_commitish": "main"}, {"prerelease": True}):
+                    with self.subTest(change=change), patch.dict(item, change), self.assertRaises(RuntimeError):
+                        mirror.verify_published(self.source, self.target)
+            with self.assertRaises(RuntimeError):
+                mirror.verify_published(self.source, None)
+            with patch.dict(self.existing[0], size=10), self.assertRaises(RuntimeError):
+                mirror.verify_published(self.source, self.target)
+            with patch.dict(self.asset, digest="sha256:" + "0" * 64), self.assertRaises(RuntimeError):
+                mirror.verify_published(self.source, self.target)
+        self.assertEqual(self.actions, [])
+
+    def test_published_verification_reads_both_asset_lists(self):
+        self.target = dict(self.source, id=9)
+        self.existing = copy.deepcopy(self.origin)
+        mirror.verify_published(self.source, self.target)
+        with self.assertRaisesRegex(RuntimeError, "发生变化"):
+            mirror.verify_published(dict(self.source, updated_at="older"), self.target)
+        self.existing.append(dict(self.asset, name="extra", id=99))
+        with self.assertRaisesRegex(RuntimeError, "附件不一致"):
+            mirror.verify_published(self.source, self.target)
+        self.assertEqual(self.actions, [])
+
     def test_prerelease_is_not_latest(self):
         self.source["prerelease"] = True
         self.sync()
