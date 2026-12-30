@@ -1,0 +1,83 @@
+name: Verified S3 transfer
+on:
+  workflow_call:
+    inputs:
+      kind:
+        required: true
+        type: string
+      bindings:
+        required: true
+        type: string
+      targets:
+        required: true
+        type: string
+      source:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      simple:
+        required: true
+        type: string
+      dry:
+        required: true
+        type: string
+    outputs:
+      readback:
+        description: One-day handoff containing only bytes read back from S3
+        value: ${{ jobs.transfer.outputs.readback }}
+
+permissions:
+  contents: read
+
+jobs:
+  transfer:
+    if: ${{ github.repository == 'shiyi-work/sub2api' && github.repository_id == '1503367311' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    outputs:
+      readback: ${{ steps.forward.outputs.artifact-id }}
+    env:
+      HANDOFF_KIND: ${{ inputs.kind }}
+      HANDOFF_BINDINGS: ${{ inputs.bindings }}
+      HANDOFF_MATRIX: ${{ inputs.targets }}
+      RELEASE_SHA: ${{ inputs.source }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      SIMPLE_RELEASE: ${{ inputs.simple }}
+      DRY_RUN: ${{ inputs.dry }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/actions/s3-artifact/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Select only producer-supplied artifact IDs
+        id: plan
+        run: python -I .github/actions/s3-artifact/handoff.py plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ steps.plan.outputs.ids }}
+          path: ${{ runner.temp }}/handoff
+          merge-multiple: true
+      - name: Validate, transfer and read back from the project prefix
+        uses: ./.github/actions/s3-artifact
+        with:
+          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          region: ${{ vars.S3_ARTIFACT_REGION }}
+          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ inputs.kind != 'report' }}
+        id: forward
+        with:
+          name: verified-${{ inputs.kind }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/handoff/*.zip
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error

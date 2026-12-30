@@ -1,0 +1,88 @@
+name: Verify private artifact handoff
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    if: ${{ github.repository == 'shiyi-work/sub2api' && github.repository_id == '1503367311' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    outputs:
+      frontend-dist: ${{ steps.send.outputs.artifact-id }}:${{ steps.pack.outputs.digest }}:${{ github.sha }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/actions/s3-artifact/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Pack a fixed synthetic page without application code
+        id: pack
+        env:
+          ARTIFACT_NAME: frontend-dist
+          ARTIFACT_PATH: backend/internal/web/dist
+          ARTIFACT_ARCHIVE: ${{ runner.temp }}/outgoing/frontend-dist.zip
+        run: |
+          mkdir -p "$ARTIFACT_PATH"
+          printf '%s\n' 'sub2api synthetic artifact' > "$ARTIFACT_PATH/index.html"
+          TZ=UTC touch -t 200001010000 "$ARTIFACT_PATH/index.html"
+          python -I .github/actions/s3-artifact/transfer.py pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: send
+        with:
+          name: sample-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/outgoing/frontend-dist.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  relay:
+    needs: sample
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/transfer-artifacts.yml
+    with:
+      kind: frontend
+      bindings: ${{ toJSON(needs.sample.outputs) }}
+      targets: '{}'
+      source: ${{ github.sha }}
+      version: '0.0.0'
+      simple: ${{ 'true' }}
+      dry: ${{ 'true' }}
+
+  verify:
+    needs: [sample, relay]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: /.github/actions/s3-artifact/
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - env:
+          ID: ${{ needs.relay.outputs.readback }}
+        run: '[[ "$ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          artifact-ids: ${{ needs.relay.outputs.readback }}
+          path: ${{ runner.temp }}/received
+          merge-multiple: true
+      - name: Check the producer digest and exact page contents
+        env:
+          HANDOFF_DIR: ${{ runner.temp }}/received
+          HANDOFF_DEST: ${{ runner.temp }}/verified
+          RELEASE_SHA: ${{ github.sha }}
+          HANDOFF_KIND: frontend
+          HANDOFF_BINDINGS: ${{ toJSON(needs.sample.outputs) }}
+        run: |
+          python -I .github/actions/s3-artifact/handoff.py unpack
+          printf '%s\n' 'sub2api synthetic artifact' | cmp - "$HANDOFF_DEST/index.html"

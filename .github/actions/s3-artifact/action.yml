@@ -1,0 +1,67 @@
+name: Private S3 artifacts
+description: Transfer ZIPs within a trusted workflow run using a repository-scoped OIDC role
+inputs:
+  bucket:
+    description: Private S3 bucket
+    required: true
+  region:
+    description: Bucket region
+    required: true
+  role-arn:
+    description: AWS role restricted to this repository
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check trusted context and configuration
+      shell: bash
+      env:
+        BUCKET: ${{ inputs.bucket }}
+        REGION: ${{ inputs.region }}
+        ROLE: ${{ inputs.role-arn }}
+      run: |
+        set -euo pipefail
+        [[ "$GITHUB_REPOSITORY" == shiyi-work/sub2api && "$GITHUB_REPOSITORY_ID" == 1503367311 ]] || exit 1
+        [[ "$GITHUB_EVENT_NAME" =~ ^(push|workflow_dispatch)$ ]] || exit 1
+        [[ "$GITHUB_REF" == refs/heads/main || "$GITHUB_REF" == refs/tags/v* ]] || exit 1
+        [[ "$BUCKET" == shiyi-work-repos-apse1 && "$REGION" == ap-southeast-1 ]] || exit 1
+        [[ -n "$ROLE" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]] || exit 1
+    - name: Install the pinned transfer dependencies outside the checkout
+      id: deps
+      shell: bash
+      run: |
+        set -euo pipefail
+        lib=$(python -I -c 'import os,sys,tempfile; sys.stdout.write(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"]))')
+        echo "lib=$lib" >> "$GITHUB_OUTPUT"
+        python -I -m pip install --isolated --disable-pip-version-check --only-binary=:all: \
+          --require-hashes --no-compile --target "$lib" -r "$GITHUB_ACTION_PATH/requirements.txt"
+    - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      id: oidc
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: ${{ inputs.region }}
+        role-session-name: gha-${{ github.run_id }}-${{ github.run_attempt }}
+        output-credentials: true
+        output-env-credentials: false
+    - name: Transfer and verify artifact
+      id: transfer
+      working-directory: ${{ github.workspace }}
+      shell: bash
+      env:
+        ARTIFACT_LIB: ${{ steps.deps.outputs.lib }}
+        ARTIFACT_BUCKET: ${{ inputs.bucket }}
+        ARTIFACT_REGION: ${{ inputs.region }}
+        HANDOFF_DIR: ${{ runner.temp }}/handoff
+        AWS_ACCESS_KEY_ID: ${{ steps.oidc.outputs.aws-access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ steps.oidc.outputs.aws-secret-access-key }}
+        AWS_SESSION_TOKEN: ${{ steps.oidc.outputs.aws-session-token }}
+        AWS_EC2_METADATA_DISABLED: 'true'
+        AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true'
+      run: 'python -I "$GITHUB_ACTION_PATH/handoff.py" relay'
+    - name: Remove transfer dependencies
+      if: always() && steps.deps.outputs.lib != ''
+      shell: bash
+      env:
+        LIB: ${{ steps.deps.outputs.lib }}
+      run: |
+        python -I -c 'import os,shutil; shutil.rmtree(os.environ["LIB"])'

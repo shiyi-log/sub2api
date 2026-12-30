@@ -115,5 +115,7 @@ jobs:
       - run: python -m pip install -r sub2api/.github/release-tools/requirements-release.txt
       - name: Verify main, tag and release mirroring offline
         run: python -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
+      - name: Verify S3 artifact transfers offline
+        run: python -B -m unittest discover -s .github/actions/s3-artifact -p 'test_*.py' -v
       - run: python -m unittest discover -s sub2api/.github/release-tools -p 'test_release_matrix.py'
       - run: bash -n sub2api/.github/release-tools/release-images.sh
