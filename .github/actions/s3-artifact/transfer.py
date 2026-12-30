@@ -22,6 +22,7 @@ PROJECT = f"sub2api/v1/{REPOSITORY_ID}/"
 SHARED_PLAN_BYTES = 5_000_000_000
 VERSION = r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?"
 BINARY = re.compile(r"release-binary-((?:linux|darwin)-(?:amd64|arm64)|windows-amd64)")
+SHA256 = re.compile(r"[a-f0-9]{64}")
 
 
 def check_artifact(name):
@@ -274,7 +275,7 @@ def pack(archive, *, required=True):
 
 def expected_digest(value):
     # Must come from the producer job, never the object or its metadata.
-    if not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value):
+    if not isinstance(value, str) or not SHA256.fullmatch(value):
         raise ValueError("Missing or invalid producer SHA-256")
     return value
 
@@ -399,23 +400,44 @@ def extract(archive, root, written, label):
             written.add(target)
 
 
-def download(s3, bucket, prefix, tmp):
+class InvalidDigestMap(ValueError):
+    """Invalid producer input, safe to report without the raw JSON."""
+
+
+def parse_digest_map(raw):
+    def unique_object(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate artifact name")
+        return result
+
+    try:
+        expected = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(expected, dict) or not expected:
+            raise ValueError("Expected a nonempty digest map")
+        for value in expected.values():
+            expected_digest(value)
+    except (ValueError, RecursionError):
+        raise InvalidDigestMap("Invalid producer digest map") from None
+    return expected
+
+
+def download(bucket, prefix, tmp):
     name, exact = env["ARTIFACT_NAME"], env["ARTIFACT_ID"]
     pattern = env["ARTIFACT_PATTERN"]
     if not name and not pattern and not exact:
         raise ValueError("An artifact name, key or explicit pattern is required")
-    objects = select(keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
     raw = env.get("ARTIFACT_EXPECTED_SHA256", "")
-    if raw.startswith("{"):
-        expected = json.loads(raw)
-        if expected.keys() != objects.keys():
-            raise ValueError("Producer digest set does not match selected artifacts")
-        for value in expected.values():
-            expected_digest(value)
-    elif len(objects) == 1:
-        expected = {next(iter(objects)): expected_digest(raw)}
-    else:
-        raise ValueError("Multiple downloads require a producer digest per artifact")
+    # A bare SHA-256 can also be a valid JSON number. Recognize it first.
+    expected = None if SHA256.fullmatch(raw) else parse_digest_map(raw)
+    s3 = client()
+    objects = select(keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
+    if expected is None:
+        if len(objects) != 1:
+            raise ValueError("Multiple downloads require a producer digest per artifact")
+        expected = {next(iter(objects)): raw}
+    elif expected.keys() != objects.keys():
+        raise ValueError("Producer digest set does not match selected artifacts")
     dest = Path(env["ARTIFACT_PATH"])
     if dest.is_symlink():
         raise ValueError("Refusing symlink destination")
@@ -463,8 +485,8 @@ def main(command=None):
     if op == "download" and env["ARTIFACT_ID"]:
         # Reject foreign keys before even listing this run.
         select([env["ARTIFACT_ID"]], prefix, int(env["GITHUB_RUN_ATTEMPT"]), "", "", "")
-    s3 = client()
     if op == "check-new":
+        s3 = client()
         # Look for an earlier build of this bundle only within this project.
         filename = check_name(env["ARTIFACT_NAME"]) + ".zip"
         bundle = re.compile(re.escape(PROJECT) + r"([1-9][0-9]*)/[1-9][0-9]*/" + re.escape(filename))
@@ -473,8 +495,14 @@ def main(command=None):
                 raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {match[1]}")
         return
     with tempfile.TemporaryDirectory(dir=env["RUNNER_TEMP"]) as folder:
-        {"upload": upload, "download": download}[op](s3, BUCKET, prefix, Path(folder))
+        if op == "download":
+            download(BUCKET, prefix, Path(folder))
+        else:
+            upload(client(), BUCKET, prefix, Path(folder))
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    try:
+        main(*sys.argv[1:])
+    except InvalidDigestMap as exc:
+        sys.exit(str(exc))

@@ -130,12 +130,48 @@ class Transfer(unittest.TestCase):
         for invalid in ("", self.outputs()["digest"], json.dumps({"unexpected": "a" * 64})):
             with patch.dict(os.environ, ARTIFACT_EXPECTED_SHA256=invalid), self.assertRaises(ValueError):
                 self.receive()
+        self.assertFalse(any(op in ("head", "get") for op, _, _ in self.store.requests))
         self.assertFalse(self.dest.exists())
         os.environ["ARTIFACT_EXPECTED_SHA256"] = json.dumps(expected)
         self.receive()
         self.assertEqual(sorted(f.name for f in self.dest.iterdir()), [
             "manifest-linux-amd64.json", "manifest-linux-arm64.json",
             "sub2api_1.2.3-rc.1_linux_amd64.tar.gz", "sub2api_1.2.3-rc.1_linux_arm64.tar.gz"])
+
+    def test_invalid_download_digest_maps_fail_before_s3(self):
+        duplicate = '{"frontend-dist":"%s","frontend-dist":"%s"}' % ("a" * 64, "b" * 64)
+        for selector in ({"ARTIFACT_NAME": "frontend-dist"},
+                         {"ARTIFACT_NAME": "", "ARTIFACT_PATTERN": "release-binary-*"}):
+            for raw in ("{bad", "[]", '"digest"', "null", "false", "123", "{}", duplicate,
+                        '{"frontend-dist":null}', '{"frontend-dist":"short"}'):
+                with self.subTest(selector=selector, raw=raw), patch.dict(
+                        os.environ, selector, ARTIFACT_EXPECTED_SHA256=raw):
+                    with self.assertRaisesRegex(ValueError, "^Invalid producer digest map$"):
+                        self.receive()
+                    self.client.assert_not_called()
+                    self.assertFalse(self.store.requests)
+                    self.assertFalse(self.dest.exists())
+
+    def test_download_digest_cli_error_is_concise(self):
+        for raw in ("{bad", "[]"):
+            with self.subTest(raw=raw):
+                result = subprocess.run(
+                    [sys.executable, "-I", transfer.__file__], capture_output=True, text=True,
+                    env=dict(os.environ, ARTIFACT_OP="download", ARTIFACT_EXPECTED_SHA256=raw), timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr.strip(), "Invalid producer digest map")
+                self.assertEqual(result.stdout, "")
+
+    def test_single_download_accepts_numeric_sha_and_digest_map(self):
+        (self.source / "index.html").write_bytes(b"ok")
+        self.send()
+        with patch.dict(os.environ, ARTIFACT_EXPECTED_SHA256="1" * 64):
+            with self.assertRaisesRegex(ValueError, "metadata mismatch"):
+                self.receive()
+        self.assertFalse(self.dest.exists())
+        os.environ["ARTIFACT_EXPECTED_SHA256"] = json.dumps({"frontend-dist": self.outputs()["digest"]})
+        self.receive()
+        self.assertEqual((self.dest / "index.html").read_bytes(), b"ok")
 
     def test_missing_and_mismatch(self):
         with self.assertRaises(FileNotFoundError):
@@ -327,7 +363,7 @@ class Transfer(unittest.TestCase):
 
     def test_forged_tools_and_version_rejected_for_all_selectors(self):
         self.forged_object("frontend-dist", ["index.html"])
-        os.environ.update(GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="")
+        os.environ.update(GITHUB_RUN_ATTEMPT="2", ARTIFACT_NAME="", ARTIFACT_EXPECTED_SHA256="a" * 64)
         tools = ["release_matrix.py", "requirements-release.txt", "release-images.sh"]
         for label, members in [("release-tooling", tools), ("version-file", ["VERSION"])]:
             key = self.forged_object(label, members)
